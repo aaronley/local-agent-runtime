@@ -83,6 +83,8 @@ struct ResolvedProvider {
     provider_instance_id: String,
     name: String,
     allow_resource_links: bool,
+    allow_embedded_resources: bool,
+    include_diagnostics: bool,
 }
 
 #[derive(Debug)]
@@ -134,7 +136,7 @@ pub(crate) fn authorized(auth: Option<&AuthContext>) -> bool {
 pub(crate) fn tool_spec() -> Value {
     json!({
         "name": MCP_TOOL_NAME,
-        "description": "Access explicitly authorized Runner-owned local MCP servers through WebCodex's built-in gateway. No-argument action=list reports registration routing resolvability. action=status with server passively reports bounded provider lifecycle state without starting, initializing, or pinging the provider; healthy means the retained connection's child is still running, not an end-to-end protocol probe. action=list with server and action=describe interact with the provider. Use action=describe before action=call, and re-describe when WebCodex reports a schema change. For provider_busy with dispatchState=not_started, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile outcome_unknown before repeating an effect. Provider process identities, paths, stderr, environment, and schema revision tokens are intentionally hidden.",
+        "description": "Access explicitly authorized Runner-owned local MCP servers through WebCodex's built-in gateway. No-argument action=list reports registration routing resolvability. action=status with server passively reports bounded provider lifecycle state and, when negotiated, a redacted diagnostic snapshot without starting, initializing, pinging, or reconnecting the provider; healthy means the retained connection's child is still running, not an end-to-end protocol probe. action=list with server and action=describe interact with the provider. Use action=describe before action=call, and re-describe when WebCodex reports a schema change. For provider_busy with dispatchState=not_started, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile outcome_unknown before repeating an effect. Provider process identities, paths, raw stderr, environment, and schema revision tokens are intentionally hidden.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -291,16 +293,21 @@ async fn status(
         McpGatewayRequest::ProviderStatus {
             provider_id: provider.provider_id.clone(),
             provider_instance_id: provider.provider_instance_id.clone(),
+            include_diagnostics: provider.include_diagnostics,
         },
         auth,
     )
     .await?;
-    let state = response_provider_status(response)?;
-    Ok(json!({
+    let (state, diagnostics) = response_provider_status(response)?;
+    let mut result = json!({
         "server": provider.provider_id,
         "name": provider.name,
         "state": state,
-    }))
+    });
+    if let Some(diagnostics) = diagnostics {
+        result["diagnostics"] = serde_json::to_value(diagnostics).unwrap_or(Value::Null);
+    }
+    Ok(result)
 }
 
 async fn describe(
@@ -402,6 +409,7 @@ async fn call_upstream(
             arguments,
             expected_schema,
             allow_resource_links: provider.allow_resource_links,
+            allow_embedded_resources: provider.allow_embedded_resources,
         },
         auth,
     )
@@ -498,6 +506,12 @@ async fn visible_provider_candidates(
                     allow_resource_links: client
                         .capabilities
                         .supports(RunnerCapabilityId::McpGatewayResourceLinks),
+                    allow_embedded_resources: client
+                        .capabilities
+                        .supports(RunnerCapabilityId::McpGatewayEmbeddedResources),
+                    include_diagnostics: client
+                        .capabilities
+                        .supports(RunnerCapabilityId::McpGatewayProviderDiagnostics),
                 });
         }
     }
@@ -588,7 +602,13 @@ async fn execute_exact(
 
 fn response_provider_status(
     response: McpGatewayResponse,
-) -> Result<McpGatewayProviderState, GatewayError> {
+) -> Result<
+    (
+        McpGatewayProviderState,
+        Option<McpGatewayProviderDiagnostics>,
+    ),
+    GatewayError,
+> {
     if let Some(error) = response.error {
         let stale_provider = error.code == "stale_provider";
         let code = if stale_provider {
@@ -606,7 +626,9 @@ fn response_provider_status(
         });
     }
     match response.payload {
-        Some(McpGatewayResponsePayload::ProviderStatus { state }) => Ok(state),
+        Some(McpGatewayResponsePayload::ProviderStatus { state, diagnostics }) => {
+            Ok((state, diagnostics))
+        }
         _ => Err(GatewayError::local(
             "invalid_provider_status",
             "Runner returned an unexpected provider status response",
@@ -914,6 +936,8 @@ mod tests {
             provider_instance_id: instance_id.to_string(),
             name: "Server".to_string(),
             allow_resource_links: false,
+            allow_embedded_resources: false,
+            include_diagnostics: false,
         };
         let candidates = BTreeMap::from([
             (

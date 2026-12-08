@@ -481,6 +481,7 @@ fn mcp_provider_config_is_hot_reloadable_with_exact_identity_replacement() {
         webcodex_core::mcp_gateway::McpGatewayRequest::ProviderStatus {
             provider_id: "hot-mcp".to_string(),
             provider_instance_id: first_instance,
+            include_diagnostics: false,
         },
     );
     assert_eq!(

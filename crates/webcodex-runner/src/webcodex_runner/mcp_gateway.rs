@@ -10,25 +10,36 @@ use super::config::{McpGatewayConfig, McpGatewayProviderConfig, MCP_GATEWAY_MAX_
 #[cfg(windows)]
 use super::shell::env_keys_equal;
 use super::shell::is_sensitive_env_key;
+use rmcp::model::{
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
+    ProtocolVersion,
+};
+use rmcp::service::{
+    ClientCacheConfig, RoleClient, RunningService, RxJsonRpcMessage, ServiceError, TxJsonRpcMessage,
+};
+use rmcp::transport::Transport;
+use rmcp::ServiceExt;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use webcodex_core::mcp_gateway::{
     validate_json_value, validate_request, validate_tool_result,
     validate_tools_with_description_limit, McpGatewayContent, McpGatewayDispatchState,
-    McpGatewayProvider, McpGatewayProviderState, McpGatewayRequest, McpGatewayResponse,
-    McpGatewayResponsePayload, McpGatewayTool, McpGatewayToolResult, MCP_GATEWAY_MAX_MESSAGE_BYTES,
-    MCP_GATEWAY_MAX_PROVIDER_MESSAGE_BYTES, MCP_GATEWAY_MAX_RESULT_BYTES,
+    McpGatewayProvider, McpGatewayProviderDiagnostics, McpGatewayProviderPhase,
+    McpGatewayProviderState, McpGatewayRequest, McpGatewayResponse, McpGatewayResponsePayload,
+    McpGatewayTool, McpGatewayToolResult, MCP_GATEWAY_MAX_MESSAGE_BYTES,
+    MCP_GATEWAY_MAX_PROVIDER_MESSAGE_BYTES, MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES,
+    MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES, MCP_GATEWAY_MAX_RESULT_BYTES,
     MCP_GATEWAY_MAX_TOOL_COUNT,
 };
 use webcodex_process::ManagedChild;
-
-const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const MCP_GATEWAY_MAX_IGNORED_NOTIFICATIONS: usize = 32;
+const MCP_GATEWAY_MAX_TOOLS_LIST_PAGES: usize = 8;
 // Limit bursts, not lifetime totals: an idle provider may ping indefinitely.
 const MCP_GATEWAY_UNSOLICITED_WINDOW: Duration = Duration::from_secs(5);
 const MCP_GATEWAY_MAX_PROVIDER_REQUEST_ID_BYTES: usize = 256;
@@ -61,18 +72,30 @@ struct ProviderEntry {
     lifecycle: AtomicU8,
     accepting_requests: AtomicBool,
     session: Mutex<Option<ProviderConnection>>,
+    diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
 }
 
 struct ProviderConnection {
+    // The RMCP service is dropped before its runtime and child. ManagedChild
+    // remains the sole owner of process-tree termination and reaping.
+    client: RunningService<RoleClient, ClientConfig>,
+    runtime: tokio::runtime::Runtime,
     child: ManagedChild,
-    stdin: Arc<Mutex<ChildStdin>>,
-    incoming: mpsc::Receiver<ReaderEvent>,
-    next_id: u64,
+    reader_fault: Arc<Mutex<Option<ReaderFault>>>,
+    diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
+    terminated: bool,
 }
 
-enum ReaderEvent {
-    Message(Result<Value, ReaderFault>),
-    Eof,
+struct ProviderTransport {
+    outgoing: tokio::sync::mpsc::Sender<TxJsonRpcMessage<RoleClient>>,
+    incoming: tokio::sync::mpsc::Receiver<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
+    reader_fault: Arc<Mutex<Option<ReaderFault>>>,
+}
+
+#[derive(Debug, Clone)]
+struct StderrRedactionContext {
+    secrets: Vec<String>,
+    paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,8 +103,10 @@ enum ReaderFault {
     Malformed,
     TooLarge,
     Io,
+    Eof,
     Stdin,
     NotificationFlood,
+    UnsupportedProtocolVersion,
 }
 
 struct ProviderFailure {
@@ -283,6 +308,7 @@ impl McpGatewayManager {
             McpGatewayRequest::ProviderStatus {
                 provider_id,
                 provider_instance_id,
+                include_diagnostics,
             } => {
                 let Some((provider, _, _)) =
                     self.exact_provider(&provider_id, &provider_instance_id)
@@ -291,6 +317,7 @@ impl McpGatewayManager {
                 };
                 McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
                     state: provider.lifecycle_state(),
+                    diagnostics: include_diagnostics.then(|| provider.diagnostics_snapshot()),
                 })
             }
             McpGatewayRequest::ToolsList {
@@ -320,6 +347,7 @@ impl McpGatewayManager {
                 arguments,
                 expected_schema,
                 allow_resource_links,
+                allow_embedded_resources,
             } => {
                 let Some((provider, timeout, max_description_bytes)) =
                     self.exact_provider(&provider_id, &provider_instance_id)
@@ -347,7 +375,13 @@ impl McpGatewayManager {
                             return Err(ProviderFailure::not_started("provider_timeout"));
                         }
                         self.commit_provider_dispatch(&provider)?;
-                        connection.tools_call(&name, arguments, remaining, allow_resource_links)
+                        connection.tools_call(
+                            &name,
+                            arguments,
+                            remaining,
+                            allow_resource_links,
+                            allow_embedded_resources,
+                        )
                     },
                 ) {
                     Ok(result) => {
@@ -440,6 +474,7 @@ impl ProviderEntry {
             lifecycle: AtomicU8::new(PROVIDER_NEVER_STARTED),
             accepting_requests: AtomicBool::new(true),
             session: Mutex::new(None),
+            diagnostics: Arc::new(Mutex::new(McpGatewayProviderDiagnostics::default())),
         }
     }
 
@@ -447,6 +482,7 @@ impl ProviderEntry {
         self.accepting_requests.store(false, Ordering::SeqCst);
         self.lifecycle
             .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
+        self.mark_retired();
         match self.session.try_lock() {
             Ok(mut session) => drop(session.take()),
             Err(TryLockError::WouldBlock) => {
@@ -469,6 +505,32 @@ impl ProviderEntry {
         drop(session.take());
         self.lifecycle
             .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
+        self.mark_retired();
+    }
+
+    fn diagnostics_snapshot(&self) -> McpGatewayProviderDiagnostics {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn update_diagnostics(&self, update: impl FnOnce(&mut McpGatewayProviderDiagnostics)) {
+        let mut diagnostics = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        update(&mut diagnostics);
+    }
+
+    fn mark_retired(&self) {
+        self.update_diagnostics(|diagnostics| {
+            diagnostics.phase = McpGatewayProviderPhase::Retired;
+            diagnostics.process_alive = false;
+            diagnostics.transport_connected = false;
+            diagnostics.protocol_initialized = false;
+            diagnostics.tools_discovered = false;
+        });
     }
 
     fn advertisement(&self) -> McpGatewayProvider {
@@ -504,6 +566,7 @@ impl ProviderEntry {
                     drop(session.take());
                     self.lifecycle
                         .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
+                    self.mark_retired();
                     return McpGatewayProviderState::ConnectionRetired;
                 }
             }
@@ -549,12 +612,31 @@ impl ProviderEntry {
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| ProviderFailure::not_started("provider_busy"))?;
         if session.is_none() {
-            match ProviderConnection::spawn(&self.config, remaining) {
+            self.update_diagnostics(|diagnostics| {
+                let last_successful_call_unix_ms = diagnostics.last_successful_call_unix_ms;
+                *diagnostics = McpGatewayProviderDiagnostics {
+                    phase: McpGatewayProviderPhase::Spawning,
+                    last_successful_call_unix_ms,
+                    ..McpGatewayProviderDiagnostics::default()
+                };
+            });
+            match ProviderConnection::spawn(&self.config, remaining, Arc::clone(&self.diagnostics))
+            {
                 Ok(connection) => {
                     self.lifecycle.store(PROVIDER_HEALTHY, Ordering::SeqCst);
                     *session = Some(connection);
                 }
                 Err(mut error) => {
+                    self.update_diagnostics(|diagnostics| {
+                        diagnostics.phase = McpGatewayProviderPhase::Failed;
+                        diagnostics.failure_stage =
+                            Some(provider_failure_stage(error.code).to_string());
+                        diagnostics.error_code = Some(error.code.to_string());
+                        diagnostics.process_alive = false;
+                        diagnostics.transport_connected = false;
+                        diagnostics.protocol_initialized = false;
+                        diagnostics.tools_discovered = false;
+                    });
                     self.lifecycle
                         .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
                     // Initialization is provider lifecycle setup, not the
@@ -574,6 +656,8 @@ impl ProviderEntry {
                 .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
             if let Some(mut connection) = session.take() {
                 connection.terminate();
+            } else {
+                self.mark_retired();
             }
             return Err(ProviderFailure::before_send("provider_timeout"));
         };
@@ -649,22 +733,34 @@ fn resolve_provider_cwd(
 
 fn validate_provider_tool_result_structure(result: &Value) -> Result<(), ProviderFailure> {
     // Preserve the existing JSON depth/node/string and 512 KiB non-image
-    // defenses while exempting only standard image.data from the generic
-    // JSON-string ceiling. The typed image validator applies its own stricter
-    // base64/decoded aggregate budget below.
+    // defenses while exempting only the separately bounded image.data and
+    // embedded resource.blob payloads from the generic JSON-string ceiling.
     let mut structural = result.clone();
     if let Some(items) = structural.get_mut("content").and_then(Value::as_array_mut) {
         for item in items {
-            let is_image = item.get("type").and_then(Value::as_str) == Some("image");
-            if is_image {
-                if let Some(data) = item
-                    .as_object_mut()
-                    .and_then(|object| object.get_mut("data"))
-                {
-                    if data.is_string() {
-                        *data = Value::String(String::new());
+            match item.get("type").and_then(Value::as_str) {
+                Some("image") => {
+                    if let Some(data) = item
+                        .as_object_mut()
+                        .and_then(|object| object.get_mut("data"))
+                    {
+                        if data.is_string() {
+                            *data = Value::String(String::new());
+                        }
                     }
                 }
+                Some("resource") => {
+                    if let Some(blob) = item
+                        .get_mut("resource")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|resource| resource.get_mut("blob"))
+                    {
+                        if blob.is_string() {
+                            *blob = Value::String(String::new());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -676,15 +772,70 @@ fn validate_provider_tool_result_structure(result: &Value) -> Result<(), Provide
     .map_err(|_| ProviderFailure::completed("invalid_provider_result"))
 }
 
+impl ProviderTransport {
+    fn new(
+        outgoing: tokio::sync::mpsc::Sender<TxJsonRpcMessage<RoleClient>>,
+        incoming: tokio::sync::mpsc::Receiver<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
+        reader_fault: Arc<Mutex<Option<ReaderFault>>>,
+    ) -> Self {
+        Self {
+            outgoing,
+            incoming,
+            reader_fault,
+        }
+    }
+}
+
+impl Transport<RoleClient> for ProviderTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let outgoing = self.outgoing.clone();
+        async move {
+            outgoing.send(item).await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP provider stdio transport is closed",
+                )
+            })
+        }
+    }
+
+    fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
+        async {
+            match self.incoming.recv().await {
+                Some(Ok(message)) => Some(message),
+                Some(Err(fault)) => {
+                    *self
+                        .reader_fault
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fault);
+                    None
+                }
+                None => None,
+            }
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+}
+
 impl ProviderConnection {
     fn spawn(
         config: &McpGatewayProviderConfig,
         timeout: Duration,
+        diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
     ) -> Result<Self, ProviderFailure> {
         // Resolve the complete operator-declared execution context before
         // creating the child. Missing env sources or unavailable cwd therefore
         // cannot produce a partially initialized provider process.
         let environment = resolve_provider_environment(config)?;
+        let redaction = build_stderr_redaction_context(config, &environment);
         let cwd = resolve_provider_cwd(config)?;
         let mut command = Command::new(&config.executable);
         command
@@ -705,6 +856,14 @@ impl ProviderConnection {
             .stderr(Stdio::piped());
         let mut child = ManagedChild::spawn_background(&mut command)
             .map_err(|_| ProviderFailure::before_send("provider_spawn_failed"))?;
+        update_provider_diagnostics(&diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Spawned;
+            snapshot.process_alive = true;
+            snapshot.transport_connected = false;
+            snapshot.protocol_initialized = false;
+            snapshot.tools_discovered = false;
+        });
+
         let stdin = child
             .child_mut()
             .stdin
@@ -720,43 +879,160 @@ impl ProviderConnection {
             .stderr
             .take()
             .ok_or_else(|| ProviderFailure::before_send("provider_stdio_unavailable"))?;
-        let (sender, incoming) = mpsc::sync_channel(8);
-        let stdin = Arc::new(Mutex::new(stdin));
-        let reader_stdin = Arc::clone(&stdin);
+
+        // Both directions use bounded Tokio channels. Blocking OS pipe I/O is
+        // confined to dedicated threads; RMCP owns JSON-RPC correlation,
+        // notifications, server requests, cancellation, and protocol lifecycle.
+        let (incoming_sender, incoming_receiver) = tokio::sync::mpsc::channel(8);
+        let (outgoing_sender, outgoing_receiver) = tokio::sync::mpsc::channel(8);
+        let reader_fault = Arc::new(Mutex::new(None));
+
+        let stdout_sender = incoming_sender.clone();
         std::thread::Builder::new()
             .name(format!("wc-mcp-{}", config.id))
-            .spawn(move || provider_stdout_reader(stdout, sender, reader_stdin))
-            .map_err(|_| ProviderFailure::before_send("provider_reader_unavailable"))?;
-        std::thread::Builder::new()
-            .name(format!("wc-mcp-stderr-{}", config.id))
-            .spawn(move || {
-                // Stderr is diagnostic-only and intentionally discarded. It
-                // never enters protocol parsing, HTTP results, or audit data.
-                let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
-            })
+            .spawn(move || provider_stdout_reader(stdout, stdout_sender))
             .map_err(|_| ProviderFailure::before_send("provider_reader_unavailable"))?;
 
-        let mut connection = Self {
-            child,
-            stdin,
-            incoming,
-            next_id: 1,
+        let writer_sender = incoming_sender.clone();
+        std::thread::Builder::new()
+            .name(format!("wc-mcp-stdin-{}", config.id))
+            .spawn(move || provider_stdin_writer(stdin, outgoing_receiver, writer_sender))
+            .map_err(|_| ProviderFailure::before_send("provider_writer_unavailable"))?;
+
+        let stderr_diagnostics = Arc::clone(&diagnostics);
+        std::thread::Builder::new()
+            .name(format!("wc-mcp-stderr-{}", config.id))
+            .spawn(move || provider_stderr_reader(stderr, stderr_diagnostics, redaction))
+            .map_err(|_| ProviderFailure::before_send("provider_reader_unavailable"))?;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|_| ProviderFailure::before_send("provider_runtime_unavailable"))?;
+
+        let transport = ProviderTransport::new(
+            outgoing_sender,
+            incoming_receiver,
+            Arc::clone(&reader_fault),
+        );
+        let client_config = ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("webcodex-runner-mcp-gateway", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
+
+        update_provider_diagnostics(&diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Initializing;
+            snapshot.process_alive = true;
+            snapshot.transport_connected = true;
+        });
+
+        let initialized = runtime.block_on(async {
+            tokio::time::timeout(timeout, client_config.serve(transport)).await
+        });
+        let client = match initialized {
+            Ok(Ok(client)) => client,
+            Ok(Err(_)) => {
+                let code = reader_fault
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .map(reader_fault_code)
+                    .unwrap_or("provider_initialize_invalid");
+                update_provider_diagnostics(&diagnostics, |snapshot| {
+                    snapshot.phase = McpGatewayProviderPhase::Failed;
+                    snapshot.failure_stage = Some("initialize".to_string());
+                    snapshot.error_code = Some(code.to_string());
+                    snapshot.process_alive = true;
+                    snapshot.transport_connected = false;
+                    snapshot.protocol_initialized = false;
+                    snapshot.tools_discovered = false;
+                });
+                return Err(ProviderFailure::before_send(code));
+            }
+            Err(_) => {
+                update_provider_diagnostics(&diagnostics, |snapshot| {
+                    snapshot.phase = McpGatewayProviderPhase::Failed;
+                    snapshot.failure_stage = Some("initialize".to_string());
+                    snapshot.error_code = Some("provider_timeout".to_string());
+                    snapshot.process_alive = true;
+                    snapshot.transport_connected = false;
+                    snapshot.protocol_initialized = false;
+                    snapshot.tools_discovered = false;
+                });
+                return Err(ProviderFailure::before_send("provider_timeout"));
+            }
         };
-        let initialized = connection.request(
-            "initialize",
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "webcodex-runner-mcp-gateway",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-            timeout,
-        )?;
-        validate_initialize_result(&initialized)?;
-        connection.send_notification("notifications/initialized", json!({}))?;
-        Ok(connection)
+
+        let peer_info = client
+            .peer()
+            .peer_info()
+            .ok_or_else(|| ProviderFailure::before_send("provider_initialize_invalid"))?;
+        let negotiated_version = peer_info.protocol_version.clone();
+        if !ProtocolVersion::KNOWN_VERSIONS.contains(&negotiated_version)
+            || !negotiated_version.has_initialize()
+        {
+            update_provider_diagnostics(&diagnostics, |snapshot| {
+                snapshot.phase = McpGatewayProviderPhase::Failed;
+                snapshot.failure_stage = Some("initialize".to_string());
+                snapshot.error_code = Some("provider_protocol_version_unsupported".to_string());
+                snapshot.process_alive = true;
+                snapshot.transport_connected = true;
+                snapshot.protocol_initialized = false;
+            });
+            return Err(ProviderFailure::before_send(
+                "provider_protocol_version_unsupported",
+            ));
+        }
+        if peer_info.capabilities.tools.is_none()
+            || peer_info.server_info.as_ref().is_none_or(|info| {
+                info.name.trim().is_empty()
+                    || info.version.trim().is_empty()
+                    || info.name.len() > 128
+                    || info.version.len() > 128
+                    || info.name.chars().any(char::is_control)
+                    || info.version.chars().any(char::is_control)
+            })
+        {
+            update_provider_diagnostics(&diagnostics, |snapshot| {
+                snapshot.phase = McpGatewayProviderPhase::Failed;
+                snapshot.failure_stage = Some("initialize".to_string());
+                snapshot.error_code = Some("provider_initialize_invalid".to_string());
+                snapshot.process_alive = true;
+                snapshot.transport_connected = true;
+                snapshot.protocol_initialized = false;
+            });
+            return Err(ProviderFailure::before_send("provider_initialize_invalid"));
+        }
+
+        // Tool schemas are preflighted for every call. Disable RMCP's optional
+        // response cache so a provider-supplied TTL cannot hide schema changes.
+        runtime.block_on(
+            client
+                .peer()
+                .set_response_cache_config(ClientCacheConfig::disabled()),
+        );
+        let negotiated_protocol_version = negotiated_version.to_string();
+        update_provider_diagnostics(&diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Initialized;
+            snapshot.process_alive = true;
+            snapshot.transport_connected = true;
+            snapshot.protocol_initialized = true;
+            snapshot.tools_discovered = false;
+            snapshot.negotiated_protocol_version = Some(negotiated_protocol_version);
+            snapshot.failure_stage = None;
+            snapshot.error_code = None;
+        });
+
+        Ok(Self {
+            client,
+            runtime,
+            child,
+            reader_fault,
+            diagnostics,
+            terminated: false,
+        })
     }
 
     fn tools_list(
@@ -764,95 +1040,47 @@ impl ProviderConnection {
         timeout: Duration,
         max_description_bytes: usize,
     ) -> Result<Vec<McpGatewayTool>, ProviderFailure> {
-        let result = self.request("tools/list", json!({}), timeout)?;
-        let encoded = serde_json::to_vec(&result)
-            .map_err(|_| ProviderFailure::completed("invalid_provider_tools"))?;
-        if encoded.len() > MCP_GATEWAY_MAX_MESSAGE_BYTES {
-            return Err(ProviderFailure::completed("invalid_provider_tools"));
-        }
-        let object = result
-            .as_object()
-            .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
-        if object
-            .get("nextCursor")
-            .is_some_and(|cursor| !cursor.is_null())
-        {
-            return Err(ProviderFailure::completed(
-                "provider_pagination_unsupported",
-            ));
-        }
-        let raw_tools = object
-            .get("tools")
-            .and_then(Value::as_array)
-            .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
-        if raw_tools.len() > MCP_GATEWAY_MAX_TOOL_COUNT {
-            return Err(ProviderFailure::completed("invalid_provider_tools"));
-        }
-        // The catalog has an aggregate byte/count bound; each tool gets its own
-        // JSON node budget. Validate other response fields independently too.
-        let mut envelope = object.clone();
-        envelope.insert("tools".to_string(), json!([]));
-        validate_json_value(
-            &Value::Object(envelope),
-            MCP_GATEWAY_MAX_MESSAGE_BYTES,
-            "provider tools response",
-        )
-        .map_err(|_| ProviderFailure::completed("invalid_provider_tools"))?;
-        let mut tools = Vec::with_capacity(raw_tools.len());
-        for raw in raw_tools {
-            // Keep the tools/list wrapper so the existing depth bound is unchanged.
-            validate_json_value(
-                &json!({"tools": [raw]}),
-                MCP_GATEWAY_MAX_MESSAGE_BYTES,
-                "provider tool",
+        update_provider_diagnostics(&self.diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Listing;
+        });
+        let response = self.runtime.block_on(async {
+            tokio::time::timeout(
+                timeout,
+                self.client
+                    .peer()
+                    .list_all_tools_with_max_pages(MCP_GATEWAY_MAX_TOOLS_LIST_PAGES),
             )
+            .await
+        });
+        let listed = match response {
+            Err(_) => {
+                self.record_failure("tools_list", "provider_timeout", true);
+                return Err(ProviderFailure::after_send("provider_timeout"));
+            }
+            Ok(Err(error)) => {
+                return Err(self.service_failure(error, "tools_list", "invalid_provider_tools"));
+            }
+            Ok(Ok(listed)) => listed,
+        };
+        let result = serde_json::to_value(&listed.items)
+            .map(|tools| json!({ "tools": tools }))
             .map_err(|_| ProviderFailure::completed("invalid_provider_tools"))?;
-            let object = raw
-                .as_object()
-                .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
-            let name = object
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
-            let title = object
-                .get("title")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))
-                })
-                .transpose()?;
-            let description = object
-                .get("description")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))
-                })
-                .transpose()?;
-            let input_schema = object
-                .get("inputSchema")
-                .cloned()
-                .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
-            let output_schema = object.get("outputSchema").cloned();
-            let annotations = object.get("annotations").cloned();
-            let meta = object.get("_meta").cloned();
-            tools.push(McpGatewayTool {
-                name: name.to_string(),
-                title,
-                description,
-                input_schema,
-                output_schema,
-                annotations,
-                meta,
-            });
+        let tools = parse_provider_tools(result, max_description_bytes);
+        match tools {
+            Ok(tools) => {
+                update_provider_diagnostics(&self.diagnostics, |snapshot| {
+                    snapshot.phase = McpGatewayProviderPhase::Ready;
+                    snapshot.tools_discovered = true;
+                    snapshot.failure_stage = None;
+                    snapshot.error_code = None;
+                });
+                Ok(tools)
+            }
+            Err(error) => {
+                self.record_failure("tools_list", error.code, false);
+                Err(error)
+            }
         }
-        validate_tools_with_description_limit(&tools, max_description_bytes).map_err(|error| {
-            ProviderFailure::completed("invalid_provider_tools").with_detail(error)
-        })?;
-        Ok(tools)
     }
 
     fn tools_call(
@@ -861,239 +1089,130 @@ impl ProviderConnection {
         arguments: Value,
         timeout: Duration,
         allow_resource_links: bool,
+        allow_embedded_resources: bool,
     ) -> Result<McpGatewayToolResult, ProviderFailure> {
-        // Outer MCP caller metadata deliberately stops at the WebCodex trust
-        // boundary. Provider tools/call receives only gateway-owned fields.
-        let params = json!({"name": name, "arguments": arguments});
-        let result = self.request("tools/call", params, timeout)?;
-        validate_provider_tool_result_structure(&result)?;
-        let object = result
+        // Caller metadata deliberately stops at the WebCodex trust boundary.
+        // call_tool sends exactly one request; no automatic tool replay is allowed.
+        let arguments = arguments
             .as_object()
-            .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))?;
-        let raw_content = object
-            .get("content")
-            .and_then(Value::as_array)
-            .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))?;
-        let mut content = Vec::with_capacity(raw_content.len());
-        for item in raw_content {
-            let item = item
-                .as_object()
-                .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))?;
-            let content_type = item
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))?;
-            match content_type {
-                "text" => {
-                    let text = item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))?;
-                    content.push(McpGatewayContent::Text {
-                        text: text.to_string(),
-                    });
-                }
-                "image" => {
-                    let data = item
-                        .get("data")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))?;
-                    let mime_type = item
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))?;
-                    content.push(McpGatewayContent::Image {
-                        data: data.to_string(),
-                        mime_type: mime_type.to_string(),
-                    });
-                }
-                "resource_link" => {
-                    if !allow_resource_links {
-                        // An old Server cannot decode this result variant. Since
-                        // tools/call completed, send a deterministic completed error.
-                        return Err(ProviderFailure::completed("unsupported_provider_content"));
-                    }
-                    let link = serde_json::from_value(Value::Object(item.clone()))
-                        .map_err(|_| ProviderFailure::completed("invalid_provider_result"))?;
-                    content.push(link);
-                }
-                _ => {
+            .cloned()
+            .ok_or_else(|| ProviderFailure::not_started("invalid_bridge_request"))?;
+        let params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
+        update_provider_diagnostics(&self.diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Calling;
+        });
+        let response = self.runtime.block_on(async {
+            tokio::time::timeout(timeout, self.client.peer().call_tool(params)).await
+        });
+        let provider_result = match response {
+            Err(_) => {
+                self.record_failure("tools_call", "provider_timeout", true);
+                return Err(ProviderFailure::after_send("provider_timeout"));
+            }
+            Ok(Err(error)) => {
+                return Err(self.service_failure(error, "tools_call", "invalid_provider_result"));
+            }
+            Ok(Ok(result)) => result,
+        };
+
+        let raw_result = serde_json::to_value(&provider_result)
+            .map_err(|_| ProviderFailure::completed("invalid_provider_result"))?;
+        validate_provider_tool_result_structure(&raw_result)?;
+        let mut content = Vec::with_capacity(provider_result.content.len());
+        for block in provider_result.content {
+            match &block {
+                ContentBlock::Resource(_) if !allow_embedded_resources => {
+                    self.record_failure("tools_call", "unsupported_provider_content", false);
                     return Err(ProviderFailure::completed("unsupported_provider_content"));
                 }
+                ContentBlock::ResourceLink(_) if !allow_resource_links => {
+                    self.record_failure("tools_call", "unsupported_provider_content", false);
+                    return Err(ProviderFailure::completed("unsupported_provider_content"));
+                }
+                ContentBlock::Audio(_) => {
+                    self.record_failure("tools_call", "unsupported_provider_content", false);
+                    return Err(ProviderFailure::completed("unsupported_provider_content"));
+                }
+                _ => {}
             }
+            let value = serde_json::to_value(block)
+                .map_err(|_| ProviderFailure::completed("invalid_provider_result"))?;
+            let item = serde_json::from_value::<McpGatewayContent>(value)
+                .map_err(|_| ProviderFailure::completed("invalid_provider_result"))?;
+            content.push(item);
         }
         let result = McpGatewayToolResult {
             content,
-            structured_content: object.get("structuredContent").cloned(),
-            is_error: object
-                .get("isError")
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .ok_or_else(|| ProviderFailure::completed("invalid_provider_result"))
-                })
-                .transpose()?
-                .unwrap_or(false),
+            structured_content: provider_result.structured_content,
+            is_error: provider_result.is_error.unwrap_or(false),
         };
-        validate_tool_result(&result)
-            .map_err(|_| ProviderFailure::completed("invalid_provider_result"))?;
+        if validate_tool_result(&result).is_err() {
+            self.record_failure("tools_call", "invalid_provider_result", false);
+            return Err(ProviderFailure::completed("invalid_provider_result"));
+        }
+        update_provider_diagnostics(&self.diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Ready;
+            snapshot.tools_discovered = true;
+            snapshot.last_successful_call_unix_ms = Some(current_unix_ms());
+            snapshot.failure_stage = None;
+            snapshot.error_code = None;
+        });
         Ok(result)
     }
 
-    fn request(
-        &mut self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, ProviderFailure> {
-        let mut ignored_notifications = 0usize;
-        loop {
-            match self.incoming.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) | Ok(ReaderEvent::Eof) => {
-                    return Err(ProviderFailure::before_send("provider_eof"));
-                }
-                Ok(ReaderEvent::Message(Ok(message))) => {
-                    if is_provider_notification(&message) {
-                        ignored_notifications += 1;
-                        if ignored_notifications > MCP_GATEWAY_MAX_IGNORED_NOTIFICATIONS {
-                            return Err(ProviderFailure::before_send(
-                                "provider_notification_flood",
-                            ));
-                        }
-                        continue;
-                    }
-                    if message.get("method").is_some() {
-                        return Err(ProviderFailure::before_send(
-                            "provider_callbacks_unsupported",
-                        ));
-                    }
-                    let response_id = message
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(u64::MAX);
-                    return Err(ProviderFailure::before_send(
-                        if response_id < self.next_id {
-                            "provider_duplicate_response_id"
-                        } else {
-                            "provider_unknown_response_id"
-                        },
-                    ));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::Malformed))) => {
-                    return Err(ProviderFailure::before_send("provider_malformed_json"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::TooLarge))) => {
-                    return Err(ProviderFailure::before_send("provider_message_too_large"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::NotificationFlood))) => {
-                    return Err(ProviderFailure::before_send("provider_notification_flood"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::Io))) => {
-                    return Err(ProviderFailure::before_send("provider_stdout_failed"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::Stdin))) => {
-                    return Err(ProviderFailure::before_send("provider_stdin_failed"));
-                }
-            }
-        }
-
-        let id = self.next_id;
-        self.next_id = id.checked_add(1).ok_or_else(|| {
-            // Reusing a saturated ID would lose request-response correlation.
-            // Retire this connection before writing; only a later explicit
-            // request may reconnect, never replay the exhausted request.
-            ProviderFailure::before_send("provider_request_id_exhausted")
-        })?;
-        let message = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let mut encoded = serde_json::to_vec(&message)
-            .map_err(|_| ProviderFailure::before_send("provider_request_invalid"))?;
-        if encoded.len() > MCP_GATEWAY_MAX_MESSAGE_BYTES {
-            return Err(ProviderFailure::before_send("provider_request_too_large"));
-        }
-        encoded.push(b'\n');
-        self.stdin
+    fn service_failure(
+        &self,
+        error: ServiceError,
+        stage: &str,
+        unexpected_code: &'static str,
+    ) -> ProviderFailure {
+        let failure = if let Some(fault) = self
+            .reader_fault
             .lock()
-            .map_err(|_| ProviderFailure::after_send("provider_stdin_failed"))?
-            .write_all(&encoded)
-            .map_err(|_| ProviderFailure::after_send("provider_stdin_failed"))?;
-
-        let deadline = Instant::now() + timeout;
-        let mut ignored_notifications = 0usize;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(ProviderFailure::after_send("provider_timeout"));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            ProviderFailure::after_send(reader_fault_code(fault))
+        } else {
+            match error {
+                ServiceError::McpError(_) => ProviderFailure::rpc_error(),
+                ServiceError::TransportSend(_) => {
+                    ProviderFailure::after_send("provider_stdin_failed")
+                }
+                ServiceError::TransportClosed => ProviderFailure::after_send("provider_eof"),
+                ServiceError::Timeout { .. } => ProviderFailure::after_send("provider_timeout"),
+                ServiceError::ListPaginationExceeded { .. } => {
+                    ProviderFailure::completed("provider_pagination_limit")
+                }
+                ServiceError::UnexpectedResponse => ProviderFailure::completed(unexpected_code),
+                ServiceError::Cancelled { .. } => ProviderFailure::after_send("provider_cancelled"),
+                _ => ProviderFailure::after_send("provider_protocol_error"),
             }
-            let response = match self.incoming.recv_timeout(remaining) {
-                Ok(ReaderEvent::Message(Ok(response))) => response,
-                Ok(ReaderEvent::Message(Err(ReaderFault::Malformed))) => {
-                    return Err(ProviderFailure::after_send("provider_malformed_json"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::TooLarge))) => {
-                    return Err(ProviderFailure::after_send("provider_message_too_large"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::NotificationFlood))) => {
-                    return Err(ProviderFailure::after_send("provider_notification_flood"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::Io))) => {
-                    return Err(ProviderFailure::after_send("provider_stdout_failed"));
-                }
-                Ok(ReaderEvent::Message(Err(ReaderFault::Stdin))) => {
-                    return Err(ProviderFailure::after_send("provider_stdin_failed"));
-                }
-                Ok(ReaderEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(ProviderFailure::after_send("provider_eof"));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(ProviderFailure::after_send("provider_timeout"));
-                }
-            };
-            if is_provider_notification(&response) {
-                ignored_notifications += 1;
-                if ignored_notifications > MCP_GATEWAY_MAX_IGNORED_NOTIFICATIONS {
-                    return Err(ProviderFailure::after_send("provider_notification_flood"));
-                }
-                continue;
-            }
-            if response.get("method").is_some() {
-                return Err(ProviderFailure::after_send(
-                    "provider_callbacks_unsupported",
-                ));
-            }
-            return validate_rpc_response(response, id);
-        }
+        };
+        self.record_failure(stage, failure.code, failure.fatal);
+        failure
     }
 
-    fn send_notification(&mut self, method: &str, params: Value) -> Result<(), ProviderFailure> {
-        let message = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
+    fn record_failure(&self, stage: &str, code: &'static str, fatal: bool) {
+        update_provider_diagnostics(&self.diagnostics, |snapshot| {
+            snapshot.phase = if fatal {
+                McpGatewayProviderPhase::Failed
+            } else {
+                McpGatewayProviderPhase::Ready
+            };
+            snapshot.failure_stage = Some(stage.to_string());
+            snapshot.error_code = Some(code.to_string());
         });
-        let mut encoded = serde_json::to_vec(&message)
-            .map_err(|_| ProviderFailure::before_send("provider_request_invalid"))?;
-        if encoded.len() > MCP_GATEWAY_MAX_MESSAGE_BYTES {
-            return Err(ProviderFailure::before_send("provider_request_too_large"));
-        }
-        encoded.push(b'\n');
-        self.stdin
-            .lock()
-            .map_err(|_| ProviderFailure::before_send("provider_stdin_failed"))?
-            .write_all(&encoded)
-            .map_err(|_| ProviderFailure::before_send("provider_stdin_failed"))
     }
 
     fn terminate(&mut self) {
-        // Never let provider cleanup turn Runner shutdown into an unbounded
-        // wait. ManagedChild owns the complete process tree; force termination
-        // first, then spend one shared bounded deadline confirming tree exit
-        // and reaping the direct child. Drop remains the final fail-safe.
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        // ManagedChild remains the sole process-tree owner. Termination and
+        // reaping share one bounded deadline; the RMCP service/runtime are
+        // dropped immediately afterward and never outlive this child.
         let deadline = Instant::now() + Duration::from_secs(1);
         let _ = self.child.terminate_tree();
         let _ = self
@@ -1101,16 +1220,23 @@ impl ProviderConnection {
             .wait_tree_exit(deadline.saturating_duration_since(Instant::now()));
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
+                Ok(Some(_)) | Err(_) => break,
                 Ok(None) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        return;
+                        break;
                     }
                     std::thread::sleep(Duration::from_millis(10).min(remaining));
                 }
             }
         }
+        update_provider_diagnostics(&self.diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Retired;
+            snapshot.process_alive = false;
+            snapshot.transport_connected = false;
+            snapshot.protocol_initialized = false;
+            snapshot.tools_discovered = false;
+        });
     }
 }
 
@@ -1118,6 +1244,271 @@ impl Drop for ProviderConnection {
     fn drop(&mut self) {
         self.terminate();
     }
+}
+
+fn parse_provider_tools(
+    result: Value,
+    max_description_bytes: usize,
+) -> Result<Vec<McpGatewayTool>, ProviderFailure> {
+    let encoded = serde_json::to_vec(&result)
+        .map_err(|_| ProviderFailure::completed("invalid_provider_tools"))?;
+    if encoded.len() > MCP_GATEWAY_MAX_MESSAGE_BYTES {
+        return Err(ProviderFailure::completed("invalid_provider_tools"));
+    }
+    let object = result
+        .as_object()
+        .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
+    let raw_tools = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
+    if raw_tools.len() > MCP_GATEWAY_MAX_TOOL_COUNT {
+        return Err(ProviderFailure::completed("invalid_provider_tools"));
+    }
+    // The catalog has an aggregate byte/count bound; each tool gets its own
+    // JSON node budget. Validate other response fields independently too.
+    let mut envelope = object.clone();
+    envelope.insert("tools".to_string(), json!([]));
+    validate_json_value(
+        &Value::Object(envelope),
+        MCP_GATEWAY_MAX_MESSAGE_BYTES,
+        "provider tools response",
+    )
+    .map_err(|_| ProviderFailure::completed("invalid_provider_tools"))?;
+    let mut tools = Vec::with_capacity(raw_tools.len());
+    for raw in raw_tools {
+        validate_json_value(
+            &json!({"tools": [raw]}),
+            MCP_GATEWAY_MAX_MESSAGE_BYTES,
+            "provider tool",
+        )
+        .map_err(|_| ProviderFailure::completed("invalid_provider_tools"))?;
+        let object = raw
+            .as_object()
+            .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
+        let title = object
+            .get("title")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))
+            })
+            .transpose()?;
+        let description = object
+            .get("description")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))
+            })
+            .transpose()?;
+        let input_schema = object
+            .get("inputSchema")
+            .cloned()
+            .ok_or_else(|| ProviderFailure::completed("invalid_provider_tools"))?;
+        let output_schema = object.get("outputSchema").cloned();
+        let annotations = object.get("annotations").cloned();
+        let meta = object.get("_meta").cloned();
+        tools.push(McpGatewayTool {
+            name: name.to_string(),
+            title,
+            description,
+            input_schema,
+            output_schema,
+            annotations,
+            meta,
+        });
+    }
+    validate_tools_with_description_limit(&tools, max_description_bytes)
+        .map_err(|error| ProviderFailure::completed("invalid_provider_tools").with_detail(error))?;
+    Ok(tools)
+}
+
+fn reader_fault_code(fault: ReaderFault) -> &'static str {
+    match fault {
+        ReaderFault::Malformed => "provider_malformed_json",
+        ReaderFault::TooLarge => "provider_message_too_large",
+        ReaderFault::Io => "provider_stdout_failed",
+        ReaderFault::Eof => "provider_eof",
+        ReaderFault::Stdin => "provider_stdin_failed",
+        ReaderFault::NotificationFlood => "provider_notification_flood",
+        ReaderFault::UnsupportedProtocolVersion => "provider_protocol_version_unsupported",
+    }
+}
+
+fn provider_failure_stage(code: &str) -> &'static str {
+    if code.contains("initialize")
+        || code.contains("protocol_version")
+        || code == "provider_timeout"
+    {
+        "initialize"
+    } else if code.contains("spawn")
+        || code.contains("stdio")
+        || code.contains("reader")
+        || code.contains("writer")
+        || code.contains("runtime")
+        || code.contains("env_")
+        || code.contains("cwd")
+    {
+        "spawn"
+    } else {
+        "transport"
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn update_provider_diagnostics(
+    diagnostics: &Arc<Mutex<McpGatewayProviderDiagnostics>>,
+    update: impl FnOnce(&mut McpGatewayProviderDiagnostics),
+) {
+    let mut snapshot = diagnostics
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    update(&mut snapshot);
+}
+
+fn build_stderr_redaction_context(
+    config: &McpGatewayProviderConfig,
+    environment: &[(String, std::ffi::OsString)],
+) -> StderrRedactionContext {
+    let mut secrets = environment
+        .iter()
+        .map(|(_, value)| value.to_string_lossy().into_owned())
+        .filter(|value| value.len() >= 4)
+        .collect::<Vec<_>>();
+    secrets.extend(
+        config
+            .args
+            .iter()
+            .filter(|argument| argument.len() >= 4)
+            .cloned(),
+    );
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets.dedup();
+
+    let mut paths = vec![config.executable.clone()];
+    if let Some(cwd) = config.cwd.as_ref() {
+        paths.push(cwd.clone());
+    }
+    if let Ok(current_dir) = std::env::current_dir() {
+        paths.push(current_dir.to_string_lossy().into_owned());
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            let value = value.to_string_lossy().into_owned();
+            if !value.is_empty() {
+                paths.push(value);
+            }
+        }
+    }
+    paths.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    paths.dedup();
+    StderrRedactionContext { secrets, paths }
+}
+
+fn redact_stderr_line(line: &str, context: &StderrRedactionContext) -> String {
+    let mut redacted = line.to_string();
+    for secret in &context.secrets {
+        if !secret.is_empty() {
+            redacted = redacted.replace(secret, "[REDACTED]");
+        }
+    }
+    for path in &context.paths {
+        if !path.is_empty() {
+            redacted = redacted.replace(path, "[PATH]");
+        }
+    }
+    for prefix in [
+        "authorization: bearer ",
+        "bearer ",
+        "access_token=",
+        "refresh_token=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "password=",
+        "secret=",
+    ] {
+        redact_value_after_prefix(&mut redacted, prefix);
+    }
+    for prefix in [
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "sk-",
+        "ya29.",
+    ] {
+        redact_token_prefix(&mut redacted, prefix);
+    }
+    let mut safe = redacted
+        .chars()
+        .filter(|character| !character.is_control() || *character == '\t')
+        .collect::<String>();
+    truncate_utf8(&mut safe, 2048);
+    safe
+}
+
+fn redact_value_after_prefix(value: &mut String, prefix: &str) {
+    let lower = value.to_ascii_lowercase();
+    let Some(index) = lower.find(prefix) else {
+        return;
+    };
+    let start = index + prefix.len();
+    let end = value[start..]
+        .find(|character: char| {
+            character.is_whitespace() || matches!(character, ',' | ';' | '"' | '\'' | '&')
+        })
+        .map(|offset| start + offset)
+        .unwrap_or(value.len());
+    if end > start {
+        value.replace_range(start..end, "[REDACTED]");
+    }
+}
+
+fn redact_token_prefix(value: &mut String, prefix: &str) {
+    let Some(start) = value.find(prefix) else {
+        return;
+    };
+    let end = value[start..]
+        .find(|character: char| {
+            character.is_whitespace() || matches!(character, ',' | ';' | '"' | '\'' | '&')
+        })
+        .map(|offset| start + offset)
+        .unwrap_or(value.len());
+    value.replace_range(start..end, "[REDACTED]");
+}
+
+fn truncate_utf8(value: &mut String, max_bytes: usize) {
+    if value.len() <= max_bytes {
+        return;
+    }
+    let mut boundary = max_bytes;
+    while !value.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    value.truncate(boundary);
 }
 
 #[derive(Default)]
@@ -1146,66 +1537,173 @@ impl UnsolicitedWindow {
 }
 
 fn provider_stdout_reader(
-    stdout: std::process::ChildStdout,
-    sender: mpsc::SyncSender<ReaderEvent>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdout: ChildStdout,
+    sender: tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut unsolicited_window = UnsolicitedWindow::default();
     loop {
-        let event = match read_bounded_line(&mut reader) {
-            Ok(Some(line)) => match serde_json::from_slice::<Value>(&line) {
-                Ok(message) => {
-                    if is_provider_notification(&message) {
-                        if unsolicited_window.exceeded(Instant::now()) {
-                            ReaderEvent::Message(Err(ReaderFault::NotificationFlood))
-                        } else {
-                            continue;
-                        }
-                    } else if let Some(request_id) = provider_request_id(&message) {
-                        if unsolicited_window.exceeded(Instant::now()) {
-                            return send_reader_fault(&sender, ReaderFault::NotificationFlood);
-                        }
-                        let reply = if message.get("method").and_then(Value::as_str) == Some("ping")
-                        {
-                            json!({"jsonrpc": "2.0", "id": request_id, "result": {}})
-                        } else {
-                            json!({"jsonrpc": "2.0", "id": request_id,
-                                "error": {"code": -32601, "message": "Method not found"}})
-                        };
-                        let result = serde_json::to_vec(&reply)
-                            .map_err(|_| ReaderFault::Stdin)
-                            .and_then(|mut data| {
-                                data.push(b'\n');
-                                stdin
-                                    .lock()
-                                    .map_err(|_| ReaderFault::Stdin)?
-                                    .write_all(&data)
-                                    .map_err(|_| ReaderFault::Stdin)
-                            });
-                        match result {
-                            Ok(()) => continue,
-                            Err(fault) => ReaderEvent::Message(Err(fault)),
-                        }
-                    } else {
-                        unsolicited_window.reset();
-                        ReaderEvent::Message(Ok(message))
-                    }
-                }
-                Err(_) => ReaderEvent::Message(Err(ReaderFault::Malformed)),
-            },
-            Ok(None) => ReaderEvent::Eof,
-            Err(fault) => ReaderEvent::Message(Err(fault)),
+        let line = match read_bounded_line(&mut reader) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                send_provider_reader_fault(&sender, ReaderFault::Eof);
+                return;
+            }
+            Err(fault) => {
+                send_provider_reader_fault(&sender, fault);
+                return;
+            }
         };
-        let terminal = !matches!(&event, ReaderEvent::Message(Ok(_)));
-        if sender.send(event).is_err() || terminal {
+        let value = match serde_json::from_slice::<Value>(&line) {
+            Ok(value) => value,
+            Err(_) => {
+                send_provider_reader_fault(&sender, ReaderFault::Malformed);
+                return;
+            }
+        };
+        if is_provider_notification(&value) || provider_request_id(&value).is_some() {
+            if unsolicited_window.exceeded(Instant::now()) {
+                send_provider_reader_fault(&sender, ReaderFault::NotificationFlood);
+                return;
+            }
+        } else {
+            unsolicited_window.reset();
+        }
+        // Validate the initialize result before handing it to rmcp. The SDK
+        // sends notifications/initialized as part of serve(); accepting an
+        // unknown version here would otherwise emit that notification before
+        // the Gateway's post-initialize defense-in-depth check can reject it.
+        if let Some(protocol_version) = value
+            .pointer("/result/protocolVersion")
+            .and_then(Value::as_str)
+        {
+            let supported = ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .find(|known| known.to_string() == protocol_version)
+                .is_some_and(ProtocolVersion::has_initialize);
+            if !supported {
+                send_provider_reader_fault(&sender, ReaderFault::UnsupportedProtocolVersion);
+                return;
+            }
+        }
+        let message = match serde_json::from_value::<RxJsonRpcMessage<RoleClient>>(value) {
+            Ok(message) => message,
+            Err(_) => {
+                send_provider_reader_fault(&sender, ReaderFault::Malformed);
+                return;
+            }
+        };
+        if sender.blocking_send(Ok(message)).is_err() {
             return;
         }
     }
 }
 
-fn send_reader_fault(sender: &mpsc::SyncSender<ReaderEvent>, fault: ReaderFault) {
-    let _ = sender.send(ReaderEvent::Message(Err(fault)));
+fn send_provider_reader_fault(
+    sender: &tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
+    fault: ReaderFault,
+) {
+    let _ = sender.blocking_send(Err(fault));
+}
+
+fn provider_stdin_writer(
+    mut stdin: ChildStdin,
+    mut receiver: tokio::sync::mpsc::Receiver<TxJsonRpcMessage<RoleClient>>,
+    fault_sender: tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
+) {
+    while let Some(message) = receiver.blocking_recv() {
+        let mut encoded = match serde_json::to_vec(&message) {
+            Ok(encoded) => encoded,
+            Err(_) => {
+                send_provider_reader_fault(&fault_sender, ReaderFault::Stdin);
+                return;
+            }
+        };
+        if encoded.len() > MCP_GATEWAY_MAX_MESSAGE_BYTES {
+            send_provider_reader_fault(&fault_sender, ReaderFault::TooLarge);
+            return;
+        }
+        encoded.push(b'\n');
+        if stdin.write_all(&encoded).is_err() {
+            send_provider_reader_fault(&fault_sender, ReaderFault::Stdin);
+            return;
+        }
+    }
+}
+
+fn provider_stderr_reader(
+    mut stderr: ChildStderr,
+    diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
+    redaction: StderrRedactionContext,
+) {
+    const MAX_STDERR_LINE_BYTES: usize = 4096;
+    let mut line = Vec::with_capacity(1024);
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = match stderr.read(&mut chunk) {
+            Ok(0) => {
+                if !line.is_empty() || truncated {
+                    append_stderr_line(&diagnostics, &redaction, &line, truncated);
+                }
+                return;
+            }
+            Ok(read) => read,
+            Err(_) => return,
+        };
+        for byte in &chunk[..read] {
+            if *byte == b'\n' {
+                append_stderr_line(&diagnostics, &redaction, &line, truncated);
+                line.clear();
+                truncated = false;
+            } else if !truncated {
+                if line.len() < MAX_STDERR_LINE_BYTES {
+                    line.push(*byte);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+}
+
+fn append_stderr_line(
+    diagnostics: &Arc<Mutex<McpGatewayProviderDiagnostics>>,
+    redaction: &StderrRedactionContext,
+    raw_line: &[u8],
+    truncated: bool,
+) {
+    let mut line = String::from_utf8_lossy(raw_line)
+        .trim_end_matches('\r')
+        .to_string();
+    if truncated {
+        line.push_str(" [line truncated]");
+    }
+    let line = redact_stderr_line(&line, redaction);
+    let mut snapshot = diagnostics
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut lines = snapshot
+        .stderr_tail
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect::<VecDeque<_>>();
+    lines.push_back(line);
+    loop {
+        let bytes = lines.iter().map(String::len).sum::<usize>() + lines.len().saturating_sub(1);
+        if lines.len() <= MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES
+            && bytes <= MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES
+        {
+            break;
+        }
+        if lines.pop_front().is_none() {
+            break;
+        }
+    }
+    let joined = lines.into_iter().collect::<Vec<_>>().join("\n");
+    snapshot.stderr_tail = (!joined.is_empty()).then_some(joined);
 }
 
 fn provider_request_id(message: &Value) -> Option<Value> {
@@ -1287,84 +1785,6 @@ fn is_provider_notification(message: &Value) -> bool {
         None => true,
         Some(params) => params.is_object() || params.is_array(),
     }
-}
-
-fn validate_rpc_response(response: Value, expected_id: u64) -> Result<Value, ProviderFailure> {
-    let object = response
-        .as_object()
-        .ok_or_else(|| ProviderFailure::after_send("provider_protocol_error"))?;
-    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(ProviderFailure::after_send("provider_protocol_error"));
-    }
-    if object.contains_key("method") {
-        return Err(ProviderFailure::after_send(
-            "provider_callbacks_unsupported",
-        ));
-    }
-    let response_id = object
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| ProviderFailure::after_send("provider_response_id_invalid"))?;
-    if response_id < expected_id {
-        return Err(ProviderFailure::after_send(
-            "provider_duplicate_response_id",
-        ));
-    }
-    if response_id != expected_id {
-        return Err(ProviderFailure::after_send("provider_unknown_response_id"));
-    }
-    match (object.get("result"), object.get("error")) {
-        (Some(result), None) => Ok(result.clone()),
-        (None, Some(Value::Object(error)))
-            if error.get("code").and_then(Value::as_i64).is_some()
-                && error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .is_some_and(|message| {
-                        !message.is_empty()
-                            && message.len() <= 512
-                            && !message.chars().any(|character| {
-                                character.is_control() && !matches!(character, '\n' | '\r' | '\t')
-                            })
-                    }) =>
-        {
-            Err(ProviderFailure::rpc_error())
-        }
-        _ => Err(ProviderFailure::after_send("provider_protocol_error")),
-    }
-}
-
-fn validate_initialize_result(result: &Value) -> Result<(), ProviderFailure> {
-    validate_json_value(
-        result,
-        MCP_GATEWAY_MAX_MESSAGE_BYTES,
-        "provider initialize response",
-    )
-    .map_err(|_| ProviderFailure::after_send("provider_initialize_invalid"))?;
-    let object = result
-        .as_object()
-        .ok_or_else(|| ProviderFailure::after_send("provider_initialize_invalid"))?;
-    let server_info = object.get("serverInfo").and_then(Value::as_object);
-    let implementation_field_valid = |field: &str| {
-        server_info
-            .and_then(|info| info.get(field))
-            .and_then(Value::as_str)
-            .is_some_and(|value| {
-                !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
-            })
-    };
-    if object.get("protocolVersion").and_then(Value::as_str) != Some(MCP_PROTOCOL_VERSION)
-        || !object.get("capabilities").is_some_and(Value::is_object)
-        || !object
-            .get("capabilities")
-            .and_then(|capabilities| capabilities.get("tools"))
-            .is_some_and(Value::is_object)
-        || !implementation_field_valid("name")
-        || !implementation_field_valid("version")
-    {
-        return Err(ProviderFailure::after_send("provider_initialize_invalid"));
-    }
-    Ok(())
 }
 
 fn provider_failure_response(error: ProviderFailure) -> McpGatewayResponse {

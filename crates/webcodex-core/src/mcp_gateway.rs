@@ -24,14 +24,24 @@ pub const MCP_GATEWAY_MAX_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MCP_GATEWAY_MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 pub const MCP_GATEWAY_MAX_STRUCTURED_CONTENT_BYTES: usize = 512 * 1024;
 pub const MCP_GATEWAY_MAX_TEXT_CONTENT_BYTES: usize = 512 * 1024;
-/// Existing non-image aggregate result budget. Image base64 is accounted separately.
+/// Existing non-image aggregate result budget. Image and embedded-resource payloads are accounted separately.
 pub const MCP_GATEWAY_MAX_RESULT_BYTES: usize = 512 * 1024;
 pub const MCP_GATEWAY_MAX_IMAGE_BYTES: usize = crate::artifact_policy::MAX_MCP_IMAGE_BYTES;
 pub const MCP_GATEWAY_MAX_IMAGE_BASE64_BYTES: usize = ((MCP_GATEWAY_MAX_IMAGE_BYTES + 2) / 3) * 4;
 pub const MCP_GATEWAY_MAX_IMAGE_MIME_BYTES: usize = 64;
-/// Maximum serialized typed tool result: existing result budget plus one aggregate image budget.
-pub const MCP_GATEWAY_MAX_RESULT_WIRE_BYTES: usize =
-    MCP_GATEWAY_MAX_RESULT_BYTES + MCP_GATEWAY_MAX_IMAGE_BASE64_BYTES;
+/// Embedded binary resources have an independent decoded and Base64 budget.
+pub const MCP_GATEWAY_MAX_RESOURCE_BYTES: usize = 512 * 1024;
+pub const MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES: usize =
+    ((MCP_GATEWAY_MAX_RESOURCE_BYTES + 2) / 3) * 4;
+pub const MCP_GATEWAY_MAX_RESOURCE_URI_BYTES: usize = 2 * 1024;
+pub const MCP_GATEWAY_MAX_RESOURCE_MIME_BYTES: usize = 128;
+pub const MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
+pub const MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES: usize = 32;
+pub const MCP_GATEWAY_MAX_PROVIDER_DIAGNOSTICS_BYTES: usize = 12 * 1024;
+/// Maximum serialized typed tool result: non-image metadata plus separately bounded image/resource payloads.
+pub const MCP_GATEWAY_MAX_RESULT_WIRE_BYTES: usize = MCP_GATEWAY_MAX_RESULT_BYTES
+    + MCP_GATEWAY_MAX_IMAGE_BASE64_BYTES
+    + MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES;
 /// Small fixed allowance for the typed Runner<->Server response envelope around a tool result.
 pub const MCP_GATEWAY_MAX_TOOL_RESULT_MESSAGE_BYTES: usize =
     MCP_GATEWAY_MAX_RESULT_WIRE_BYTES + 4 * 1024;
@@ -54,6 +64,9 @@ pub enum McpGatewayRequest {
     ProviderStatus {
         provider_id: String,
         provider_instance_id: String,
+        /// An older Server does not request the additive diagnostics response field.
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_diagnostics: bool,
     },
     ToolsList {
         provider_id: String,
@@ -68,6 +81,9 @@ pub enum McpGatewayRequest {
         /// An older Server never opts in to resource_link on this closed result wire.
         #[serde(default, skip_serializing_if = "is_false")]
         allow_resource_links: bool,
+        /// Embedded resources are an independent additive result variant.
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_embedded_resources: bool,
     },
 }
 
@@ -113,6 +129,58 @@ pub enum McpGatewayProviderState {
     Healthy,
     ConnectionRetired,
     Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpGatewayProviderPhase {
+    Configured,
+    Spawning,
+    Spawned,
+    Initializing,
+    Initialized,
+    Listing,
+    Ready,
+    Calling,
+    Failed,
+    Retired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpGatewayProviderDiagnostics {
+    pub phase: McpGatewayProviderPhase,
+    pub process_alive: bool,
+    pub transport_connected: bool,
+    pub protocol_initialized: bool,
+    pub tools_discovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_successful_call_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+}
+
+impl Default for McpGatewayProviderDiagnostics {
+    fn default() -> Self {
+        Self {
+            phase: McpGatewayProviderPhase::Configured,
+            process_alive: false,
+            transport_connected: false,
+            protocol_initialized: false,
+            tools_discovered: false,
+            negotiated_protocol_version: None,
+            last_successful_call_unix_ms: None,
+            failure_stage: None,
+            error_code: None,
+            stderr_tail: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +239,35 @@ impl McpGatewayTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGatewayTextResourceContents {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub text: String,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGatewayBlobResourceContents {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub blob: String,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpGatewayResourceContents {
+    Text(McpGatewayTextResourceContents),
+    Blob(McpGatewayBlobResourceContents),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum McpGatewayContent {
     Text {
@@ -180,6 +277,14 @@ pub enum McpGatewayContent {
         data: String,
         #[serde(rename = "mimeType")]
         mime_type: String,
+    },
+    #[serde(rename = "resource")]
+    EmbeddedResource {
+        resource: McpGatewayResourceContents,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annotations: Option<serde_json::Map<String, Value>>,
+        #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Map<String, Value>>,
     },
     #[serde(rename = "resource_link")]
     ResourceLink {
@@ -219,9 +324,17 @@ pub struct McpGatewayToolResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpGatewayResponsePayload {
-    ProviderStatus { state: McpGatewayProviderState },
-    Tools { tools: Vec<McpGatewayTool> },
-    ToolResult { result: McpGatewayToolResult },
+    ProviderStatus {
+        state: McpGatewayProviderState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<McpGatewayProviderDiagnostics>,
+    },
+    Tools {
+        tools: Vec<McpGatewayTool>,
+    },
+    ToolResult {
+        result: McpGatewayToolResult,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +449,7 @@ pub fn validate_request(request: &McpGatewayRequest) -> Result<(), String> {
         McpGatewayRequest::ProviderStatus {
             provider_id,
             provider_instance_id,
+            ..
         }
         | McpGatewayRequest::ToolsList {
             provider_id,
@@ -392,7 +506,12 @@ pub fn validate_response(response: &McpGatewayResponse) -> Result<(), String> {
         _ => {}
     }
     match response.payload.as_ref() {
-        Some(McpGatewayResponsePayload::ProviderStatus { .. }) => Ok(()),
+        Some(McpGatewayResponsePayload::ProviderStatus { diagnostics, .. }) => {
+            if let Some(diagnostics) = diagnostics.as_ref() {
+                validate_provider_diagnostics(diagnostics)?;
+            }
+            Ok(())
+        }
         Some(McpGatewayResponsePayload::Tools { tools }) => validate_tools(tools),
         Some(McpGatewayResponsePayload::ToolResult { result }) => validate_tool_result(result),
         None => Ok(()),
@@ -524,6 +643,8 @@ pub fn validate_tool_result(result: &McpGatewayToolResult) -> Result<(), String>
     let mut text_bytes = 0usize;
     let mut image_bytes = 0usize;
     let mut image_base64_bytes = 0usize;
+    let mut resource_bytes = 0usize;
+    let mut resource_base64_bytes = 0usize;
     for content in &result.content {
         match content {
             McpGatewayContent::Text { text } => {
@@ -587,6 +708,122 @@ pub fn validate_tool_result(result: &McpGatewayToolResult) -> Result<(), String>
                     ));
                 }
             }
+            McpGatewayContent::EmbeddedResource {
+                resource,
+                annotations,
+                meta,
+            } => {
+                if let Some(annotations) = annotations.as_ref() {
+                    validate_json_value(
+                        &Value::Object(annotations.clone()),
+                        MCP_GATEWAY_MAX_RESULT_BYTES,
+                        "tool result embedded resource annotations",
+                    )?;
+                }
+                if let Some(meta) = meta.as_ref() {
+                    validate_json_value(
+                        &Value::Object(meta.clone()),
+                        MCP_GATEWAY_MAX_RESULT_BYTES,
+                        "tool result embedded resource _meta",
+                    )?;
+                }
+                let resource_value = serde_json::to_value(content).map_err(|_| {
+                    "tool result embedded resource could not be serialized".to_string()
+                })?;
+                let mut bounded_resource_value = resource_value;
+                if let Some(resource_object) = bounded_resource_value
+                    .get_mut("resource")
+                    .and_then(Value::as_object_mut)
+                {
+                    if resource_object.contains_key("blob") {
+                        resource_object.insert("blob".to_string(), Value::String(String::new()));
+                    }
+                }
+                validate_json_value(
+                    &bounded_resource_value,
+                    MCP_GATEWAY_MAX_RESULT_BYTES,
+                    "tool result embedded resource",
+                )?;
+                let (uri, mime_type, resource_meta) = match resource {
+                    McpGatewayResourceContents::Text(contents) => {
+                        if contents.text.len() > MCP_GATEWAY_MAX_RESOURCE_BYTES {
+                            return Err(format!(
+                                "tool result embedded resource text exceeds maximum {} bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            ));
+                        }
+                        validate_text_controls(
+                            &contents.text,
+                            "tool result embedded resource text",
+                        )?;
+                        text_bytes = text_bytes.saturating_add(contents.text.len());
+                        (
+                            contents.uri.as_str(),
+                            contents.mime_type.as_deref(),
+                            contents.meta.as_ref(),
+                        )
+                    }
+                    McpGatewayResourceContents::Blob(contents) => {
+                        if contents.blob.is_empty()
+                            || contents.blob.len() > MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES
+                        {
+                            return Err(format!(
+                                "tool result embedded resource Base64 must contain 1..={} bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES
+                            ));
+                        }
+                        let decoded = general_purpose::STANDARD
+                            .decode(contents.blob.as_bytes())
+                            .map_err(|_| {
+                                "tool result embedded resource blob is not valid standard Base64"
+                                    .to_string()
+                            })?;
+                        if decoded.is_empty() || decoded.len() > MCP_GATEWAY_MAX_RESOURCE_BYTES {
+                            return Err(format!(
+                                "tool result embedded resource exceeds maximum {} decoded bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            ));
+                        }
+                        resource_bytes = resource_bytes.saturating_add(decoded.len());
+                        resource_base64_bytes =
+                            resource_base64_bytes.saturating_add(contents.blob.len());
+                        if resource_bytes > MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            || resource_base64_bytes > MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES
+                        {
+                            return Err(format!(
+                                "tool result embedded resources exceed aggregate maximum {} decoded bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            ));
+                        }
+                        (
+                            contents.uri.as_str(),
+                            contents.mime_type.as_deref(),
+                            contents.meta.as_ref(),
+                        )
+                    }
+                };
+                if uri.is_empty() || uri.len() > MCP_GATEWAY_MAX_RESOURCE_URI_BYTES {
+                    return Err(
+                        "tool result embedded resource URI is empty or too long".to_string()
+                    );
+                }
+                validate_text_controls(uri, "tool result embedded resource URI")?;
+                if let Some(mime_type) = mime_type {
+                    if mime_type.is_empty()
+                        || mime_type.len() > MCP_GATEWAY_MAX_RESOURCE_MIME_BYTES
+                        || mime_type.chars().any(char::is_control)
+                    {
+                        return Err("tool result embedded resource mimeType is invalid".to_string());
+                    }
+                }
+                if let Some(meta) = resource_meta {
+                    validate_json_value(
+                        &Value::Object(meta.clone()),
+                        MCP_GATEWAY_MAX_RESULT_BYTES,
+                        "tool result embedded resource contents _meta",
+                    )?;
+                }
+            }
             McpGatewayContent::ResourceLink {
                 uri,
                 name,
@@ -631,15 +868,66 @@ pub fn validate_tool_result(result: &McpGatewayToolResult) -> Result<(), String>
     }
     let encoded = serde_json::to_vec(result)
         .map_err(|_| "tool result could not be serialized".to_string())?;
-    let non_image_wire_bytes = encoded.len().saturating_sub(image_base64_bytes);
+    let separately_bounded_base64_bytes = image_base64_bytes.saturating_add(resource_base64_bytes);
+    let non_image_wire_bytes = encoded
+        .len()
+        .saturating_sub(separately_bounded_base64_bytes);
     if encoded.len() > MCP_GATEWAY_MAX_RESULT_WIRE_BYTES
         || non_image_wire_bytes > MCP_GATEWAY_MAX_RESULT_BYTES
         || text_bytes > MCP_GATEWAY_MAX_RESULT_BYTES
     {
         return Err(format!(
-            "tool result exceeds maximum {} non-image bytes plus bounded image data",
+            "tool result exceeds maximum {} non-image bytes plus separately bounded image and resource data",
             MCP_GATEWAY_MAX_RESULT_BYTES
         ));
+    }
+    Ok(())
+}
+
+fn validate_provider_diagnostics(
+    diagnostics: &McpGatewayProviderDiagnostics,
+) -> Result<(), String> {
+    if diagnostics.transport_connected && !diagnostics.process_alive {
+        return Err(
+            "provider diagnostics report a connected transport without a live process".to_string(),
+        );
+    }
+    if diagnostics.protocol_initialized && !diagnostics.transport_connected {
+        return Err(
+            "provider diagnostics report initialization without a connected transport".to_string(),
+        );
+    }
+    if diagnostics.tools_discovered && !diagnostics.protocol_initialized {
+        return Err("provider diagnostics report tools before protocol initialization".to_string());
+    }
+    if let Some(version) = diagnostics.negotiated_protocol_version.as_deref() {
+        if version.is_empty()
+            || version.len() > 32
+            || !version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err("provider diagnostics protocol version is invalid".to_string());
+        }
+    }
+    if let Some(stage) = diagnostics.failure_stage.as_deref() {
+        validate_identifier(stage, "provider diagnostics failure stage", 32, true)?;
+    }
+    if let Some(code) = diagnostics.error_code.as_deref() {
+        validate_identifier(code, "provider diagnostics error code", 80, true)?;
+    }
+    if let Some(stderr) = diagnostics.stderr_tail.as_deref() {
+        if stderr.len() > MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES
+            || stderr.lines().count() > MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES
+        {
+            return Err("provider diagnostics stderr tail exceeds its bounded size".to_string());
+        }
+        validate_text_controls(stderr, "provider diagnostics stderr tail")?;
+    }
+    let encoded = serde_json::to_vec(diagnostics)
+        .map_err(|_| "provider diagnostics could not be serialized".to_string())?;
+    if encoded.len() > MCP_GATEWAY_MAX_PROVIDER_DIAGNOSTICS_BYTES {
+        return Err("provider diagnostics exceed their bounded wire size".to_string());
     }
     Ok(())
 }
@@ -1001,6 +1289,7 @@ mod tests {
         let request = McpGatewayRequest::ProviderStatus {
             provider_id: "provider".to_string(),
             provider_instance_id: "instance".to_string(),
+            include_diagnostics: false,
         };
         validate_request(&request).unwrap();
         let encoded = serde_json::to_value(&request).unwrap();
@@ -1010,6 +1299,7 @@ mod tests {
 
         let response = McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
             state: McpGatewayProviderState::NeverStarted,
+            diagnostics: None,
         });
         validate_response(&response).unwrap();
         let encoded = serde_json::to_value(response).unwrap();
@@ -1031,6 +1321,7 @@ mod tests {
             request,
             McpGatewayRequest::ToolsCall {
                 allow_resource_links: false,
+                allow_embedded_resources: false,
                 ..
             }
         ));
@@ -1050,6 +1341,88 @@ mod tests {
     }
 
     #[test]
+    fn embedded_resource_content_preserves_text_and_blob_shapes_with_separate_bounds() {
+        let text_content = McpGatewayContent::EmbeddedResource {
+            resource: McpGatewayResourceContents::Text(McpGatewayTextResourceContents {
+                uri: "https://github.com/example/repo/blob/main/README.md".to_string(),
+                mime_type: Some("text/plain".to_string()),
+                text: "repository read result".to_string(),
+                meta: Some(serde_json::Map::from_iter([(
+                    "provider".to_string(),
+                    json!("github"),
+                )])),
+            }),
+            annotations: None,
+            meta: None,
+        };
+        let blob_content = McpGatewayContent::EmbeddedResource {
+            resource: McpGatewayResourceContents::Blob(McpGatewayBlobResourceContents {
+                uri: "https://github.com/example/repo/blob/main/archive.bin".to_string(),
+                mime_type: Some("application/octet-stream".to_string()),
+                blob: general_purpose::STANDARD.encode(b"binary payload"),
+                meta: None,
+            }),
+            annotations: None,
+            meta: None,
+        };
+        let result = McpGatewayToolResult {
+            content: vec![text_content, blob_content],
+            structured_content: None,
+            is_error: false,
+        };
+        validate_tool_result(&result).unwrap();
+        let wire = serde_json::to_value(result).unwrap();
+        assert_eq!(wire["content"][0]["type"], "resource");
+        assert_eq!(
+            wire["content"][0]["resource"]["text"],
+            "repository read result"
+        );
+        assert_eq!(
+            wire["content"][1]["resource"]["blob"],
+            general_purpose::STANDARD.encode(b"binary payload")
+        );
+    }
+
+    #[test]
+    fn embedded_resource_blob_rejects_invalid_base64() {
+        let result = McpGatewayToolResult {
+            content: vec![McpGatewayContent::EmbeddedResource {
+                resource: McpGatewayResourceContents::Blob(McpGatewayBlobResourceContents {
+                    uri: "file:///tmp/data.bin".to_string(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                    blob: "not-base64!".to_string(),
+                    meta: None,
+                }),
+                annotations: None,
+                meta: None,
+            }],
+            structured_content: None,
+            is_error: false,
+        };
+        assert!(validate_tool_result(&result).is_err());
+    }
+
+    #[test]
+    fn provider_diagnostics_are_bounded_and_redacted_fields_are_text_only() {
+        let diagnostics = McpGatewayProviderDiagnostics {
+            phase: McpGatewayProviderPhase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            negotiated_protocol_version: Some("2025-11-25".to_string()),
+            last_successful_call_unix_ms: Some(1_796_700_000_000),
+            failure_stage: None,
+            error_code: None,
+            stderr_tail: Some("provider started\nready".to_string()),
+        };
+        validate_provider_diagnostics(&diagnostics).unwrap();
+        let mut invalid = diagnostics;
+        invalid.stderr_tail = Some("x".repeat(MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES + 1));
+        assert!(validate_provider_diagnostics(&invalid).is_err());
+    }
+
+    #[test]
     fn tools_call_wire_has_no_caller_meta_but_tool_descriptor_meta_is_preserved() {
         let request = McpGatewayRequest::ToolsCall {
             provider_id: "provider".to_string(),
@@ -1062,6 +1435,7 @@ mod tests {
                 annotations: None,
             },
             allow_resource_links: false,
+            allow_embedded_resources: false,
         };
         let encoded = serde_json::to_value(&request).unwrap();
         assert!(encoded.get("allow_resource_links").is_none());

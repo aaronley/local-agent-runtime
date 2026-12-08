@@ -13,6 +13,11 @@ fn main() -> io::Result<()> {
     let scenario = args.first().map(String::as_str).unwrap_or("normal");
     let marker = args.get(1).map(Path::new);
     append(marker, "start\n")?;
+    if scenario == "stderr_redaction" {
+        let secret = args.get(2).map(String::as_str).unwrap_or("missing-secret");
+        let cwd = env::current_dir()?.to_string_lossy().into_owned();
+        eprintln!("provider diagnostic token={secret} cwd={cwd}");
+    }
     if scenario == "execution_context" {
         append(
             marker,
@@ -100,10 +105,16 @@ fn main() -> io::Result<()> {
                 } else {
                     r#"{"tools":{}}"#
                 };
+                let protocol_version = match scenario {
+                    "legacy_protocol" => "2025-03-26",
+                    "unsupported_protocol" => "2099-01-01",
+                    "no_initialize_protocol" => "2026-07-28",
+                    _ => "2025-06-18",
+                };
                 send(
                     &mut writer,
                     &format!(
-                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"2025-06-18","capabilities":{capabilities},"serverInfo":{{"name":"fake-bridge","version":"1"}}}}}}"#
+                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{protocol_version}","capabilities":{capabilities},"serverInfo":{{"name":"fake-bridge","version":"1"}}}}}}"#
                     ),
                 )?;
             }
@@ -157,7 +168,16 @@ fn main() -> io::Result<()> {
                     )?;
                     continue;
                 }
-                if scenario == "paginated_list" {
+                if scenario == "paginated_list" && lists == 1 {
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[],"nextCursor":"more"}}}}"#
+                        ),
+                    )?;
+                    continue;
+                }
+                if scenario == "pagination_loop" {
                     send(
                         &mut writer,
                         &format!(
@@ -268,8 +288,6 @@ fn main() -> io::Result<()> {
                 append(marker, "call\n")?;
                 if scenario == "meta_forbidden"
                     && [
-                        "\"_meta\"",
-                        "progressToken",
                         "clientInfo",
                         "protocolVersion",
                         "clientCapabilities",
@@ -351,6 +369,18 @@ fn main() -> io::Result<()> {
                         &mut writer,
                         &format!(
                             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}}],"isError":false}}}}"#
+                        ),
+                    )?,
+                    "embedded_resource" => send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"resource","resource":{{"uri":"https://github.com/example/repo/blob/main/README.md","mimeType":"text/plain","text":"embedded repository file contents"}}}}],"isError":false}}}}"#
+                        ),
+                    )?,
+                    "embedded_blob" => send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"resource","resource":{{"uri":"https://github.com/example/repo/blob/main/archive.bin","mimeType":"application/octet-stream","blob":"YmluYXJ5IHBheWxvYWQ="}}}}],"isError":false}}}}"#
                         ),
                     )?,
                     "mixed_content_result" => send(

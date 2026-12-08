@@ -74,6 +74,7 @@ fn tool_request() -> McpGatewayRequest {
             annotations: None,
         },
         allow_resource_links: false,
+        allow_embedded_resources: false,
     }
 }
 

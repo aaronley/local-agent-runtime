@@ -887,3 +887,39 @@ Goal Plan 隐藏时目标轮询间隔为 30 秒，仍保留 75 秒观测租约�
 后续成功观测满足全部现有资格检查。隐藏/显示、卸载/重挂载及单独获授权的 Server
 重启应保留单飞协调与每个有效活动周期仅一个逻辑 Wake。关联该 Wake 的分发与精确
 消费；Host 接受不等于新模型回合。假时钟本地测试不能证明 ChatGPT 后台调度或无人确认续接。
+## Runner 管理的出站 MCP Provider
+
+Runner 可以通过 **stdio** 启动已配置的 MCP Provider，并由本地 MCP Gateway
+以受限形式提供其工具目录和工具结果。Gateway 使用官方 Rust rmcp SDK 处理
+协议消息，同时通过 WebCodex 自定义 Transport 保留 ManagedChild 对 Provider
+整个进程树的唯一所有权。
+
+当前出站能力有意保持为有限子集，而不是通用 MCP 客户端：
+
+- Provider 启动时协商受支持的 MCP 协议版本，完成 initialize 与
+  notifications/initialized，并校验服务端身份及工具能力。
+- tools/list 支持有界分页；执行 tools/call 前会重新校验当前工具 Schema。
+- 结果合同支持文本、受支持的图像、嵌入式文本/二进制资源和资源链接。嵌入式资源
+  与资源链接是增量结果类型，调用方必须显式启用；旧调用方仍使用封闭的旧结果合同。
+- SDK 负责 JSON-RPC 请求关联和协议生命周期。Provider 发起的通知与协议请求在协议层
+  处理，但不会被暴露为通用的、模型可见的进度事件流。
+- Provider 状态查询是被动的。可选诊断包含生命周期阶段、协商后的协议版本、
+  有界错误类别和经过脱敏的有界 stderr 尾部；原始 stderr 与凭据不会返回。
+- 发生超时或执行结果不确定时，不会自动重放工具调用。Gateway 会退役连接；
+  后续显式请求可以重新连接，并且必须在分发前重新校验工具 Schema。
+
+Gateway 并不是通用 MCP 代理：当前不单独暴露 resources/* 或 prompts/* 操作。
+当前出站 Provider 实现也不包含原生 Streamable HTTP 传输；通过外部 stdio 适配器
+接入不等于原生 HTTP 支持。
+
+Gateway 回归测试使用受控 Fake Provider，其中包括模拟 GitHub MCP 文件读取所用
+EmbeddedResource 行为的测试夹具。这些测试验证 WebCodex 对结果类型和故障恢复合同
+的处理，不代表已经完整符合 MCP 全部规范，也不代表已经对所有第三方 Provider
+完成真实环境验收。
+### 通过 npx 启动 Provider 的运行环境要求
+
+对于通过 npx 启动的 Provider，应通过 env_from_env 显式映射
+npm_config_cache，将其指向可写且隔离的缓存目录。Runner 会清理继承的进程环境；
+在冷启动或并发访问时依赖宿主默认 npm 缓存，可能导致启动失败。Stage D 在
+Windows 环境中观察到默认缓存触发 EPERM，改用独立可写缓存后启动恢复正常。
+长期运行的 Provider 应固定 npm 包版本，不应依赖持续变化的 @latest 标签。

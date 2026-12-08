@@ -509,6 +509,7 @@ async fn dispatched_bridge_disconnect_is_outcome_unknown_and_not_replayed() {
                     annotations: None,
                 },
                 allow_resource_links: false,
+                allow_embedded_resources: false,
             },
             Some(&alice),
             "test".to_string(),
