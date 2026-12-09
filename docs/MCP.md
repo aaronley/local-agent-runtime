@@ -585,6 +585,19 @@ A hosted Server can expose Runner-owned local stdio MCP providers through the sa
 Calls sharing a provider connection wait up to two seconds within the original request deadline. If `provider_busy` reports `dispatchState=not_started`, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile `outcome_unknown` before repeating an effect.
 
 Configure local providers on the Runner under `[mcp]`. Access requires the explicit `mcp:local` permission; hosted OAuth clients opt in with `webcodex connect ... --oauth-local-mcp`. See [Runner](RUNNER.md#provider-side-gateway-v1-compatibility) for provider compatibility details.
+The provider is a Runner-level resource, not a Project-selected tool. New
+gateway calls require both the applicable scope and the existing Runner
+owner/group authorization. Project-share OAuth scopes and Runner transport
+credentials do not grant `mcp:local`. The bounded schema observation cache is
+shared by exact Runner/provider-instance/tool identity; it records schema
+facts, not caller authority or consent. Each explicit call independently
+checks access and revalidates the provider schema before dispatch. The Registry
+rechecks the admitted Runner access against current registration under the
+same lock as dequeue; loss of that access before dispatch rejects the queued
+request. Credential scope/authentication is checked on each new ingress;
+the retained Runner access projection is not a live token-revocation monitor.
+Revocation must not be interpreted as proof that a previously dispatched
+effect was undone; reconcile uncertain outcomes rather than replaying them.
 
 ### Managed SSH resource onboarding
 
@@ -1111,9 +1124,13 @@ trees.
 The current outbound surface is intentionally narrower than a general MCP
 client:
 
-- Provider startup negotiates a supported MCP protocol version, completes
-  initialize and notifications/initialized, and validates server identity
-  and tool capability.
+- Provider startup negotiates a supported initialize-based MCP protocol
+  version (2024-11-05, 2025-03-26, 2025-06-18, or 2025-11-25). The version
+  guard applies only to the response matching the actual initialize request
+  ID, before notifications/initialized. Unknown versions and 2026-07-28's
+  non-initialize lifecycle are unsupported. A result extension named
+  protocolVersion on an unrelated response is not a negotiation. The Gateway
+  also validates server identity and tool capability.
 - tools/list follows pagination with a bounded page limit. tools/call
   revalidates the current tool schema before dispatch.
 - Text, supported image content, embedded text/blob resources, and resource
@@ -1122,7 +1139,10 @@ client:
   older callers remain on the closed result contract.
 - The SDK handles JSON-RPC correlation and protocol lifecycle. Provider-initiated
   notifications and protocol requests are handled at the protocol layer; they
-  are not exposed as a generic model-facing progress stream.
+  are not exposed as a generic model-facing progress stream. The Gateway
+  exposes no generic model-facing provider cancellation operation; operation
+  deadlines remain bounded, and a timeout/cancellation after possible dispatch
+  is not proof of non-execution.
 - Provider status is passive. Optional diagnostics report lifecycle phase,
   negotiated supported protocol version and bounded error categories. A live
   process alone is not a healthy transport: terminal pipe or service signals

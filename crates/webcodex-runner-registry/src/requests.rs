@@ -2035,6 +2035,7 @@ impl RunnerRegistry {
                 runner_instance_id: expected_runner_instance_id.to_string(),
                 provider_id: expected_provider_id,
                 provider_instance_id: expected_provider_instance_id,
+                access: auth.cloned(),
             }),
         )?;
         inner.mcp_gateway_waiters.insert(request_id.clone(), tx);

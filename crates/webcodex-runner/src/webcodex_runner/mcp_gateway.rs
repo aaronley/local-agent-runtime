@@ -11,8 +11,8 @@ use super::config::{McpGatewayConfig, McpGatewayProviderConfig, MCP_GATEWAY_MAX_
 use super::shell::env_keys_equal;
 use super::shell::is_sensitive_env_key;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
-    ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest, ContentBlock,
+    Implementation, JsonRpcMessage, ProtocolVersion, RequestId,
 };
 use rmcp::service::{
     ClientCacheConfig, RoleClient, RunningService, RxJsonRpcMessage, ServiceError, TxJsonRpcMessage,
@@ -1042,6 +1042,10 @@ impl ProviderConnection {
                 .unwrap_or_else(|p| p.into_inner())
                 .reader_fault = Some(Arc::clone(&reader_fault));
 
+            // One connection, one initialize request. Publish its exact ID before
+            // writing to stdin so only its response is subject to the version guard.
+            let initialize_request_id = Arc::new(Mutex::new(None::<RequestId>));
+            let stdout_initialize_id = Arc::clone(&initialize_request_id);
             let stdout_sender = incoming_sender.clone();
             let stdout_fault = Arc::clone(&reader_fault);
             start_setup_worker(
@@ -1049,7 +1053,14 @@ impl ProviderConnection {
                 &mut start_worker,
                 format!("wc-mcp-{}", config.id),
                 "provider_reader_unavailable",
-                move || provider_stdout_reader(stdout, stdout_sender, stdout_fault),
+                move || {
+                    provider_stdout_reader(
+                        stdout,
+                        stdout_sender,
+                        stdout_fault,
+                        stdout_initialize_id,
+                    )
+                },
             )?;
 
             let writer_sender = incoming_sender.clone();
@@ -1060,7 +1071,13 @@ impl ProviderConnection {
                 format!("wc-mcp-stdin-{}", config.id),
                 "provider_writer_unavailable",
                 move || {
-                    provider_stdin_writer(stdin, outgoing_receiver, writer_sender, writer_fault)
+                    provider_stdin_writer(
+                        stdin,
+                        outgoing_receiver,
+                        writer_sender,
+                        writer_fault,
+                        initialize_request_id,
+                    )
                 },
             )?;
 
@@ -1840,6 +1857,7 @@ fn provider_stdout_reader(
     stdout: ChildStdout,
     sender: tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
     reader_fault: Arc<Mutex<TerminalObservation>>,
+    initialize_request_id: Arc<Mutex<Option<RequestId>>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut unsolicited_window = UnsolicitedWindow::default();
@@ -1870,26 +1888,12 @@ fn provider_stdout_reader(
         } else {
             unsolicited_window.reset();
         }
-        // Validate the initialize result before handing it to rmcp. The SDK
-        // sends notifications/initialized as part of serve(); accepting an
-        // unknown version here would otherwise emit that notification before
-        // the Gateway's post-initialize defense-in-depth check can reject it.
-        if let Some(protocol_version) = value
-            .pointer("/result/protocolVersion")
-            .and_then(Value::as_str)
-        {
-            let supported = ProtocolVersion::KNOWN_VERSIONS
-                .iter()
-                .find(|known| known.to_string() == protocol_version)
-                .is_some_and(ProtocolVersion::has_initialize);
-            if !supported {
-                send_provider_reader_fault(
-                    &sender,
-                    &reader_fault,
-                    ReaderFault::UnsupportedProtocolVersion,
-                );
-                return;
-            }
+        // The SDK sends notifications/initialized during serve(). Guard the
+        // actual initialize response before that happens; a result extension
+        // named protocolVersion on tools/list or tools/call is not a handshake.
+        if let Err(fault) = validate_initialize_response_version(&value, &initialize_request_id) {
+            send_provider_reader_fault(&sender, &reader_fault, fault);
+            return;
         }
         let message = match serde_json::from_value::<RxJsonRpcMessage<RoleClient>>(value) {
             Ok(message) => message,
@@ -1907,6 +1911,43 @@ fn provider_stdout_reader(
     }
 }
 
+fn validate_initialize_response_version(
+    value: &Value,
+    initialize_request_id: &Mutex<Option<RequestId>>,
+) -> Result<(), ReaderFault> {
+    // Only response envelopes can consume the pending handshake ID. Let rmcp
+    // own JSON-RPC correlation and shape validation for all other messages.
+    if value.get("method").is_some() || value.get("result").is_none() {
+        return Ok(());
+    }
+    let Some(id) = value
+        .get("id")
+        .and_then(|id| serde_json::from_value::<RequestId>(id.clone()).ok())
+    else {
+        return Ok(());
+    };
+    let mut pending = initialize_request_id
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if pending.as_ref() != Some(&id) {
+        return Ok(());
+    }
+    pending.take();
+    drop(pending);
+    if let Some(version) = value
+        .pointer("/result/protocolVersion")
+        .and_then(Value::as_str)
+    {
+        if !ProtocolVersion::KNOWN_VERSIONS
+            .iter()
+            .any(|known| known.as_str() == version && known.has_initialize())
+        {
+            return Err(ReaderFault::UnsupportedProtocolVersion);
+        }
+    }
+    Ok(())
+}
+
 fn send_provider_reader_fault(
     sender: &tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
     reader_fault: &Mutex<TerminalObservation>,
@@ -1922,6 +1963,7 @@ fn provider_stdin_writer(
     mut receiver: tokio::sync::mpsc::Receiver<TxJsonRpcMessage<RoleClient>>,
     fault_sender: tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
     reader_fault: Arc<Mutex<TerminalObservation>>,
+    initialize_request_id: Arc<Mutex<Option<RequestId>>>,
 ) {
     while let Some(message) = receiver.blocking_recv() {
         let mut encoded = match serde_json::to_vec(&message) {
@@ -1934,6 +1976,13 @@ fn provider_stdin_writer(
         if encoded.len() > MCP_GATEWAY_MAX_MESSAGE_BYTES {
             send_provider_reader_fault(&fault_sender, &reader_fault, ReaderFault::TooLarge);
             return;
+        }
+        if let JsonRpcMessage::Request(request) = &message {
+            if matches!(&request.request, ClientRequest::InitializeRequest(_)) {
+                *initialize_request_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(request.id.clone());
+            }
         }
         encoded.push(b'\n');
         if stdin.write_all(&encoded).is_err() {

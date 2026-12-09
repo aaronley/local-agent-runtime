@@ -1,3 +1,7 @@
 # E04 archived evidence is SHA-256 anchored; preserve original bytes and terminal blank lines.
 evidence/E04/** -text whitespace=cr-at-eol,-blank-at-eof
 E04-result.md whitespace=-blank-at-eof
+# E05 archived evidence and frozen reports use exact raw SHA-256.
+evidence/E05/** -text whitespace=cr-at-eol,-blank-at-eof
+E05-result.md -text whitespace=cr-at-eol,-blank-at-eof
+E05-R1-result.md -text whitespace=cr-at-eol,-blank-at-eof

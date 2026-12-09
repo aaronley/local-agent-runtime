@@ -1312,6 +1312,57 @@ mod tests {
         assert!(authorized(Some(&bootstrap)));
     }
 
+    #[tokio::test]
+    async fn e05_shared_schema_observation_is_not_a_scope_grant() {
+        use crate::auth::{AuthContext, AuthKind};
+        let runtime = ToolRuntime::new_for_tests();
+        runtime.mcp_gateway.remember(
+            ObservationKey {
+                client_id: "runner".into(),
+                provider_id: "provider".into(),
+                provider_instance_id: "instance".into(),
+                tool_name: "echo".into(),
+            },
+            McpGatewaySchemaObservation {
+                input_schema: json!({"type":"object"}),
+                output_schema: None,
+                annotations: None,
+            },
+        );
+        let mut project = AuthContext::new(AuthKind::OAuth2Token);
+        project.project_grant_id = Some("fixture-grant".into());
+        project.token_kind = Some("oauth2_project".into());
+        project.scopes = crate::auth::PROJECT_SHARE_OAUTH_SCOPES
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let mut transport = AuthContext::new(AuthKind::AgentToken);
+        transport.scopes = crate::auth::AGENT_SCOPES
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let mut revoked = AuthContext::new(AuthKind::OAuth2Token);
+        revoked.scopes = vec![SCOPE_MCP_LOCAL.into()];
+        assert!(authorized(Some(&revoked)));
+        revoked.scopes.clear();
+        for auth in [None, Some(&project), Some(&transport), Some(&revoked)] {
+            for args in [
+                json!({"action":"list"}),
+                json!({"action":"status","server":"provider"}),
+                json!({"action":"describe","server":"provider","tool":"echo"}),
+                json!({"action":"call","server":"provider","tool":"echo","arguments":{}}),
+            ] {
+                let result = call(&runtime, args, auth).await;
+                assert_eq!(result["isError"], true);
+                assert_eq!(
+                    result["structuredContent"]["error"]["code"],
+                    "insufficient_scope"
+                );
+                assert_eq!(result["structuredContent"]["dispatchState"], "not_started");
+            }
+        }
+    }
+
     #[test]
     fn upstream_tool_result_keeps_host_level_error_semantics() {
         let provider_result = McpGatewayToolResult {

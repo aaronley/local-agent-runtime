@@ -1,0 +1,31 @@
+old/old PASS 36 FAIL 14 exact expected failure set
+old/old rpc/crash exactly once
+old/new PASS 45 FAIL 5 exact expected failure set
+old/new rpc/crash exactly once
+new/old PASS 50 FAIL 0 exact expected failure set
+new/old rpc/crash exactly once
+new/new PASS 50 FAIL 0 exact expected failure set
+new/new rpc/crash exactly once
+200/200 complete case records identical to R1; expected exclusions preserved; supported 100/100
+SOURCE old crates/webcodex-core/src/mcp_gateway.rs e8ecf7c7f1c2301ad6c910be34a4ccd4d7374f89754fd5265e0099d472f78f1a
+SOURCE old crates/webcodex-core/src/artifact_policy.rs 37e4034b0cdb7c07f8aa78231250bdf37e9572ce0941e8708dbc1efa5749ab4a
+SOURCE old crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs 16bc685aa96d2009978f4ac49a800ba5363d20f78a425de4a1d3ae1d917ff611
+SOURCE old crates/webcodex-runner/src/webcodex_runner/config.rs e65c5c88a24706e17e055af664fd6adbd9df729b743a117230fe46846529faa3
+SOURCE old crates/webcodex-runner/src/webcodex_runner/shell/environment.rs 7f8322619a66ed73d269274467f6e6265b0a57ef383e7ebbdb08e611225e4c6c
+SOURCE old src/mcp_gateway.rs d9d3d17c4d26b2a60a3bb5454646d666dbe907c16c755a03b30eb7d3b0c201b1
+SOURCE old crates/webcodex-runner-registry/src/polling.rs 4b2afbcb12f1cd3b03b40147a90e6a63726f3ec7b493f57107d4ea964186984c
+SOURCE old crates/webcodex-core/src/runner_protocol.rs 8683d4bd9bec66d3229011a192d5a1932b91619541dd298f0bae285424fdbf01
+SOURCE old crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs 82173bce00d2ca1cc9758517fcbf9977f15dcd0b4376dc8030a44a7d44f80675
+SOURCE new crates/webcodex-core/src/mcp_gateway.rs 6041c7a20d8342da210cd1066b3d46aff18ea5c79737b818aff4bbc0b252faa5
+SOURCE new crates/webcodex-core/src/artifact_policy.rs 37e4034b0cdb7c07f8aa78231250bdf37e9572ce0941e8708dbc1efa5749ab4a
+SOURCE new crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs 92ba272eb94dc6146630d4452d6474dcab7b58740a98db8b6a6e9c7ee616164c
+SOURCE new crates/webcodex-runner/src/webcodex_runner/config.rs e65c5c88a24706e17e055af664fd6adbd9df729b743a117230fe46846529faa3
+SOURCE new crates/webcodex-runner/src/webcodex_runner/shell/environment.rs 7f8322619a66ed73d269274467f6e6265b0a57ef383e7ebbdb08e611225e4c6c
+SOURCE new src/mcp_gateway.rs 61cd79d7a768e1361365cafb8c816604cd44029b2fc4df7584d36bf0d65d04ed
+SOURCE new crates/webcodex-runner-registry/src/polling.rs ce34a031b3e90aca0ae441851833acc8c7d641ae99ada1d97c66b8203f4467ae
+SOURCE new crates/webcodex-core/src/runner_protocol.rs 8683d4bd9bec66d3229011a192d5a1932b91619541dd298f0bae285424fdbf01
+SOURCE new crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs ca63e8a7f4dc6f523f3f68c9e15eca9c5f5409cbf460464881b14a489e96f1eb
+e05-compat-r1-run2 artifact hashes 6 matched
+e05-compat-r2-review artifact hashes 6 matched
+source identities 18 and locked dependency artifacts verified
+exit=0

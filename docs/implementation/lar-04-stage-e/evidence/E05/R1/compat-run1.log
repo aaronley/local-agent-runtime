@@ -1,0 +1,51 @@
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && py -3 docs/implementation/lar-04-stage-e/evidence/E05/R1/compat_harness.py
+DEPENDENCY base64 fb792e14b0b801de34dbde23d8c8d814f48211022b48905d4b8b4cecf4f0bc0a
+DEPENDENCY rmcp 2e3da4ad3496117e956b2915f02c70f4e16034543c46fa07588daf98901090cb
+DEPENDENCY serde 9abb3998606576e18322065572bebe46b8ecbb2729021817f3ffeae725e68e9e
+DEPENDENCY serde_json f5ef8a8bdec40be9344ee2cb8ef297c1552231f6801d1d08281cd3c5b02fb1ae
+DEPENDENCY tokio 2ae2608e360f188a0c170733d6acc948972080b0c7c3338bede57770f967d5da
+DEPENDENCY tracing 3ea2366dd3121993825244571b8b51792edc449645bab0bd198800c6520a1e22
+DEPENDENCY uuid 94b5d3308503c0e71e21e2c220d6877dce496abc0be8ded698be537288bd3514
+DEPENDENCY webcodex_process 3932ac73fde533df8473164dff3d3c9502ef1697428f21337e45c003714123cf
+SOURCE old crates/webcodex-core/src/mcp_gateway.rs e8ecf7c7f1c2301ad6c910be34a4ccd4d7374f89754fd5265e0099d472f78f1a
+SOURCE old crates/webcodex-core/src/artifact_policy.rs 37e4034b0cdb7c07f8aa78231250bdf37e9572ce0941e8708dbc1efa5749ab4a
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r1\old\core.rs
+ARTIFACT libwebcodex_core.rlib 4c31a153a98e3662aeffbb625866979db54bf8a5f4dfe390452cdadf4cfc16dc
+SOURCE old crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs 16bc685aa96d2009978f4ac49a800ba5363d20f78a425de4a1d3ae1d917ff611
+SOURCE old crates/webcodex-runner/src/webcodex_runner/config.rs e65c5c88a24706e17e055af664fd6adbd9df729b743a117230fe46846529faa3
+SOURCE old crates/webcodex-runner/src/webcodex_runner/shell/environment.rs 7f8322619a66ed73d269274467f6e6265b0a57ef383e7ebbdb08e611225e4c6c
+SOURCE old src/mcp_gateway.rs d9d3d17c4d26b2a60a3bb5454646d666dbe907c16c755a03b30eb7d3b0c201b1
+SOURCE old crates/webcodex-runner-registry/src/polling.rs 4b2afbcb12f1cd3b03b40147a90e6a63726f3ec7b493f57107d4ea964186984c
+SOURCE old crates/webcodex-core/src/runner_protocol.rs 8683d4bd9bec66d3229011a192d5a1932b91619541dd298f0bae285424fdbf01
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r1\old\harness.rs
+ARTIFACT harness.exe 64f3501369ddaf0da5b49765471f61abbbb4e475c10dc47f0723bc8bf540648f
+SOURCE old crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs 82173bce00d2ca1cc9758517fcbf9977f15dcd0b4376dc8030a44a7d44f80675
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r1\old\fake.rs
+ARTIFACT fake.exe 70c5e7b78b75173813b2e9b2b027f5f9579786b7097fb6b23ffb21637764945d
+SOURCE new crates/webcodex-core/src/mcp_gateway.rs 6041c7a20d8342da210cd1066b3d46aff18ea5c79737b818aff4bbc0b252faa5
+SOURCE new crates/webcodex-core/src/artifact_policy.rs 37e4034b0cdb7c07f8aa78231250bdf37e9572ce0941e8708dbc1efa5749ab4a
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r1\new\core.rs
+ARTIFACT libwebcodex_core.rlib 43521edd67dca5961257c9ebd2ac7e058d50b51582a665056e1abd68b3efb94d
+SOURCE new crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs 92ba272eb94dc6146630d4452d6474dcab7b58740a98db8b6a6e9c7ee616164c
+SOURCE new crates/webcodex-runner/src/webcodex_runner/config.rs e65c5c88a24706e17e055af664fd6adbd9df729b743a117230fe46846529faa3
+SOURCE new crates/webcodex-runner/src/webcodex_runner/shell/environment.rs 7f8322619a66ed73d269274467f6e6265b0a57ef383e7ebbdb08e611225e4c6c
+SOURCE new src/mcp_gateway.rs 61cd79d7a768e1361365cafb8c816604cd44029b2fc4df7584d36bf0d65d04ed
+SOURCE new crates/webcodex-runner-registry/src/polling.rs ce34a031b3e90aca0ae441851833acc8c7d641ae99ada1d97c66b8203f4467ae
+SOURCE new crates/webcodex-core/src/runner_protocol.rs 8683d4bd9bec66d3229011a192d5a1932b91619541dd298f0bae285424fdbf01
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r1\new\harness.rs
+ARTIFACT harness.exe 66ef5cae132628375cac70982b562a13696b194964a4b2d744fd9d5444cd0317
+SOURCE new crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs ca63e8a7f4dc6f523f3f68c9e15eca9c5f5409cbf460464881b14a489e96f1eb
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r1\new\fake.rs
+ARTIFACT fake.exe e0cbf960dbbc645f7777f20e834aa837505b9a506bb2427784aa0c7b779e9a1c
+PAIR old/old
+{"pair": "old/old", "case": "inventory_exact", "status": "PASS"}
+{"pair": "old/old", "case": "list_crash", "status": "PASS"}
+Traceback (most recent call last):
+  File "E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\docs\implementation\lar-04-stage-e\evidence\E05\R1\compat_harness.py", line 239, in <module>
+    for sv,rv in (("old","old"),("old","new"),("new","old"),("new","new")): run_pair(sv,rv,bins)
+                                                                            ~~~~~~~~^^^^^^^^^^^^
+  File "E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\docs\implementation\lar-04-stage-e\evidence\E05\R1\compat_harness.py", line 174, in run_pair
+    t=tools[0]; schemas[scenario]={"input_schema":t["input_schema"]}
+                                                  ~^^^^^^^^^^^^^^^^
+KeyError: 'input_schema'
+exit=1

@@ -20,6 +20,9 @@ pub(super) struct McpGatewayDispatchFence {
     pub(super) runner_instance_id: String,
     pub(super) provider_id: String,
     pub(super) provider_instance_id: String,
+    // Admission-time non-secret authority projection, rechecked under the
+    // same registry lock as dequeue. Never carries a credential.
+    pub(super) access: Option<crate::RunnerAccess>,
 }
 
 /// Process and registration which own an in-memory Shell. All later Shell

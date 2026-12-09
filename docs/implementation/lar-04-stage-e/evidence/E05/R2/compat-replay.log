@@ -1,0 +1,251 @@
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && py -3 -
+FROZEN_HARNESS_SHA256 4a0fa07dea284fd1eabddecdc7b75887f8edcbf35c5babd454fd961acf5c7c8e
+ONLY RUNTIME CHANGE: output directory -> target/e05-compat-r2-review
+DEPENDENCY base64 fb792e14b0b801de34dbde23d8c8d814f48211022b48905d4b8b4cecf4f0bc0a
+DEPENDENCY rmcp 2e3da4ad3496117e956b2915f02c70f4e16034543c46fa07588daf98901090cb
+DEPENDENCY serde 9abb3998606576e18322065572bebe46b8ecbb2729021817f3ffeae725e68e9e
+DEPENDENCY serde_json f5ef8a8bdec40be9344ee2cb8ef297c1552231f6801d1d08281cd3c5b02fb1ae
+DEPENDENCY tokio 2ae2608e360f188a0c170733d6acc948972080b0c7c3338bede57770f967d5da
+DEPENDENCY tracing 3ea2366dd3121993825244571b8b51792edc449645bab0bd198800c6520a1e22
+DEPENDENCY uuid 94b5d3308503c0e71e21e2c220d6877dce496abc0be8ded698be537288bd3514
+DEPENDENCY webcodex_process 3932ac73fde533df8473164dff3d3c9502ef1697428f21337e45c003714123cf
+SOURCE old crates/webcodex-core/src/mcp_gateway.rs e8ecf7c7f1c2301ad6c910be34a4ccd4d7374f89754fd5265e0099d472f78f1a
+SOURCE old crates/webcodex-core/src/artifact_policy.rs 37e4034b0cdb7c07f8aa78231250bdf37e9572ce0941e8708dbc1efa5749ab4a
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r2-review\old\core.rs
+ARTIFACT libwebcodex_core.rlib a7f350bb4c02159749e1b07e2a074adc0ee2004fb7094aa84786f065ded11d14
+SOURCE old crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs 16bc685aa96d2009978f4ac49a800ba5363d20f78a425de4a1d3ae1d917ff611
+SOURCE old crates/webcodex-runner/src/webcodex_runner/config.rs e65c5c88a24706e17e055af664fd6adbd9df729b743a117230fe46846529faa3
+SOURCE old crates/webcodex-runner/src/webcodex_runner/shell/environment.rs 7f8322619a66ed73d269274467f6e6265b0a57ef383e7ebbdb08e611225e4c6c
+SOURCE old src/mcp_gateway.rs d9d3d17c4d26b2a60a3bb5454646d666dbe907c16c755a03b30eb7d3b0c201b1
+SOURCE old crates/webcodex-runner-registry/src/polling.rs 4b2afbcb12f1cd3b03b40147a90e6a63726f3ec7b493f57107d4ea964186984c
+SOURCE old crates/webcodex-core/src/runner_protocol.rs 8683d4bd9bec66d3229011a192d5a1932b91619541dd298f0bae285424fdbf01
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r2-review\old\harness.rs
+ARTIFACT harness.exe 6fbe0a174ac99093b4ffe5c88267c49220d61464c5222cd881e9686b7ff5cea5
+SOURCE old crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs 82173bce00d2ca1cc9758517fcbf9977f15dcd0b4376dc8030a44a7d44f80675
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r2-review\old\fake.rs
+ARTIFACT fake.exe 6699de7dc14e7143047b34246692c622e14e70e6a2f7c11043124ff02e1453e2
+SOURCE new crates/webcodex-core/src/mcp_gateway.rs 6041c7a20d8342da210cd1066b3d46aff18ea5c79737b818aff4bbc0b252faa5
+SOURCE new crates/webcodex-core/src/artifact_policy.rs 37e4034b0cdb7c07f8aa78231250bdf37e9572ce0941e8708dbc1efa5749ab4a
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r2-review\new\core.rs
+ARTIFACT libwebcodex_core.rlib eb57e4476dcbe21d79e58b38565b7fb3df0064614836621251b28b54a15143dc
+SOURCE new crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs 92ba272eb94dc6146630d4452d6474dcab7b58740a98db8b6a6e9c7ee616164c
+SOURCE new crates/webcodex-runner/src/webcodex_runner/config.rs e65c5c88a24706e17e055af664fd6adbd9df729b743a117230fe46846529faa3
+SOURCE new crates/webcodex-runner/src/webcodex_runner/shell/environment.rs 7f8322619a66ed73d269274467f6e6265b0a57ef383e7ebbdb08e611225e4c6c
+SOURCE new src/mcp_gateway.rs 61cd79d7a768e1361365cafb8c816604cd44029b2fc4df7584d36bf0d65d04ed
+SOURCE new crates/webcodex-runner-registry/src/polling.rs ce34a031b3e90aca0ae441851833acc8c7d641ae99ada1d97c66b8203f4467ae
+SOURCE new crates/webcodex-core/src/runner_protocol.rs 8683d4bd9bec66d3229011a192d5a1932b91619541dd298f0bae285424fdbf01
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r2-review\new\harness.rs
+ARTIFACT harness.exe 1af4b47fe530b27484c6b4b1815fbdc4fc1bcad5a8313caac30b50039b891bf4
+SOURCE new crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs ca63e8a7f4dc6f523f3f68c9e15eca9c5f5409cbf460464881b14a489e96f1eb
+BUILD E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-compat-r2-review\new\fake.rs
+ARTIFACT fake.exe 06d1109638dd4156a7a1dcbdf88cfc3bbb85fb5da01b7e0dddc4d8bb77c94275
+PAIR old/old
+{"pair": "old/old", "case": "inventory_exact", "status": "PASS"}
+{"pair": "old/old", "case": "list_crash", "status": "PASS"}
+{"pair": "old/old", "case": "list_embedded_blob", "status": "PASS"}
+{"pair": "old/old", "case": "list_embedded_resource", "status": "PASS"}
+{"pair": "old/old", "case": "list_image_error_result", "status": "PASS"}
+{"pair": "old/old", "case": "list_image_result", "status": "PASS"}
+{"pair": "old/old", "case": "list_normal", "status": "PASS"}
+{"pair": "old/old", "case": "list_resource_link_result", "status": "PASS"}
+{"pair": "old/old", "case": "list_rpc_error", "status": "PASS"}
+{"pair": "old/old", "case": "mask0_resource_link_result", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask0_embedded_resource", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask0_embedded_blob", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask0_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "mask1_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask1_embedded_resource", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask1_embedded_blob", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask1_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "mask2_resource_link_result", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask2_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask2_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask2_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "mask3_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask3_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask3_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask3_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "mask4_resource_link_result", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask4_embedded_resource", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask4_embedded_blob", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask4_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "mask5_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask5_embedded_resource", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask5_embedded_blob", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask5_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "mask6_resource_link_result", "status": "FAIL", "enabled": false, "state": "completed", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/old", "case": "mask6_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask6_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask6_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "mask7_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask7_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask7_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/old", "case": "mask7_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "old/old", "case": "result_normal", "status": "PASS"}
+{"pair": "old/old", "case": "result_image_result", "status": "PASS"}
+{"pair": "old/old", "case": "result_image_error_result", "status": "PASS"}
+{"pair": "old/old", "case": "effect_rpc_error", "status": "FAIL", "state": "completed"}
+{"pair": "old/old", "case": "once_rpc_error", "status": "PASS"}
+{"pair": "old/old", "case": "effect_crash", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "old/old", "case": "once_crash", "status": "PASS"}
+{"pair": "old/old", "case": "dispatched_wrong_variant", "status": "FAIL", "state": "not_started"}
+{"pair": "old/old", "case": "stale_provider_no_dispatch", "status": "PASS", "state": "not_started"}
+PAIR_SUMMARY old/old {'PASS': 36, 'FAIL': 14}
+PAIR old/new
+{"pair": "old/new", "case": "inventory_exact", "status": "PASS"}
+{"pair": "old/new", "case": "list_crash", "status": "PASS"}
+{"pair": "old/new", "case": "list_embedded_blob", "status": "PASS"}
+{"pair": "old/new", "case": "list_embedded_resource", "status": "PASS"}
+{"pair": "old/new", "case": "list_image_error_result", "status": "PASS"}
+{"pair": "old/new", "case": "list_image_result", "status": "PASS"}
+{"pair": "old/new", "case": "list_normal", "status": "PASS"}
+{"pair": "old/new", "case": "list_resource_link_result", "status": "PASS"}
+{"pair": "old/new", "case": "list_rpc_error", "status": "PASS"}
+{"pair": "old/new", "case": "mask0_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask0_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask0_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask0_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/new", "case": "mask1_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask1_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask1_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask1_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/new", "case": "mask2_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask2_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask2_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask2_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/new", "case": "mask3_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask3_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask3_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask3_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "old/new", "case": "mask4_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask4_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask4_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask4_status", "status": "FAIL", "enabled": true, "state": "outcome_unknown", "decode": false}
+{"pair": "old/new", "case": "mask5_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask5_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask5_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask5_status", "status": "FAIL", "enabled": true, "state": "outcome_unknown", "decode": false}
+{"pair": "old/new", "case": "mask6_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "old/new", "case": "mask6_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask6_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask6_status", "status": "FAIL", "enabled": true, "state": "outcome_unknown", "decode": false}
+{"pair": "old/new", "case": "mask7_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask7_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask7_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "old/new", "case": "mask7_status", "status": "FAIL", "enabled": true, "state": "outcome_unknown", "decode": false}
+{"pair": "old/new", "case": "result_normal", "status": "PASS"}
+{"pair": "old/new", "case": "result_image_result", "status": "PASS"}
+{"pair": "old/new", "case": "result_image_error_result", "status": "PASS"}
+{"pair": "old/new", "case": "effect_rpc_error", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "old/new", "case": "once_rpc_error", "status": "PASS"}
+{"pair": "old/new", "case": "effect_crash", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "old/new", "case": "once_crash", "status": "PASS"}
+{"pair": "old/new", "case": "dispatched_wrong_variant", "status": "FAIL", "state": "not_started"}
+{"pair": "old/new", "case": "stale_provider_no_dispatch", "status": "PASS", "state": "not_started"}
+PAIR_SUMMARY old/new {'PASS': 45, 'FAIL': 5}
+PAIR new/old
+{"pair": "new/old", "case": "inventory_exact", "status": "PASS"}
+{"pair": "new/old", "case": "list_crash", "status": "PASS"}
+{"pair": "new/old", "case": "list_embedded_blob", "status": "PASS"}
+{"pair": "new/old", "case": "list_embedded_resource", "status": "PASS"}
+{"pair": "new/old", "case": "list_image_error_result", "status": "PASS"}
+{"pair": "new/old", "case": "list_image_result", "status": "PASS"}
+{"pair": "new/old", "case": "list_normal", "status": "PASS"}
+{"pair": "new/old", "case": "list_resource_link_result", "status": "PASS"}
+{"pair": "new/old", "case": "list_rpc_error", "status": "PASS"}
+{"pair": "new/old", "case": "mask0_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask0_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask0_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask0_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "mask1_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask1_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask1_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask1_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "mask2_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask2_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask2_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask2_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "mask3_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask3_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask3_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask3_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "mask4_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask4_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask4_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask4_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "mask5_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask5_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask5_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask5_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "mask6_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/old", "case": "mask6_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask6_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask6_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "mask7_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask7_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask7_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/old", "case": "mask7_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/old", "case": "result_normal", "status": "PASS"}
+{"pair": "new/old", "case": "result_image_result", "status": "PASS"}
+{"pair": "new/old", "case": "result_image_error_result", "status": "PASS"}
+{"pair": "new/old", "case": "effect_rpc_error", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "new/old", "case": "once_rpc_error", "status": "PASS"}
+{"pair": "new/old", "case": "effect_crash", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "new/old", "case": "once_crash", "status": "PASS"}
+{"pair": "new/old", "case": "dispatched_wrong_variant", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "new/old", "case": "stale_provider_no_dispatch", "status": "PASS", "state": "not_started"}
+PAIR_SUMMARY new/old {'PASS': 50}
+PAIR new/new
+{"pair": "new/new", "case": "inventory_exact", "status": "PASS"}
+{"pair": "new/new", "case": "list_crash", "status": "PASS"}
+{"pair": "new/new", "case": "list_embedded_blob", "status": "PASS"}
+{"pair": "new/new", "case": "list_embedded_resource", "status": "PASS"}
+{"pair": "new/new", "case": "list_image_error_result", "status": "PASS"}
+{"pair": "new/new", "case": "list_image_result", "status": "PASS"}
+{"pair": "new/new", "case": "list_normal", "status": "PASS"}
+{"pair": "new/new", "case": "list_resource_link_result", "status": "PASS"}
+{"pair": "new/new", "case": "list_rpc_error", "status": "PASS"}
+{"pair": "new/new", "case": "mask0_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask0_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask0_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask0_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "mask1_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask1_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask1_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask1_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "mask2_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask2_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask2_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask2_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "mask3_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask3_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask3_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask3_status", "status": "PASS", "enabled": false, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "mask4_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask4_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask4_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask4_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "mask5_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask5_embedded_resource", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask5_embedded_blob", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask5_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "mask6_resource_link_result", "status": "PASS", "enabled": false, "state": "outcome_unknown", "decode": true, "error": "unsupported_provider_content"}
+{"pair": "new/new", "case": "mask6_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask6_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask6_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "mask7_resource_link_result", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask7_embedded_resource", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask7_embedded_blob", "status": "PASS", "enabled": true, "state": "completed", "decode": true, "error": null}
+{"pair": "new/new", "case": "mask7_status", "status": "PASS", "enabled": true, "state": "completed", "decode": true}
+{"pair": "new/new", "case": "result_normal", "status": "PASS"}
+{"pair": "new/new", "case": "result_image_result", "status": "PASS"}
+{"pair": "new/new", "case": "result_image_error_result", "status": "PASS"}
+{"pair": "new/new", "case": "effect_rpc_error", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "new/new", "case": "once_rpc_error", "status": "PASS"}
+{"pair": "new/new", "case": "effect_crash", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "new/new", "case": "once_crash", "status": "PASS"}
+{"pair": "new/new", "case": "dispatched_wrong_variant", "status": "PASS", "state": "outcome_unknown"}
+{"pair": "new/new", "case": "stale_provider_no_dispatch", "status": "PASS", "state": "not_started"}
+PAIR_SUMMARY new/new {'PASS': 50}
+MATRIX_SUMMARY {"new/new": {"PASS": 50}, "new/old": {"PASS": 50}, "old/new": {"FAIL": 5, "PASS": 45}, "old/old": {"FAIL": 14, "PASS": 36}}
+exit=1

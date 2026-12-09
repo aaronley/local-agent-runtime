@@ -1,0 +1,7 @@
+ACTUAL_NEW_DIAGNOSTIC {"dispatch_state": "completed", "payload": {"kind": "provider_status", "state": "healthy", "diagnostics": {"phase": "ready", "process_alive": true, "transport_connected": true, "protocol_initialized": true, "tools_discovered": true, "negotiated_protocol_version": "2025-06-18", "last_successful_call_unix_ms": 1796826101377, "connection_generation": 1, "last_successful_call_generation": 1}}}
+OLD_DECODE_CONTROL {"removed": [], "decode_ok": false, "model_error": true}
+OLD_DECODE_CONTROL {"removed": ["connection_generation"], "decode_ok": false, "model_error": true}
+OLD_DECODE_CONTROL {"removed": ["last_successful_call_generation"], "decode_ok": false, "model_error": true}
+OLD_DECODE_CONTROL {"removed": ["connection_generation", "last_successful_call_generation"], "decode_ok": true, "model_error": false}
+NEW_DECODE_CONTROL PASS; field removal is diagnostic only, not a product fix
+exit=0

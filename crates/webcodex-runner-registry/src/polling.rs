@@ -203,69 +203,81 @@ impl RunnerRegistry {
                 inner.persistent_waiters.remove(&request_id);
                 continue;
             }
-            let stale_bridge_error =
-                inner.pending_by_id.get(&request_id).and_then(|pending| {
-                    match (&pending.operation, &pending.dispatch_fence) {
-                        (
-                            RunnerOperation::McpGateway(operation),
-                            PendingDispatchFence::McpGateway(fence),
-                        ) => {
-                            let expected_runner = fence.runner_instance_id.as_str();
-                            let expected_provider = fence.provider_id.as_str();
-                            let expected_provider_instance = fence.provider_instance_id.as_str();
-                            if operation.provider_id() != expected_provider
-                                || operation.provider_instance_id() != expected_provider_instance
-                            {
-                                return Some((
+            let stale_bridge_error = inner.pending_by_id.get(&request_id).and_then(|pending| {
+                match (&pending.operation, &pending.dispatch_fence) {
+                    (
+                        RunnerOperation::McpGateway(operation),
+                        PendingDispatchFence::McpGateway(fence),
+                    ) => {
+                        let expected_runner = fence.runner_instance_id.as_str();
+                        let expected_provider = fence.provider_id.as_str();
+                        let expected_provider_instance = fence.provider_instance_id.as_str();
+                        if operation.provider_id() != expected_provider
+                            || operation.provider_instance_id() != expected_provider_instance
+                        {
+                            return Some((
                                 "stale_provider",
                                 "stale_mcp_gateway: pending exact-provider fence is inconsistent"
                                     .to_string(),
                             ));
-                            }
-                            let Some(runner) = inner.runners.get(&body.client_id) else {
-                                return Some((
-                                    "stale_runner",
-                                    "stale_mcp_gateway: target Runner disappeared before dispatch"
-                                        .to_string(),
-                                ));
-                            };
-                            if runner.runner_instance_id != expected_runner {
-                                return Some((
-                                    "stale_runner",
-                                    "stale_mcp_gateway: target Runner changed before dispatch"
-                                        .to_string(),
-                                ));
-                            }
-                            let provider_is_current = runner
-                                .policy
-                                .as_ref()
-                                .and_then(|policy| policy.mcp_gateway_providers.as_ref())
-                                .is_some_and(|providers| {
-                                    providers.iter().any(|provider| {
-                                        provider.provider_id == expected_provider
-                                            && provider.provider_instance_id
-                                                == expected_provider_instance
-                                    })
-                                });
-                            (!provider_is_current).then_some((
-                                "stale_provider",
-                                "stale_mcp_gateway: target provider changed before dispatch"
+                        }
+                        let Some(runner) = inner.runners.get(&body.client_id) else {
+                            return Some((
+                                "stale_runner",
+                                "stale_mcp_gateway: target Runner disappeared before dispatch"
                                     .to_string(),
-                            ))
+                            ));
+                        };
+                        if runner.runner_instance_id != expected_runner {
+                            return Some((
+                                "stale_runner",
+                                "stale_mcp_gateway: target Runner changed before dispatch"
+                                    .to_string(),
+                            ));
                         }
-                        (operation, fence)
-                            if !matches!(operation, RunnerOperation::McpGateway(_))
-                                && !matches!(fence, PendingDispatchFence::McpGateway(_)) =>
+                        if super::access_control::assert_runner_access(
+                            fence.access.as_ref(),
+                            runner,
+                        )
+                        .is_err()
                         {
-                            None
+                            // Conceal the target exactly as at admission.
+                            // No dispatch has happened under this lock.
+                            return Some((
+                                "stale_runner",
+                                "stale_mcp_gateway: target Runner access changed before dispatch"
+                                    .to_string(),
+                            ));
                         }
-                        _ => Some((
+                        let provider_is_current = runner
+                            .policy
+                            .as_ref()
+                            .and_then(|policy| policy.mcp_gateway_providers.as_ref())
+                            .is_some_and(|providers| {
+                                providers.iter().any(|provider| {
+                                    provider.provider_id == expected_provider
+                                        && provider.provider_instance_id
+                                            == expected_provider_instance
+                                })
+                            });
+                        (!provider_is_current).then_some((
                             "stale_provider",
-                            "stale_mcp_gateway: pending exact bridge fence is incomplete"
+                            "stale_mcp_gateway: target provider changed before dispatch"
                                 .to_string(),
-                        )),
+                        ))
                     }
-                });
+                    (operation, fence)
+                        if !matches!(operation, RunnerOperation::McpGateway(_))
+                            && !matches!(fence, PendingDispatchFence::McpGateway(_)) =>
+                    {
+                        None
+                    }
+                    _ => Some((
+                        "stale_provider",
+                        "stale_mcp_gateway: pending exact bridge fence is incomplete".to_string(),
+                    )),
+                }
+            });
             if let Some((bridge_code, error)) = stale_bridge_error {
                 let Some(mut pending) = inner.pending_by_id.remove(&request_id) else {
                     continue;

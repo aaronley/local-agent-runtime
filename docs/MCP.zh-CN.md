@@ -481,6 +481,14 @@ Result 中的 recovery 字段只描述下一次**显式**调用的安全建议�
 hosted Server 可以通过同一个 `/mcp` 暴露 Runner-owned 本地 stdio MCP provider。有权限的 caller 使用单一 `mcp_tool` 来 list、describe、call 已配置 provider；provider process/instance identity 与 schema-revision state 都留在内部。
 
 在 Runner 的 `[mcp]` 中配置 provider。访问需要显式 `mcp:local` permission；hosted OAuth client 通过 `webcodex connect ... --oauth-local-mcp` opt in。Provider compatibility 细节见 [Runner](RUNNER.zh-CN.md#provider-side-gateway-v1-compatibility)。
+Provider 是 Runner 级资源，不是由 Project 选定的工具。新的 Gateway 调用必须同时
+满足适用 scope 与现有 Runner owner/group 授权。Project-share OAuth scope 和 Runner
+传输凭据不授予 `mcp:local`。有界 Schema 观察缓存按精确 Runner/Provider 实例/工具
+身份共享，记录 Schema 事实而不是调用者权限或同意；每次显式调用都独立检查访问权限，
+并在分发前重新验证 Provider Schema。Registry 在出队的同一锁内按当前注册状态复检
+入队时的 Runner 访问权限；分发前失去该权限的排队请求被拒绝。每次新请求入口检查
+凭据认证和 scope；保留的 Runner 权限投影并非实时令牌撤销监视器。撤权不能证明此前
+已经分发的效果已撤销；必须先核对不确定结果，而不是自动重放。
 
 ### Managed SSH resource 接入
 
@@ -896,13 +904,17 @@ Runner 可以通过 **stdio** 启动已配置的 MCP Provider，并由本地 MCP
 
 当前出站能力有意保持为有限子集，而不是通用 MCP 客户端：
 
-- Provider 启动时协商受支持的 MCP 协议版本，完成 initialize 与
-  notifications/initialized，并校验服务端身份及工具能力。
+- Provider 启动时协商采用 initialize 的受支持 MCP 协议版本（2024-11-05、
+  2025-03-26、2025-06-18 或 2025-11-25）。版本守卫仅检查与实际 initialize
+  请求 ID 关联的响应，且在 notifications/initialized 之前执行。未知版本与
+  2026-07-28 无 initialize 生命周期不受支持。其他响应中名为 protocolVersion
+  的结果扩展并非协议协商。Gateway 另行校验服务端身份及工具能力。
 - tools/list 支持有界分页；执行 tools/call 前会重新校验当前工具 Schema。
 - 结果合同支持文本、受支持的图像、嵌入式文本/二进制资源和资源链接。嵌入式资源
   与资源链接是增量结果类型，调用方必须显式启用；旧调用方仍使用封闭的旧结果合同。
 - SDK 负责 JSON-RPC 请求关联和协议生命周期。Provider 发起的通知与协议请求在协议层
-  处理，但不会被暴露为通用的、模型可见的进度事件流。
+  处理，但不会被暴露为通用的、模型可见的进度事件流。Gateway 不提供通用的模型可见
+  Provider 取消操作；操作截止时间保持有界，可能已经分发后的超时或取消并非未执行的证据。
 - Provider 状态查询是被动的。可选诊断包含生命周期阶段、协商后的协议版本、
   有界错误类别。进程存活不等于通信健康：管道或服务终止信号使当前连接失效，
   状态查询不会隐式启动、ping、列工具、调用或重连。退役连接的 process_alive 表示

@@ -139,6 +139,7 @@ fn main() -> io::Result<()> {
                 };
                 let protocol_version = match scenario {
                     "legacy_protocol" => "2025-03-26",
+                    "e05_latest_protocol" => "2025-11-25",
                     "unsupported_protocol" => "2099-01-01",
                     "no_initialize_protocol" => "2026-07-28",
                     _ => "2025-06-18",
@@ -274,6 +275,15 @@ fn main() -> io::Result<()> {
                     )?;
                     continue;
                 }
+                if scenario == "e05_list_version_extension" {
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"business-version","tools":[{{"name":"echo","inputSchema":{{"type":"object","properties":{{"value":{{"type":"string"}}}}}}}}]}}}}"#
+                        ),
+                    )?;
+                    continue;
+                }
                 let description =
                     if scenario == "bad_tools" || (scenario == "bad_second_list" && lists >= 2) {
                         // One byte past the 256 KiB MCP wire hard limit.
@@ -384,6 +394,12 @@ fn main() -> io::Result<()> {
                             ),
                         )?;
                     }
+                    "e05_call_version_extension" => send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"business-version","content":[{{"type":"text","text":"extension-ok"}}],"structuredContent":{{"protocolVersion":"business-version"}},"isError":false}}}}"#
+                        ),
+                    )?,
                     "call_ping" => {
                         send(
                             &mut writer,

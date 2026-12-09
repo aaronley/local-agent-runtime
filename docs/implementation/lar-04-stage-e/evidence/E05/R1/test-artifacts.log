@@ -1,0 +1,8 @@
+HEAD=fc6d1b58966217b8bbab3f1bf059bc48aa4f14e0
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && cargo test --locked --offline --no-run -p webcodex-core -p webcodex-runner-registry -p webcodex-runner -p webcodex --message-format=json
+compile_exit=0
+runner=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex_runner-ea9bf1ccf512e0da.exe sha256=b13d669cfedb8b2139b5227c2fc659fae773feac614d2db1d7962a7a8af368a3
+server=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex-84e88ed894cd47d8.exe sha256=878dc8103e5c0b64ff37c45f0838f4223526b183526bb6f39970847b3760a235
+registry=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex_runner_registry-ad7278107fb2c522.exe sha256=d443812e23e7f3b780305909e0ac001632d3e68850ccaa43bd41b93caf0677d7
+core=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex_core-9107688c8493cc7c.exe sha256=681322a042845542717d5f3e8eff760ca709d4c81533a5b361fecd2e1e33148a
+failed_suites=0

@@ -1,0 +1,346 @@
+HEAD=fc6d1b58966217b8bbab3f1bf059bc48aa4f14e0 PRODUCT_UNCHANGED=true tests_and_fixture_added=true
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && cargo test --locked --offline -p webcodex-runner e05_ -- --test-threads=1 --nocapture
+   Compiling proc-macro2 v1.0.106
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+   Compiling cfg-if v1.0.4
+   Compiling windows-link v0.2.1
+   Compiling windows-sys v0.61.2
+   Compiling syn v2.0.117
+   Compiling getrandom v0.3.4
+   Compiling pin-project-lite v0.2.17
+   Compiling smallvec v1.15.1
+   Compiling serde_core v1.0.228
+   Compiling itoa v1.0.18
+   Compiling bytes v1.11.1
+   Compiling memchr v2.8.1
+   Compiling parking_lot_core v0.9.12
+   Compiling scopeguard v1.2.0
+   Compiling typenum v1.20.0
+   Compiling lock_api v0.4.14
+   Compiling socket2 v0.6.3
+   Compiling jobserver v0.1.34
+   Compiling find-msvc-tools v0.1.9
+   Compiling once_cell v1.21.4
+   Compiling shlex v1.3.0
+   Compiling cc v1.2.62
+   Compiling parking_lot v0.12.5
+   Compiling mio v1.2.0
+   Compiling tokio-macros v2.7.0
+   Compiling hashbrown v0.17.1
+   Compiling equivalent v1.0.2
+   Compiling serde v1.0.228
+   Compiling log v0.4.30
+   Compiling indexmap v2.14.0
+   Compiling tokio v1.52.3
+   Compiling serde_derive v1.0.228
+   Compiling synstructure v0.13.2
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling zerofrom-derive v0.1.7
+   Compiling yoke-derive v0.8.2
+   Compiling zerofrom v0.1.8
+   Compiling cmake v0.1.58
+   Compiling futures-core v0.3.32
+   Compiling zmij v1.0.21
+   Compiling dunce v1.0.5
+   Compiling fs_extra v1.3.0
+   Compiling stable_deref_trait v1.2.1
+   Compiling yoke v0.8.2
+   Compiling aws-lc-sys v0.44.0
+   Compiling serde_json v1.0.150
+   Compiling displaydoc v0.2.6
+   Compiling zerovec-derive v0.11.3
+   Compiling zeroize v1.8.2
+   Compiling zerovec v0.11.6
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling ring v0.17.14
+   Compiling aws-lc-rs v1.18.0
+   Compiling futures-sink v0.3.32
+   Compiling digest v0.10.7
+   Compiling rustls-pki-types v1.14.1
+   Compiling cpufeatures v0.2.17
+   Compiling slab v0.4.12
+   Compiling futures-channel v0.3.32
+   Compiling tracing-core v0.1.36
+   Compiling syn v3.0.3
+   Compiling windows-strings v0.5.1
+   Compiling windows-result v0.4.1
+   Compiling getrandom v0.2.17
+   Compiling base64 v0.22.1
+   Compiling untrusted v0.9.0
+   Compiling rand_core v0.10.1
+   Compiling tinystr v0.8.3
+   Compiling tracing-attributes v0.1.31
+   Compiling futures-macro v0.3.32
+   Compiling getrandom v0.4.2
+   Compiling writeable v0.6.3
+   Compiling litemap v0.8.2
+   Compiling ryu v1.0.23
+   Compiling rustls v0.23.46
+   Compiling futures-task v0.3.32
+   Compiling futures-io v0.3.32
+   Compiling futures-util v0.3.32
+   Compiling icu_locale_core v2.2.0
+   Compiling tracing v0.1.44
+   Compiling potential_utf v0.1.5
+   Compiling zerotrie v0.2.4
+   Compiling http v1.4.1
+   Compiling utf8_iter v1.0.4
+   Compiling percent-encoding v2.3.2
+   Compiling ref-cast v1.0.27
+   Compiling icu_properties_data v2.2.0
+   Compiling icu_normalizer_data v2.2.0
+   Compiling subtle v2.6.1
+   Compiling icu_collections v2.2.0
+   Compiling icu_provider v2.2.0
+   Compiling ref-cast-impl v1.0.27
+   Compiling serde_derive_internals v0.30.0
+   Compiling sha2 v0.10.9
+   Compiling httparse v1.10.1
+   Compiling thiserror v2.0.18
+   Compiling schemars_derive v1.2.2
+   Compiling thiserror-impl v2.0.18
+   Compiling autocfg v1.5.1
+   Compiling dyn-clone v1.0.20
+   Compiling libc v0.2.186
+   Compiling unsafe-libyaml-norway v0.2.15
+   Compiling serde_norway v0.9.42
+   Compiling schemars v1.2.2
+   Compiling num-traits v0.2.19
+   Compiling icu_normalizer v2.2.0
+   Compiling icu_properties v2.2.0
+   Compiling http-body v1.0.1
+   Compiling simd-adler32 v0.3.9
+   Compiling bitflags v2.13.1
+   Compiling crc32fast v1.5.0
+   Compiling idna_adapter v1.2.2
+   Compiling webcodex-core v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-core)
+   Compiling form_urlencoded v1.2.2
+   Compiling serde_spanned v0.6.9
+   Compiling toml_datetime v0.6.11
+   Compiling windows-interface v0.59.3
+   Compiling windows-implement v0.60.2
+   Compiling toml_write v0.1.2
+   Compiling try-lock v0.2.5
+   Compiling tower-service v0.3.3
+   Compiling zerocopy v0.8.48
+   Compiling winnow v0.7.15
+   Compiling toml_edit v0.22.27
+   Compiling want v0.3.1
+   Compiling windows-core v0.62.2
+   Compiling idna v1.1.0
+   Compiling webpki-roots v1.0.10
+   Compiling adler2 v2.0.1
+   Compiling atomic-waker v1.1.2
+   Compiling hyper v1.9.0
+   Compiling miniz_oxide v0.8.9
+   Compiling url v2.5.8
+   Compiling toml v0.8.23
+   Compiling uuid v1.23.1
+   Compiling windows-registry v0.6.1
+   Compiling sync_wrapper v1.0.2
+   Compiling cpufeatures v0.3.0
+   Compiling winapi v0.3.9
+   Compiling rustls-webpki v0.103.16
+   Compiling ipnet v2.12.0
+   Compiling tower-layer v0.3.3
+   Compiling strsim v0.11.1
+   Compiling ident_case v1.0.1
+   Compiling windows_x86_64_msvc v0.52.6
+   Compiling cfg_aliases v0.2.1
+   Compiling darling_core v0.23.0
+   Compiling tokio-rustls v0.26.4
+   Compiling tower v0.5.3
+   Compiling hyper-util v0.1.20
+   Compiling ppv-lite86 v0.2.21
+   Compiling flate2 v1.1.9
+   Compiling tokio-util v0.7.18
+   Compiling hybrid-array v0.4.15
+   Compiling rand_core v0.9.5
+   Compiling windows-threading v0.2.1
+   Compiling portable-atomic v1.15.0
+   Compiling fastrand v2.4.1
+   Compiling libm v0.2.16
+   Compiling tinyvec_macros v0.1.1
+   Compiling tinyvec v1.11.0
+   Compiling tempfile v3.27.0
+   Compiling windows-future v0.3.2
+   Compiling rand_chacha v0.9.0
+   Compiling hyper-rustls v0.27.9
+   Compiling tower-http v0.6.11
+   Compiling darling_macro v0.23.0
+   Compiling windows-collections v0.3.2
+   Compiling windows-numerics v0.3.1
+   Compiling serde_urlencoded v0.7.1
+   Compiling fdeflate v0.3.7
+   Compiling http-body-util v0.1.3
+   Compiling webcodex-process v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-process)
+   Compiling unicode-segmentation v1.13.3
+   Compiling zune-core v0.5.3
+   Compiling pxfm v0.1.30
+   Compiling zune-jpeg v0.5.15
+   Compiling convert_case v0.10.0
+   Compiling png v0.18.1
+   Compiling moxcms v0.8.1
+   Compiling reqwest v0.12.28
+   Compiling windows v0.62.2
+   Compiling windows-targets v0.52.6
+   Compiling fs2 v0.4.3
+   Compiling darling v0.23.0
+   Compiling rand v0.9.4
+   Compiling block-buffer v0.12.2
+   Compiling crypto-common v0.2.2
+   Compiling quinn-udp v0.5.16
+   Compiling chacha20 v0.10.0
+   Compiling webcodex-runner-config v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-runner-config)
+   Compiling sha1 v0.10.6
+   Compiling xcap v0.9.8
+   Compiling foldhash v0.2.0
+   Compiling byteorder-lite v0.1.0
+   Compiling unicode-general-category v1.1.0
+   Compiling heck v0.5.0
+   Compiling data-encoding v2.11.0
+   Compiling bytemuck v1.25.2
+   Compiling webcodex-openai-tunnel v0.1.0 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-openai-tunnel)
+   Compiling const-oid v0.10.3
+   Compiling option-ext v0.2.0
+   Compiling siphasher v1.0.3
+   Compiling unicode-xid v0.2.6
+   Compiling anyhow v1.0.102
+   Compiling regex-syntax v0.8.10
+   Compiling regex-automata v0.4.14
+   Compiling derive_more-impl v2.1.1
+   Compiling fastbloom v0.17.0
+   Compiling dirs-sys v0.5.0
+   Compiling digest v0.11.3
+   Compiling image v0.25.10
+   Compiling tungstenite v0.29.0
+   Compiling strum_macros v0.28.0
+   Compiling rand v0.10.1
+   Compiling serde_with_macros v3.22.0
+   Compiling windows-sys v0.59.0
+   Compiling rustls-platform-verifier v0.7.0
+   Compiling quinn v0.11.9
+   Compiling chrono v0.4.44
+   Compiling futures-executor v0.3.32
+   Compiling rand_pcg v0.10.2
+   Compiling lazy_static v1.5.0
+   Compiling webcodex-build-info v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-build-info)
+   Compiling zip v2.4.2
+   Compiling winnow v1.0.3
+   Compiling glob v0.3.4
+   Compiling widestring v1.2.1
+   Compiling lru-slab v0.1.2
+   Compiling rmcp v3.12.1
+   Compiling rustc-hash v2.1.2
+   Compiling jiff-core v1.1.0
+   Compiling httpdate v1.0.3
+   Compiling bumpalo v3.20.3
+   Compiling jiff v1.1.0
+   Compiling zopfli v0.8.3
+   Compiling quinn-proto v0.11.19
+   Compiling toml_parser v1.1.3+spec-1.1.0
+   Compiling webcodex-workspace v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-workspace)
+   Compiling sharded-slab v0.1.7
+   Compiling futures v0.3.32
+   Compiling winreg v0.55.0
+   Compiling serde_with v3.22.0
+   Compiling strum v0.28.0
+   Compiling sha2 v0.11.3
+   Compiling dirs v6.0.0
+   Compiling derive_more v2.1.1
+   Compiling matchers v0.2.0
+   Compiling webcodex-computer-control v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-computer-control)
+   Compiling unicode-normalization v0.1.26
+   Compiling webpki-roots v0.26.11
+   Compiling tracing-log v0.2.0
+   Compiling tokio-stream v0.1.19
+   Compiling quick-xml v0.41.0
+   Compiling winapi-util v0.1.11
+   Compiling nu-ansi-term v0.50.3
+   Compiling thread_local v1.1.9
+   Compiling semver v1.0.28
+   Compiling webcodex-runner v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-runner)
+   Compiling toml_writer v1.1.2+spec-1.1.0
+   Compiling toml_datetime v1.1.1+spec-1.1.0
+   Compiling toml_edit v0.25.11+spec-1.1.0
+   Compiling webcodex-environment v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-environment)
+   Compiling tracing-subscriber v0.3.23
+   Compiling same-file v1.0.6
+   Compiling tokio-tungstenite v0.29.0
+   Compiling webcodex-computer v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-computer)
+   Compiling agent-client-protocol-schema v1.7.0
+   Compiling webcodex-validation v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-validation)
+   Compiling webcodex-browser v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-browser)
+   Compiling webcodex-lsp v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-lsp)
+   Compiling webcodex-persistent-shell v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\crates\webcodex-persistent-shell)
+   Compiling xml v1.3.0
+warning: unused import: `super::*`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:1:5
+  |
+1 | use super::*;
+  |     ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `ProjectValidationAction`, `ProjectValidationAdapter`, and `ProjectValidationRequest`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:3:5
+  |
+3 |     ProjectValidationAction, ProjectValidationAdapter, ProjectValidationRequest,
+  |     ^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `RunnerInvocationMetadata`, `RunnerJobValidationOperation`, and `RunnerOperation`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:6:5
+  |
+6 |     RunnerInvocationMetadata, RunnerJobValidationOperation, RunnerOperation,
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^
+
+warning: unused imports: `ShellJobContext` and `ShellJobValidationMetadata`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:8:38
+  |
+8 | use webcodex_core::runner_protocol::{ShellJobContext, ShellJobValidationMetadata};
+  |                                      ^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `commit_candidates`
+ --> crates\webcodex-runner\src\webcodex_runner\project_format_tests.rs:3:5
+  |
+3 |     commit_candidates, format_candidates, format_candidates_with_deadline, handle, plan, replan,
+  |     ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `commands::configured_node_project_check_job_command`
+   --> crates\webcodex-runner\src\webcodex_runner\shell.rs:218:16
+    |
+218 | pub(crate) use commands::configured_node_project_check_job_command;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `configured_node_project_check_job_command` is never used
+   --> crates\webcodex-runner\src\webcodex_runner\shell\commands.rs:197:15
+    |
+197 | pub(crate) fn configured_node_project_check_job_command(
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `webcodex-runner` (bin "webcodex-runner" test) generated 7 warnings (run `cargo fix --bin "webcodex-runner" -p webcodex-runner --tests` to apply 6 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 2m 41s
+     Running unittests src\main.rs (target\e05-tests\debug\deps\webcodex_runner-acd5ae946c5c03b5.exe)
+
+running 2 tests
+
+thread 'webcodex_runner::mcp_gateway::tests::e05_non_initialize_result_version_is_not_a_handshake' (54864) panicked at crates\webcodex-runner\src\webcodex_runner\mcp_gateway_tests.rs:3060:9:
+e05_list_version_extension: McpGatewayResponse { dispatch_state: OutcomeUnknown, payload: None, error: Some(McpGatewayError { code: "provider_protocol_version_unsupported", message: "Provider request may have been dispatched; outcome is unknown and must not be retried automatically" }) }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test webcodex_runner::mcp_gateway::tests::e05_non_initialize_result_version_is_not_a_handshake ... FAILED
+test webcodex_runner::mcp_gateway::tests::e05_supported_initialize_versions_list_and_call ... ok
+
+failures:
+
+failures:
+    webcodex_runner::mcp_gateway::tests::e05_non_initialize_result_version_is_not_a_handshake
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1138 filtered out; finished in 1.64s
+
+error: test failed, to rerun pass `-p webcodex-runner --bin webcodex-runner`
+exit=101

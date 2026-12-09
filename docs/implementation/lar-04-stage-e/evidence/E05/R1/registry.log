@@ -1,0 +1,28 @@
+E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex_runner_registry-ad7278107fb2c522.exe mcp_gateway --test-threads=1 --nocapture
+
+running 21 tests
+test tests::mcp_gateway::bridge_admission_rejects_missing_or_mismatched_fences_before_queue_mutation ... ok
+test tests::mcp_gateway::bridge_dequeue_rechecks_exact_provider_instance_after_inventory_change ... ok
+test tests::mcp_gateway::bridge_dequeue_rechecks_exact_runner_instance_after_replacement ... ok
+test tests::mcp_gateway::bridge_dequeue_rejects_missing_exact_target_fence ... ok
+test tests::mcp_gateway::bridge_enqueue_rechecks_owner_and_exact_runner_instance ... ok
+test tests::mcp_gateway::bridge_registration_inventory_is_bounded_and_exact ... ok
+test tests::mcp_gateway::dispatched_bridge_disconnect_is_outcome_unknown_and_not_replayed ... ok
+test tests::mcp_gateway::e05_queued_effect_revocation_does_not_block_new_owner_or_replay ... ok
+test tests::mcp_gateway::e05_queued_owner_revocation_probe ... ok
+test tests::mcp_gateway::e05_runner_and_project_grant_partitions_at_admission ... ok
+test tests::mcp_gateway::invalid_runtime_mcp_inventory_is_rejected_without_mutating_authority ... ok
+test tests::mcp_gateway::same_instance_registration_can_refresh_mcp_inventory ... ok
+test tests::mcp_gateway::typed_bridge_result_is_correlated_once ... ok
+test tests::mcp_gateway::validated_results::closed_waiter_does_not_erase_observed_result_or_prove_client_receipt ... ok
+test tests::mcp_gateway::validated_results::invalid_or_non_tool_results_never_reach_validated_observer ... ok
+test tests::mcp_gateway::validated_results::legacy_completed_tool_error_is_unknown_but_preflight_not_started_is_preserved ... ok
+test tests::mcp_gateway::validated_results::missing_or_mismatched_saved_fences_do_not_certify_observation ... ok
+test tests::mcp_gateway::validated_results::mixed_envelopes_finish_mcp_waiter_once_without_redispatch ... ok
+test tests::mcp_gateway::validated_results::not_dispatched_wrong_instance_and_late_results_do_not_observe ... ok
+test tests::mcp_gateway::validated_results::validated_tool_result_keeps_two_clients_and_shared_operation_separate ... ok
+test tests::mcp_gateway::validated_results::validated_tool_result_observes_exact_requests_before_delivery_once ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 403 filtered out; finished in 0.11s
+
+exit=0

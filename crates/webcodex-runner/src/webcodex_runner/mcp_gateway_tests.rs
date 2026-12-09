@@ -3052,6 +3052,87 @@ fn provider_failure_stage_distinguishes_context_not_error_code() {
     }
 }
 #[test]
+fn e05_initialize_guard_consumes_only_exact_response_id() {
+    let pending = Mutex::new(Some(serde_json::from_value::<RequestId>(json!(7)).unwrap()));
+    for unrelated in [
+        json!({"jsonrpc":"2.0","id":8,"result":{"protocolVersion":"2099-01-01"}}),
+        json!({"jsonrpc":"2.0","id":"7","result":{"protocolVersion":"2099-01-01"}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"ping"}),
+    ] {
+        assert!(validate_initialize_response_version(&unrelated, &pending).is_ok());
+        assert!(pending.lock().unwrap().is_some());
+    }
+    let unsupported = json!({"jsonrpc":"2.0","id":7,"result":{"protocolVersion":"2026-07-28"}});
+    assert!(matches!(
+        validate_initialize_response_version(&unsupported, &pending),
+        Err(ReaderFault::UnsupportedProtocolVersion)
+    ));
+    assert!(pending.lock().unwrap().is_none());
+    let valid = Mutex::new(Some(serde_json::from_value::<RequestId>(json!(7)).unwrap()));
+    let response = json!({"jsonrpc":"2.0","id":7,"result":{"protocolVersion":"2025-11-25"}});
+    assert!(validate_initialize_response_version(&response, &valid).is_ok());
+    assert!(valid.lock().unwrap().is_none());
+    assert!(validate_initialize_response_version(&unsupported, &valid).is_ok());
+}
+
+#[test]
+fn e05_non_initialize_result_version_is_not_a_handshake() {
+    for scenario in ["e05_list_version_extension", "e05_call_version_extension"] {
+        let fixture = Fixture::new(scenario, 3);
+        let provider = fixture.provider();
+        let listed = fixture.list(&provider);
+        assert!(listed.error.is_none(), "{scenario}: {listed:?}");
+        let called = fixture.call(&provider);
+        assert!(called.error.is_none(), "{scenario}: {called:?}");
+        assert_eq!(called.dispatch_state, McpGatewayDispatchState::Completed);
+        if scenario == "e05_call_version_extension" {
+            let Some(McpGatewayResponsePayload::ToolResult { result }) = called.payload else {
+                panic!("missing call result");
+            };
+            assert_eq!(
+                result.structured_content,
+                Some(json!({"protocolVersion":"business-version"}))
+            );
+            assert!(!result.is_error);
+        }
+        assert_eq!(fixture.marker_count("initialize"), 1);
+        assert_eq!(fixture.marker_count("initialized"), 1);
+        assert_eq!(fixture.marker_count("call"), 1);
+        assert_eq!(fixture.marker_count("start"), 1);
+    }
+}
+
+#[test]
+fn e05_supported_initialize_versions_list_and_call() {
+    for (scenario, version) in [
+        ("legacy_protocol", "2025-03-26"),
+        ("normal", "2025-06-18"),
+        ("e05_latest_protocol", "2025-11-25"),
+    ] {
+        let fixture = Fixture::new(scenario, 3);
+        let provider = fixture.provider();
+        assert!(fixture.list(&provider).error.is_none(), "{scenario}");
+        let called = fixture.call(&provider);
+        assert!(called.error.is_none(), "{scenario}: {called:?}");
+        let status = fixture.status(&provider);
+        let Some(McpGatewayResponsePayload::ProviderStatus {
+            state: McpGatewayProviderState::Healthy,
+            diagnostics: Some(diagnostics),
+        }) = status.payload
+        else {
+            panic!("{scenario}: {status:?}");
+        };
+        assert_eq!(
+            diagnostics.negotiated_protocol_version.as_deref(),
+            Some(version)
+        );
+        assert_eq!(fixture.marker_count("initialize"), 1);
+        assert_eq!(fixture.marker_count("initialized"), 1);
+        assert_eq!(fixture.marker_count("call"), 1);
+    }
+}
+
+#[test]
 fn protocol_version_compatibility_matrix_accepts_legacy_and_rejects_unknown() {
     let legacy = Fixture::new("legacy_protocol", 3);
     let legacy_provider = legacy.provider();
