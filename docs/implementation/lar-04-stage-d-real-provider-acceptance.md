@@ -1,13 +1,15 @@
 # LAR-04 Stage D — Real Provider Acceptance
 
-**Status:** Candidate-source integration passed. Live Server-to-Runner activation remains pending.
+**Status:** Stage D isolated live real-provider acceptance PASS (bounded scope); production release readiness OPEN.
 
-**Date:** 2026-12-08
+**Date:** 2026-12-08; closeout 2026-12-09
 **Branch:** fix/lar-04-mcp-gateway
 **Base commit:** 4b7a62266fc07ee4d5786cdc79284357d9ca1c4c
-**Publication:** No push or deployment has been performed. The local commit records the candidate source and Stage D evidence only; it does not authorize or activate a Runner.
+**Publication:** No push or deployment. This closeout records the isolated acceptance, not authorization for production replacement.
 
 ## 1. Scope
+
+Sections 1–7 are historical candidate-source and old-runtime observations; sections 8–9 contain the subsequent live disposition.
 
 Stage D verifies real MCP provider interoperability, protocol negotiation, result-content compatibility, and explicit recovery. All real provider calls in this stage were read-only.
 
@@ -133,15 +135,31 @@ The temporary real-provider test harness, temporary provider configuration, temp
 5. Native Streamable HTTP remains out of scope. The Context7 HTTP test used mcp-remote as an external stdio adapter.
 6. The protocol-version red team found and fixed an initialization-order defect: unsupported versions are now rejected in the stdio reader before rmcp can emit notifications/initialized.
 
-## 8. Exit gate
+## 8. Exit gate — closed for isolated live acceptance
 
-Stage D candidate-source integration is accepted. Full live end-to-end acceptance remains open until the candidate Runner is activated under an authorized identity.
+**PASS (bounded scope).** Candidate source and the three configured read-only Provider paths passed on an independently enrolled test Runner and, subsequently, a matching candidate Server/Runner pair. This is not a production-release approval.
 
-The remaining gate is one of:
+- Tested source: `3160d547accd0fdeb0008798ec292a02b7387b3c`; Server and Runner version 0.5.1.
+- Separate Server: loopback `127.0.0.1:5670`; separate data directory and test credentials; Runner client ID `lar04-stage-d-isolated-20261208`.
+- Live Runner advertises `mcp_gateway_embedded_resources=true`. The earlier old-Server/candidate-Runner failure is retained as a negative control consistent with capability mismatch; it is not proof that version mismatch was the only possible cause.
+- GitHub MCP Server 2.3.0: `get_file_contents` on public `github/github-mcp-server/README.md` returned two content blocks, including one EmbeddedResource. A closeout repeat returned 130,992 UTF-16 code units (PowerShell String.Length), 131,076 UTF-8 bytes, MIME `text/plain; charset=utf-8`, and the payload digest recorded in the evidence index. This digest describes the returned payload, not an independent comparison with the upstream Git blob.
+- Context7 direct stdio and HTTP upstream via mcp-remote 0.16.7: tool discovery, `resolve-library-id`, `query-docs`, and healthy state passed after Runner recovery. Both resolved `/tokio-rs/tokio` and returned 3,630 characters of documentation containing spawn guidance.
+- The test Runner's user-level scheduled watchdog recovered from forced process exit; PID 86440 was replaced by 65616 against port 5670. The recovered Runner reconnected and the three Provider paths were exercised again. Earlier wrapper-only and direct scheduled actions failed their recovery assertion despite zero diagnostic-script exit codes.
+- Production Server 5669 and production Runner 026413dce8a7 were not replaced or restarted by this isolated acceptance. At closeout the production Runner remained online with 17 projects.
 
-- issue a test Runner token bound to a separate test client_id; or
-- authorize a controlled stop-and-replace of the existing Runner using the candidate binary.
+See [Stage D live evidence index](lar-04-stage-d-live-evidence.md) for recorded observations, provenance and limits.
 
-After activation, repeat the GitHub get_file_contents call through the live Server-to-Runner path and verify that the Runner advertises mcp_gateway_embedded_resources.
+## 9. Open release-readiness items (not waived)
 
-Also address the npm cache mapping and pin the unversioned Context7 npm package before treating that provider configuration as reproducible.
+| Item | Disposition |
+|---|---|
+| Runner full suite: 1,095 passed / 9 failed / 5 ignored | Open; root-cause and clean regression required |
+| Windows native dependency build | Candidate built with a dedicated TEMP/TMP, MSVC C11 flags, prebuilt NASM setting, serial build and temporary archiver wrapper; clean standard build and exact archive member verification remain open |
+| Context7 npm version | Pin and verify reproducible install; isolated writable cache used for this run |
+| Persistence | User-logon Runner watchdog recovery tested; Server automatic startup, reboot/logoff recovery and watchdog failure recovery not tested |
+| Credential governance | 5670 used isolated test credentials; production-grade least-privilege Runner token issuance/binding not established for this pair; earlier potentially exposed GitHub PAT rotation not independently verified |
+| Native Streamable HTTP | Not implemented/tested; external adapter path only |
+| Effectful interruption | Fixture/code-path evidence only; no real side-effectful call interrupted |
+| Independent review / production release | Pending; no push, deployment, or release authorization |
+
+Historical Stage C/D harness results in sections 1–7 are preserved as observations at their original execution time. Later isolated live results supersede the former activation gate, not the unresolved release gates.

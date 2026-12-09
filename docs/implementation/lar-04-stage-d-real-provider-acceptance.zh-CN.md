@@ -1,13 +1,15 @@
 # LAR-04 Stage D — 真实 Provider 集成验收
 
-**状态：** Stage C 候选源码的真实 Provider 集成验收通过；在线 Server→Runner 全链路验收仍待完成。
+**状态：** Stage D 独立在线真实 Provider 验收 PASS（限定范围）；生产发布就绪门禁未关闭。
 
-**日期：** 2026-12-08
+**日期：** 2026-12-08；收尾 2026-12-09
 **分支：** fix/lar-04-mcp-gateway
 **基线 Commit：** 4b7a62266fc07ee4d5786cdc79284357d9ca1c4c
-**发布状态：** 未推送、未部署。本地提交仅固化候选源码与 Stage D 证据，不代表 Runner 已获授权或激活。
+**发布状态：** 未推送、未部署。本次收尾仅固化独立验收，不代表生产替换获准。
 
 ## 1. 验收范围
+
+第 1–7 节为早期候选源码与旧运行环境的历史观测；第 8–9 节为后续在线验收结论。
 
 本阶段验证真实 MCP Provider 互操作、协议协商、结果内容兼容性和显式故障恢复。所有真实 Provider 调用均为只读操作。
 
@@ -133,15 +135,31 @@ Stage D 第一次 Gateway 复测使用 Windows 默认临时目录，在测试 Fi
 5. 原生 Streamable HTTP 仍未实现。Context7 HTTP 验收使用的是外部 mcp-remote stdio 适配器。
 6. 协议版本反证发现并修复初始化顺序缺陷：现在会在 stdio reader 中先拒绝不支持的版本，再将响应交给 rmcp，避免提前发送 notifications/initialized。
 
-## 8. 退出门禁
+## 8. 退出门禁 — 独立在线验收关闭
 
-Stage D 候选源码层面的真实 Provider 集成验收通过。在线全链路验收仍未关闭，直到候选 Runner 在获准的身份下真正运行。
+**PASS（限定范围）。** 候选源码和三个已配置的真实只读 Provider 路径通过独立测试 Runner，并进一步通过同版本候选 Server/Runner 全链路验收。本结论不代表生产发布获准。
 
-剩余门禁有两种路径：
+- 被测源码：`3160d547accd0fdeb0008798ec292a02b7387b3c`；Server、Runner 版本均为 0.5.1。
+- 独立 Server：仅监听回环地址 `127.0.0.1:5670`；独立数据目录及测试凭据；Runner client ID 为 `lar04-stage-d-isolated-20261208`。
+- 在线 Runner 公布 `mcp_gateway_embedded_resources=true`。旧 Server 与候选 Runner 组合的失败保留为与能力不匹配一致的反证，不证明版本差异是唯一可能原因。
+- GitHub MCP Server 2.3.0：对公开仓库 `github/github-mcp-server/README.md` 执行 `get_file_contents`，返回两个内容块，其中一个为 EmbeddedResource。收尾复测获得 130,992 个 UTF-16 代码单元（PowerShell String.Length）、131,076 UTF-8 字节，MIME 为 `text/plain; charset=utf-8`，内容摘要见证据索引。摘要仅对应实际返回内容，不代表已与 Git 上游 Blob 独立比对。
+- Context7 直接 stdio 与经 mcp-remote 0.16.7 的 HTTP 上游：Runner 恢复后，两条路径的工具发现、`resolve-library-id`、`query-docs` 及健康状态均通过；均解析出 `/tokio-rs/tokio`，返回 3,630 字符的文档并包含 spawn 指引。
+- 用户级计划任务 Watchdog 在 Runner 被强制终止后自动恢复：5670 测试 Runner PID 86440 被 PID 65616 替代，重连后重新验证三个 Provider 路径。此前 CMD 包装和直接计划任务启动方式均未满足自动恢复断言，不能仅凭诊断脚本退出码为零判定通过。
+- 独立验收期间未替换或重启生产 Server 5669 和生产 Runner 026413dce8a7。收尾时生产 Runner 仍在线，17 个项目。
 
-- 为独立测试 client_id 签发绑定该身份的测试 Runner Token；或
-- 批准受控停止并使用候选二进制替换当前 Runner。
+详见 [Stage D 在线验收证据索引](lar-04-stage-d-live-evidence.md)，其中记录实际观测、证据来源及局限。
 
-候选版本激活后，需要通过在线 Server→Runner 路径重新执行 GitHub get_file_contents，并确认 Runner 公布 mcp_gateway_embedded_resources。
+## 9. 未关闭的生产发布就绪事项（不得豁免）
 
-此外，在将 Context7 配置视为可复现配置之前，还应处理 npm 缓存映射，并固定当前未固定版本的 Context7 npm 包。
+| 事项 | 状态 |
+|---|---|
+| Runner 全量测试 1,095 通过 / 9 失败 / 5 忽略 | 未关闭；须根因分析及干净回归 |
+| Windows 原生依赖构建 | 候选使用专用 TEMP/TMP、MSVC C11 参数、预构建 NASM 设置、串行构建及临时归档脚本成功；标准干净构建与归档成员准确性校验仍待完成 |
+| Context7 npm 版本 | 待固定版本并验证可复现安装；本轮使用独立可写缓存 |
+| 持久化 | 已实测用户登录态 Runner Watchdog 恢复；未实测 Server 自启动、整机重启/注销恢复及 Watchdog 自身故障恢复 |
+| 凭据治理 | 5670 使用独立测试凭据；该组合未验证生产级最小权限 Runner Token 签发及身份绑定；此前可能暴露的 GitHub PAT 是否轮换未独立核验 |
+| 原生 Streamable HTTP | 未实现/未验收；仅外部适配器路径通过 |
+| 在途副作用调用 | 仅夹具与代码路径证据；未中断真实有副作用调用 |
+| 独立复审 / 生产发布 | 待执行；未推送、未部署、未授权发布 |
+
+第 1–7 节保留 Stage C/D 初期夹具与运行环境的历史观测。后续在线验收关闭原激活门禁，但不关闭上述生产发布门禁。
