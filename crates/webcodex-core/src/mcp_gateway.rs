@@ -162,8 +162,30 @@ pub struct McpGatewayProviderDiagnostics {
     pub failure_stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy inbound-only field; accept its old bounded wire shape, but
+    /// never retain or serialize its untrusted text.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "discard_legacy_stderr_tail"
+    )]
     pub stderr_tail: Option<String>,
+}
+
+fn discard_legacy_stderr_tail<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let legacy = Option::<String>::deserialize(deserializer)?;
+    if let Some(text) = legacy.as_deref() {
+        if text.len() > MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES
+            || text.lines().count() > MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES
+            || validate_text_controls(text, "legacy provider stderr").is_err()
+        {
+            return Err(serde::de::Error::custom("invalid legacy provider stderr"));
+        }
+    }
+    Ok(None)
 }
 
 impl Default for McpGatewayProviderDiagnostics {
@@ -1403,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_diagnostics_are_bounded_and_redacted_fields_are_text_only() {
+    fn provider_diagnostics_discard_bounded_legacy_stderr() {
         let diagnostics = McpGatewayProviderDiagnostics {
             phase: McpGatewayProviderPhase::Ready,
             process_alive: true,
@@ -1417,9 +1439,17 @@ mod tests {
             stderr_tail: Some("provider started\nready".to_string()),
         };
         validate_provider_diagnostics(&diagnostics).unwrap();
-        let mut invalid = diagnostics;
-        invalid.stderr_tail = Some("x".repeat(MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES + 1));
-        assert!(validate_provider_diagnostics(&invalid).is_err());
+        let mut legacy = serde_json::to_value(&diagnostics).unwrap();
+        assert!(legacy.get("stderr_tail").is_none());
+        legacy["stderr_tail"] = serde_json::json!("synthetic unknown-format canary");
+        let decoded: McpGatewayProviderDiagnostics =
+            serde_json::from_value(legacy.clone()).unwrap();
+        assert!(decoded.stderr_tail.is_none());
+        assert!(!format!("{decoded:?}").contains("canary"));
+        assert!(!serde_json::to_string(&decoded).unwrap().contains("canary"));
+        legacy["stderr_tail"] =
+            serde_json::json!("x".repeat(MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES + 1));
+        assert!(serde_json::from_value::<McpGatewayProviderDiagnostics>(legacy).is_err());
     }
 
     #[test]

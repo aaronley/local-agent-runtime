@@ -136,7 +136,7 @@ pub(crate) fn authorized(auth: Option<&AuthContext>) -> bool {
 pub(crate) fn tool_spec() -> Value {
     json!({
         "name": MCP_TOOL_NAME,
-        "description": "Access explicitly authorized Runner-owned local MCP servers through WebCodex's built-in gateway. No-argument action=list reports registration routing resolvability. action=status with server passively reports bounded provider lifecycle state and, when negotiated, a redacted diagnostic snapshot without starting, initializing, pinging, or reconnecting the provider; healthy means the retained connection's child is still running, not an end-to-end protocol probe. action=list with server and action=describe interact with the provider. Use action=describe before action=call, and re-describe when WebCodex reports a schema change. For provider_busy with dispatchState=not_started, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile outcome_unknown before repeating an effect. Provider process identities, paths, raw stderr, environment, and schema revision tokens are intentionally hidden.",
+        "description": "Access explicitly authorized Runner-owned local MCP servers through WebCodex's built-in gateway. No-argument action=list reports registration routing resolvability. action=status with server passively reports bounded provider lifecycle state and, when negotiated, a structured diagnostic snapshot without stderr text, without starting, initializing, pinging, or reconnecting the provider; healthy means the retained connection's child is still running, not an end-to-end protocol probe. action=list with server and action=describe interact with the provider. Use action=describe before action=call, and re-describe when WebCodex reports a schema change. For provider_busy with dispatchState=not_started, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile outcome_unknown before repeating an effect. Provider process identities, paths, raw stderr, environment, and schema revision tokens are intentionally hidden.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -305,9 +305,97 @@ async fn status(
         "state": state,
     });
     if let Some(diagnostics) = diagnostics {
-        result["diagnostics"] = serde_json::to_value(diagnostics).unwrap_or(Value::Null);
+        result["diagnostics"] = model_provider_diagnostics(diagnostics);
     }
     Ok(result)
+}
+
+/// Only the finite diagnostic vocabulary is model-visible. Do not reflect
+/// arbitrary identifiers received from an older or incompatible Runner.
+fn model_provider_diagnostics(mut diagnostics: McpGatewayProviderDiagnostics) -> Value {
+    diagnostics.stderr_tail = None;
+    diagnostics.negotiated_protocol_version =
+        diagnostics.negotiated_protocol_version.filter(|version| {
+            matches!(
+                version.as_str(),
+                "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+            )
+        });
+    diagnostics.failure_stage = diagnostics.failure_stage.map(|stage| match stage.as_str() {
+        "initialize" | "spawn" | "transport" | "tools_list" | "tools_call" => stage,
+        _ => "unknown".to_string(),
+    });
+    diagnostics.error_code = diagnostics
+        .error_code
+        .map(|code| safe_bridge_error_code(&code).to_string());
+    serde_json::to_value(diagnostics).unwrap_or(Value::Null)
+}
+
+/// Runner-supplied error identifiers and details are untrusted diagnostic
+/// input. Preserve only the finite code vocabulary; never forward free text.
+fn safe_bridge_error_code(code: &str) -> &str {
+    match code {
+        "invalid_provider_result"
+        | "invalid_provider_tools"
+        | "provider_busy"
+        | "provider_cancelled"
+        | "provider_cwd_invalid"
+        | "provider_cwd_unavailable"
+        | "provider_env_forbidden"
+        | "provider_env_missing"
+        | "provider_eof"
+        | "provider_initialize_invalid"
+        | "provider_malformed_json"
+        | "provider_message_too_large"
+        | "provider_notification_flood"
+        | "provider_pagination_limit"
+        | "provider_protocol_error"
+        | "provider_protocol_version_unsupported"
+        | "provider_reader_unavailable"
+        | "provider_rpc_error"
+        | "provider_runtime_unavailable"
+        | "provider_schema_changed"
+        | "provider_spawn_failed"
+        | "provider_stdin_failed"
+        | "provider_stdio_unavailable"
+        | "provider_stdout_failed"
+        | "provider_timeout"
+        | "provider_tool_missing"
+        | "provider_unavailable"
+        | "provider_writer_unavailable"
+        | "unsupported_provider_content"
+        | "stale_provider"
+        | "stale_runner"
+        | "runner_unavailable"
+        | "runner_stopping"
+        | "runner_disconnected"
+        | "invalid_bridge_request"
+        | "invalid_runner_response"
+        | "provider_failed"
+        | "runner_replaced"
+        | "gateway_timeout"
+        | "gateway_unavailable" => code,
+        _ => "unknown",
+    }
+}
+
+fn sanitize_bridge_error(mut response: McpGatewayResponse) -> McpGatewayResponse {
+    if let Some(error) = response.error.as_mut() {
+        error.code = safe_bridge_error_code(&error.code).to_string();
+        error.message = match response.dispatch_state {
+            McpGatewayDispatchState::NotStarted => {
+                "Local MCP request was not started; inspect the error category."
+            }
+            McpGatewayDispatchState::OutcomeUnknown => {
+                "Local MCP request outcome is unknown; inspect target state before any repeat."
+            }
+            McpGatewayDispatchState::Completed => {
+                "Local MCP exchange returned an error; do not infer business success."
+            }
+        }
+        .to_string();
+    }
+    response
 }
 
 async fn describe(
@@ -574,7 +662,7 @@ async fn execute_exact(
         })?;
 
     match tokio::time::timeout(GATEWAY_WAIT_TIMEOUT, receiver).await {
-        Ok(Ok(response)) => Ok(response),
+        Ok(Ok(response)) => Ok(sanitize_bridge_error(response)),
         Ok(Err(_)) | Err(_) => {
             let dispatched = runtime
                 .runner_registry
@@ -907,6 +995,69 @@ mod tests {
             let rendered = render_gateway_result(Ok(GatewaySuccess::UpstreamToolResult(result)));
             assert_eq!(rendered, expected);
         }
+    }
+
+    #[test]
+    fn bridge_errors_never_project_untrusted_diagnostic_text() {
+        for state in [
+            McpGatewayDispatchState::NotStarted,
+            McpGatewayDispatchState::OutcomeUnknown,
+            McpGatewayDispatchState::Completed,
+        ] {
+            let raw = McpGatewayResponse::error(
+                state,
+                "synthetic_canary_code",
+                "synthetic_canary_message",
+            );
+            let clean = sanitize_bridge_error(raw);
+            assert_eq!(clean.dispatch_state, state);
+            let error = clean.error.unwrap();
+            assert_eq!(error.code, "unknown");
+            let public = gateway_error_result(GatewayError {
+                code: error.code,
+                message: error.message,
+                recovery: None,
+                dispatch_state: Some(state),
+            });
+            assert!(!public.to_string().contains("synthetic_canary"));
+        }
+        let clean = sanitize_bridge_error(McpGatewayResponse::error(
+            McpGatewayDispatchState::NotStarted,
+            "provider_busy",
+            "synthetic_canary",
+        ));
+        assert_eq!(clean.error.unwrap().code, "provider_busy");
+        let business = McpGatewayResponse::success(McpGatewayResponsePayload::ToolResult {
+            result: McpGatewayToolResult {
+                content: vec![McpGatewayContent::Text {
+                    text: "authorized business content".into(),
+                }],
+                structured_content: None,
+                is_error: true,
+            },
+        });
+        assert_eq!(
+            serde_json::to_value(sanitize_bridge_error(business.clone())).unwrap(),
+            serde_json::to_value(business).unwrap()
+        );
+    }
+
+    #[test]
+    fn provider_model_diagnostics_do_not_reflect_untrusted_identifiers() {
+        let diagnostic = McpGatewayProviderDiagnostics {
+            negotiated_protocol_version: Some("9999-11-11".to_string()),
+            failure_stage: Some("synthetic_secret_stage".to_string()),
+            error_code: Some("synthetic_secret_code".to_string()),
+            stderr_tail: Some("synthetic unknown-format canary".to_string()),
+            ..Default::default()
+        };
+        let public = model_provider_diagnostics(diagnostic);
+        let text = public.to_string();
+        assert!(!text.contains("synthetic"));
+        assert!(public.get("stderr_tail").is_none());
+        assert_eq!(public["failure_stage"], "unknown");
+        assert_eq!(public["error_code"], "unknown");
+        assert!(public.get("negotiated_protocol_version").is_none());
     }
 
     #[test]

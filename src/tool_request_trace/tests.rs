@@ -1143,6 +1143,66 @@ async fn runner_payload_serialization_is_full_trace_only() {
 }
 
 #[tokio::test]
+async fn mcp_gateway_full_trace_does_not_serialize_runner_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut env = crate::test_support::TestEnvGuard::new();
+    env.set("WEBCODEX_TOOL_REQUEST_TRACE", "full");
+    env.set(
+        "WEBCODEX_TOOL_REQUEST_TRACE_DIR",
+        temp.path().to_string_lossy().as_ref(),
+    );
+    env.set("WEBCODEX_TOOL_REQUEST_TRACE_MAX_TOTAL_BYTES", "8388608");
+    reset_trace_store_accounting();
+    let trace_id = format!("trace-bridge-safe-{}", Uuid::new_v4());
+    let request_id = format!("request-bridge-safe-{}", Uuid::new_v4());
+    let guard = ToolRequestLifecycle::new(
+        "mcp",
+        trace_id.clone(),
+        "none",
+        "tools/call",
+        Some("mcp_tool".into()),
+    );
+    scope_active_trace(guard.active_trace_id(), async {
+        record_runner_request_enqueued(
+            &json!({"kind":"mcp_gateway"}),
+            &request_id,
+            "runner-synthetic",
+            "mcp_gateway",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    })
+    .await;
+    assert!(lookup_request_correlation(&request_id).is_some());
+    let calls = AtomicUsize::new(0);
+    let raw = CountingSerialize {
+        calls: &calls,
+        value: json!({"stderr":"synthetic_trace_canary","mcp_gateway":{"error":{"message":"synthetic_trace_canary"}}}),
+    };
+    capture_runner_result(&request_id, &raw);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    finalize_runner_result_correlation(&request_id);
+    drop(guard);
+    flush_full_trace_writer();
+    let events = fs::read_to_string(temp.path().join(&trace_id).join("events.jsonl")).unwrap();
+    assert!(!events.contains("synthetic_trace_canary"));
+    let records: Vec<Value> = events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(records
+        .iter()
+        .any(|event| event["event"] == "tool_runner_result_accepted"));
+    assert!(!records
+        .iter()
+        .any(|event| event["event"] == "tool_trace_payload_captured"
+            && event["phase"] == "runner_result"));
+}
+
+#[tokio::test]
 async fn runner_correlation_survives_original_dispatch_scope() {
     let temp = tempfile::tempdir().unwrap();
     let mut env = crate::test_support::TestEnvGuard::new();
@@ -1280,6 +1340,26 @@ async fn metadata_runner_queue_stages_keep_exact_correlation_without_payloads() 
         .all(|event| event["server_trace_id"] == trace_id));
     finalize_runner_result_correlation("queue-live");
     drop(guard);
+}
+
+#[test]
+fn mcp_gateway_runner_result_trace_never_persists_mixed_or_diagnostic_bodies() {
+    let payload = json!({
+        "result": {"stdout": "synthetic_canary_stdout", "stderr": "synthetic_canary_stderr", "error": "synthetic_canary_error"},
+        "mcp_gateway": {
+            "dispatch_state": "completed",
+            "payload": {"diagnostics": {"error_code": "synthetic_canary_code", "stderr_tail": "synthetic_canary_tail"}},
+            "error": {"message": "synthetic_canary_message"}
+        },
+        "plugin_gateway": {"data": "synthetic_canary_plugin"}
+    });
+    let projected = runner_result_trace_payload("mcp_gateway", payload.clone());
+    assert_eq!(projected, json!({"kind":"mcp_gateway","body_omitted":true}));
+    assert!(!projected.to_string().contains("synthetic_canary"));
+    assert_eq!(
+        runner_result_trace_payload("run_process", payload.clone()),
+        payload
+    );
 }
 
 #[test]

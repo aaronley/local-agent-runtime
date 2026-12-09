@@ -1124,8 +1124,14 @@ client:
   notifications and protocol requests are handled at the protocol layer; they
   are not exposed as a generic model-facing progress stream.
 - Provider status is passive. Optional diagnostics report lifecycle phase,
-  negotiated protocol version, bounded error categories, and a bounded redacted
-  stderr tail. Raw stderr and credentials are never returned.
+  negotiated supported protocol version and bounded error categories. Provider
+  stderr is drained without retaining text; legacy stderr fields are discarded
+  on receipt and omitted from the model projection. The Runner emits only
+  numerical stderr stream-closure statistics to its existing diagnostic log.
+  Runner bridge error details are not forwarded verbatim: the Server projects
+  finite error categories and fixed descriptions. Full tool-request trace
+  records MCP Runner result acceptance metadata, not the raw bridge envelope.
+  Authorized, valid tool business results remain available to the caller.
 - A failed or timed-out effectful call is not replayed automatically. The
   connection is retired; a later explicit request may reconnect and must
   revalidate the tool schema before dispatch.

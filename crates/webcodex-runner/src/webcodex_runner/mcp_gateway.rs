@@ -20,7 +20,7 @@ use rmcp::service::{
 use rmcp::transport::Transport;
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -33,8 +33,7 @@ use webcodex_core::mcp_gateway::{
     McpGatewayProvider, McpGatewayProviderDiagnostics, McpGatewayProviderPhase,
     McpGatewayProviderState, McpGatewayRequest, McpGatewayResponse, McpGatewayResponsePayload,
     McpGatewayTool, McpGatewayToolResult, MCP_GATEWAY_MAX_MESSAGE_BYTES,
-    MCP_GATEWAY_MAX_PROVIDER_MESSAGE_BYTES, MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES,
-    MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES, MCP_GATEWAY_MAX_RESULT_BYTES,
+    MCP_GATEWAY_MAX_PROVIDER_MESSAGE_BYTES, MCP_GATEWAY_MAX_RESULT_BYTES,
     MCP_GATEWAY_MAX_TOOL_COUNT,
 };
 use webcodex_process::ManagedChild;
@@ -90,12 +89,6 @@ struct ProviderTransport {
     outgoing: tokio::sync::mpsc::Sender<TxJsonRpcMessage<RoleClient>>,
     incoming: tokio::sync::mpsc::Receiver<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
     reader_fault: Arc<Mutex<Option<ReaderFault>>>,
-}
-
-#[derive(Debug, Clone)]
-struct StderrRedactionContext {
-    secrets: Vec<String>,
-    paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -835,7 +828,6 @@ impl ProviderConnection {
         // creating the child. Missing env sources or unavailable cwd therefore
         // cannot produce a partially initialized provider process.
         let environment = resolve_provider_environment(config)?;
-        let redaction = build_stderr_redaction_context(config, &environment);
         let cwd = resolve_provider_cwd(config)?;
         let mut command = Command::new(&config.executable);
         command
@@ -899,10 +891,10 @@ impl ProviderConnection {
             .spawn(move || provider_stdin_writer(stdin, outgoing_receiver, writer_sender))
             .map_err(|_| ProviderFailure::before_send("provider_writer_unavailable"))?;
 
-        let stderr_diagnostics = Arc::clone(&diagnostics);
+        let stderr_provider_id = config.id.clone();
         std::thread::Builder::new()
             .name(format!("wc-mcp-stderr-{}", config.id))
-            .spawn(move || provider_stderr_reader(stderr, stderr_diagnostics, redaction))
+            .spawn(move || provider_stderr_reader(stderr, &stderr_provider_id))
             .map_err(|_| ProviderFailure::before_send("provider_reader_unavailable"))?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1379,138 +1371,6 @@ fn update_provider_diagnostics(
     update(&mut snapshot);
 }
 
-fn build_stderr_redaction_context(
-    config: &McpGatewayProviderConfig,
-    environment: &[(String, std::ffi::OsString)],
-) -> StderrRedactionContext {
-    let mut secrets = environment
-        .iter()
-        .map(|(_, value)| value.to_string_lossy().into_owned())
-        .filter(|value| value.len() >= 4)
-        .collect::<Vec<_>>();
-    secrets.extend(
-        config
-            .args
-            .iter()
-            .filter(|argument| argument.len() >= 4)
-            .cloned(),
-    );
-    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    secrets.dedup();
-
-    let mut paths = vec![config.executable.clone()];
-    if let Some(cwd) = config.cwd.as_ref() {
-        paths.push(cwd.clone());
-    }
-    if let Ok(current_dir) = std::env::current_dir() {
-        paths.push(current_dir.to_string_lossy().into_owned());
-    }
-    for key in [
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            let value = value.to_string_lossy().into_owned();
-            if !value.is_empty() {
-                paths.push(value);
-            }
-        }
-    }
-    paths.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    paths.dedup();
-    StderrRedactionContext { secrets, paths }
-}
-
-fn redact_stderr_line(line: &str, context: &StderrRedactionContext) -> String {
-    let mut redacted = line.to_string();
-    for secret in &context.secrets {
-        if !secret.is_empty() {
-            redacted = redacted.replace(secret, "[REDACTED]");
-        }
-    }
-    for path in &context.paths {
-        if !path.is_empty() {
-            redacted = redacted.replace(path, "[PATH]");
-        }
-    }
-    for prefix in [
-        "authorization: bearer ",
-        "bearer ",
-        "access_token=",
-        "refresh_token=",
-        "token=",
-        "api_key=",
-        "apikey=",
-        "password=",
-        "secret=",
-    ] {
-        redact_value_after_prefix(&mut redacted, prefix);
-    }
-    for prefix in [
-        "github_pat_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "sk-",
-        "ya29.",
-    ] {
-        redact_token_prefix(&mut redacted, prefix);
-    }
-    let mut safe = redacted
-        .chars()
-        .filter(|character| !character.is_control() || *character == '\t')
-        .collect::<String>();
-    truncate_utf8(&mut safe, 2048);
-    safe
-}
-
-fn redact_value_after_prefix(value: &mut String, prefix: &str) {
-    let lower = value.to_ascii_lowercase();
-    let Some(index) = lower.find(prefix) else {
-        return;
-    };
-    let start = index + prefix.len();
-    let end = value[start..]
-        .find(|character: char| {
-            character.is_whitespace() || matches!(character, ',' | ';' | '"' | '\'' | '&')
-        })
-        .map(|offset| start + offset)
-        .unwrap_or(value.len());
-    if end > start {
-        value.replace_range(start..end, "[REDACTED]");
-    }
-}
-
-fn redact_token_prefix(value: &mut String, prefix: &str) {
-    let Some(start) = value.find(prefix) else {
-        return;
-    };
-    let end = value[start..]
-        .find(|character: char| {
-            character.is_whitespace() || matches!(character, ',' | ';' | '"' | '\'' | '&')
-        })
-        .map(|offset| start + offset)
-        .unwrap_or(value.len());
-    value.replace_range(start..end, "[REDACTED]");
-}
-
-fn truncate_utf8(value: &mut String, max_bytes: usize) {
-    if value.len() <= max_bytes {
-        return;
-    }
-    let mut boundary = max_bytes;
-    while !value.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    value.truncate(boundary);
-}
-
 #[derive(Default)]
 struct UnsolicitedWindow {
     start: Option<Instant>,
@@ -1631,81 +1491,37 @@ fn provider_stdin_writer(
     }
 }
 
-fn provider_stderr_reader(
-    mut stderr: ChildStderr,
-    diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
-    redaction: StderrRedactionContext,
-) {
-    const MAX_STDERR_LINE_BYTES: usize = 4096;
-    let mut line = Vec::with_capacity(1024);
-    let mut truncated = false;
+/// Drain stderr with fixed memory. Never decode or retain provider text.
+/// Emit only numerical facts to the existing Runner log at stream closure.
+fn provider_stderr_reader(stderr: ChildStderr, provider_id: &str) {
+    let (bytes, newlines, read_failed) = drain_provider_stderr(stderr);
+    tracing::debug!(
+        provider_id,
+        stderr_bytes = bytes,
+        stderr_newlines = newlines,
+        read_failed,
+        "MCP provider stderr stream closed"
+    );
+}
+
+fn drain_provider_stderr(mut stderr: impl Read) -> (u64, u64, bool) {
+    let mut bytes = 0u64;
+    let mut newlines = 0u64;
     let mut chunk = [0u8; 4096];
     loop {
-        let read = match stderr.read(&mut chunk) {
-            Ok(0) => {
-                if !line.is_empty() || truncated {
-                    append_stderr_line(&diagnostics, &redaction, &line, truncated);
-                }
-                return;
+        match stderr.read(&mut chunk) {
+            Ok(0) => return (bytes, newlines, false),
+            Ok(read) => {
+                bytes = bytes.saturating_add(read as u64);
+                newlines = newlines.saturating_add(
+                    chunk[..read].iter().filter(|byte| **byte == b'\n').count() as u64,
+                );
             }
-            Ok(read) => read,
-            Err(_) => return,
-        };
-        for byte in &chunk[..read] {
-            if *byte == b'\n' {
-                append_stderr_line(&diagnostics, &redaction, &line, truncated);
-                line.clear();
-                truncated = false;
-            } else if !truncated {
-                if line.len() < MAX_STDERR_LINE_BYTES {
-                    line.push(*byte);
-                } else {
-                    truncated = true;
-                }
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return (bytes, newlines, true),
         }
     }
 }
-
-fn append_stderr_line(
-    diagnostics: &Arc<Mutex<McpGatewayProviderDiagnostics>>,
-    redaction: &StderrRedactionContext,
-    raw_line: &[u8],
-    truncated: bool,
-) {
-    let mut line = String::from_utf8_lossy(raw_line)
-        .trim_end_matches('\r')
-        .to_string();
-    if truncated {
-        line.push_str(" [line truncated]");
-    }
-    let line = redact_stderr_line(&line, redaction);
-    let mut snapshot = diagnostics
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut lines = snapshot
-        .stderr_tail
-        .as_deref()
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect::<VecDeque<_>>();
-    lines.push_back(line);
-    loop {
-        let bytes = lines.iter().map(String::len).sum::<usize>() + lines.len().saturating_sub(1);
-        if lines.len() <= MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES
-            && bytes <= MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES
-        {
-            break;
-        }
-        if lines.pop_front().is_none() {
-            break;
-        }
-    }
-    let joined = lines.into_iter().collect::<Vec<_>>().join("\n");
-    snapshot.stderr_tail = (!joined.is_empty()).then_some(joined);
-}
-
 fn provider_request_id(message: &Value) -> Option<Value> {
     let object = message.as_object()?;
     if object.get("jsonrpc")?.as_str()? != "2.0"

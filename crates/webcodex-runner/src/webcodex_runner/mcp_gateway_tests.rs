@@ -1617,7 +1617,7 @@ fn tools_list_pagination_is_followed_and_bounded() {
     assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
 }
 #[test]
-fn provider_diagnostics_report_negotiated_protocol_and_redacted_stderr() {
+fn provider_diagnostics_report_negotiated_protocol_without_stderr() {
     let fixture = Fixture::new("stderr_redaction", 3);
     let provider = fixture.provider();
     let listed = fixture.list(&provider);
@@ -1636,13 +1636,22 @@ fn provider_diagnostics_report_negotiated_protocol_and_redacted_stderr() {
     assert!(diagnostics.protocol_initialized);
     assert!(diagnostics.tools_discovered);
     assert!(diagnostics.negotiated_protocol_version.is_some());
-    let stderr = diagnostics
-        .stderr_tail
-        .expect("stderr tail should be retained");
-    assert!(stderr.contains("token=[REDACTED]"), "{stderr}");
-    assert!(stderr.contains("cwd=[PATH]"), "{stderr}");
-    assert!(!stderr.contains("fixture-secret-token"), "{stderr}");
-    assert!(!stderr.contains("Users\\"), "{stderr}");
+    assert!(diagnostics.stderr_tail.is_none());
+    let wire = serde_json::to_string(&diagnostics).unwrap();
+    assert!(!wire.contains("stderr_tail"));
+    assert!(!wire.contains("fixture-secret-token"));
+}
+
+#[test]
+fn provider_stderr_drain_retains_only_counts() {
+    let mut synthetic = b"token=a token=b\nunknown-secret\n".to_vec();
+    synthetic.extend(std::iter::repeat_n(b'x', 32 * 1024));
+    synthetic.extend_from_slice(&[0xff, b'\n', 0x1b, b'\n']);
+    let expected = (synthetic.len() as u64, 4, false);
+    assert_eq!(
+        drain_provider_stderr(std::io::Cursor::new(synthetic)),
+        expected
+    );
 }
 #[test]
 fn provider_failure_stage_distinguishes_initialize_spawn_and_transport() {
