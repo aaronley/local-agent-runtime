@@ -1086,7 +1086,8 @@ mod tests {
         assert!(public.get("negotiated_protocol_version").is_none());
     }
 
-    #[test]    fn wrong_response_and_unknown_fallback_never_say_not_started() {
+    #[test]
+    fn wrong_response_and_unknown_fallback_never_say_not_started() {
         let response =
             McpGatewayResponse::success(McpGatewayResponsePayload::Tools { tools: vec![] });
         let error = response_provider_status(response).unwrap_err();
