@@ -1124,7 +1124,19 @@ client:
   notifications and protocol requests are handled at the protocol layer; they
   are not exposed as a generic model-facing progress stream.
 - Provider status is passive. Optional diagnostics report lifecycle phase,
-  negotiated supported protocol version and bounded error categories. Provider
+  negotiated supported protocol version and bounded error categories. A live
+  process alone is not a healthy transport: terminal pipe or service signals
+  invalidate the current connection without a status-triggered restart, ping,
+  list or call. A retired connection's process_alive is the last observed
+  direct-child fact; an unconfirmed exit does not prove the process is gone,
+  and a confirmed direct-child exit is not proof that its process tree is empty.
+  The coarse Healthy state means a reusable initialized connection;
+  only Ready with tools_discovered confirms successful current tool discovery.
+  The generation is local to the exact logical provider instance; the success
+  timestamp and last_successful_call_generation record only valid non-error
+  tool results, including historical success from an earlier connection.
+  Older diagnostics without generation metadata remain readable, but their
+  ambiguous success timestamp is not projected as a confirmed success. Provider
   stderr is drained without retaining text; legacy stderr fields are discarded
   on receipt and omitted from the model projection. The Runner emits only
   numerical stderr stream-closure statistics to its existing diagnostic log.
@@ -1132,9 +1144,10 @@ client:
   finite error categories and fixed descriptions. Full tool-request trace
   records MCP Runner result acceptance metadata, not the raw bridge envelope.
   Authorized, valid tool business results remain available to the caller.
-- A failed or timed-out effectful call is not replayed automatically. The
-  connection is retired; a later explicit request may reconnect and must
-  revalidate the tool schema before dispatch.
+- A failed or timed-out effectful call is not replayed automatically. Fatal
+  transport/protocol failures retire the connection; a correlated rejected
+  result can leave it reusable without confirming the tool's effect. A later
+  explicit request may reconnect and must revalidate the tool schema before dispatch.
 
 This is not a general-purpose MCP proxy: standalone resources/* and
 prompts/* operations are not exposed by the Gateway. Native Streamable HTTP

@@ -1,0 +1,25 @@
+E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\webcodex-84e88ed894cd47d8.exe mcp_gateway --test-threads=1 --nocapture
+
+running 18 tests
+test mcp::tests::mcp_gateway_tool_call_params_do_not_retain_outer_meta ... ok
+test mcp::tests::tools::stateless_mcp_gateway_advertises_peer_ack_without_session_wrappers ... ok
+test mcp_gateway::tests::bridge_errors_never_project_untrusted_diagnostic_text ... ok
+test mcp_gateway::tests::fixed_tool_catalog_contract_has_no_runtime_identity_or_revision ... ok
+test mcp_gateway::tests::local_mcp_authority_is_explicit ... ok
+test mcp_gateway::tests::negotiated_diagnostic_version_survives_validation_and_projection ... ok
+test mcp_gateway::tests::no_arg_list_reports_routing_resolvability_not_health ... ok
+test mcp_gateway::tests::observations_are_bound_to_exact_provider_instance ... ok
+test mcp_gateway::tests::observations_are_bounded_and_internal ... ok
+test mcp_gateway::tests::provider_busy_recovery_requires_confirmed_non_dispatch ... ok
+test mcp_gateway::tests::provider_diagnostics_keep_current_and_historical_generations_distinct ... ok
+test mcp_gateway::tests::provider_model_diagnostics_do_not_reflect_untrusted_identifiers ... ok
+test mcp_gateway::tests::upstream_tool_result_keeps_host_level_error_semantics ... ok
+test mcp_gateway::tests::upstream_tool_results_are_passed_through_without_gateway_projection ... ok
+test mcp_gateway::tests::webcodex_generated_gateway_results_keep_canonical_data_only_in_structured_content ... ok
+test mcp_gateway::tests::wrong_response_and_unknown_fallback_never_say_not_started ... ok
+test tool_request_trace::tests::mcp_gateway_full_trace_does_not_serialize_runner_result ... ok
+test tool_request_trace::tests::mcp_gateway_runner_result_trace_never_persists_mixed_or_diagnostic_bodies ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 3867 filtered out; finished in 0.06s
+
+exit=0

@@ -1,0 +1,13 @@
+HEAD=c0fa341ed6f0936f4f980d7aee9afff1a9e21bd6 STAGED=0 R6_UNCHANGED=17 R6_CHANGED=2 E00_MATCH=18 R7_MATCH=11 R7_REPORT_MATCH=true
+crates/webcodex-core/src/mcp_gateway.rs
+src/mcp_gateway.rs
+git diff --check exit=0
+regression completed_suite_pass=36
+registry completed_suite_pass=18
+trace completed_suite_pass=41
+plugin completed_suite_pass=9
+coding-agent completed_suite_pass=4
+runner-recovery completed_suite_pass=89
+TOTAL=197 UNIQUE=195
+oracle_pass=23
+probe_rlib_current=true

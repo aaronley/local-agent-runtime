@@ -1,0 +1,14 @@
+
+running 9 tests
+test tests::plugin_gateway::plugin_check_rejects_mismatched_provider_report_after_dispatch ... ok
+test tests::plugin_gateway::plugin_check_targets_exact_runner_without_registration_provider_inventory ... ok
+test tests::plugin_gateway::plugin_dequeue_rechecks_exact_runner_before_dispatch ... ok
+test tests::plugin_gateway::plugin_enqueue_rechecks_owner_and_exact_runner_but_not_provider_inventory ... ok
+test tests::plugin_gateway::plugin_registration_needs_only_native_plugin_capability_not_provider_inventory ... ok
+test tests::plugin_gateway::plugin_reload_can_target_exact_plugin_capable_runner_without_registration_catalog ... ok
+test tests::plugin_gateway::project_catalog_rejects_mixed_runner_response_kind ... ok
+test tests::plugin_gateway::provider_identity_is_runner_owned_and_forwarded_exactly ... ok
+test tests::plugin_gateway::typed_operation_decode_does_not_grant_runner_capability ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 412 filtered out; finished in 0.01s
+

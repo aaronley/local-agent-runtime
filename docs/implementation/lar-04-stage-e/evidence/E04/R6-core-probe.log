@@ -1,0 +1,13 @@
+rustc exit=0
+control_zero_call_failure: REJECT
+control_old_success: ACCEPT
+spawning_current_success: REJECT
+spawned_current_success: REJECT
+initializing_current_success: REJECT
+spawning_negotiated_version: REJECT
+spawning_call_failure: REJECT
+probe exit=0
+E56F0E23ACA5219A2820B8B0A853C3A654D3026DDF371095F0DFC0FB66EF3902 E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-temp\r5-core-probe.rs
+E56F0E23ACA5219A2820B8B0A853C3A654D3026DDF371095F0DFC0FB66EF3902 docs/implementation/lar-04-stage-e/evidence/E04/R5-core-probe.rs
+3A6E4A9F27B0FC397A156CB3E775E56869C4CD51550F42B380B600F1EEB6DC62 E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\libwebcodex_core-150879aa5fc6627e.rlib
+D662A46BC913BEB5F24F40AC2C27137518A991F14FE620F51B466DC3D72A8D92 E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-temp\r6-core-probe.exe

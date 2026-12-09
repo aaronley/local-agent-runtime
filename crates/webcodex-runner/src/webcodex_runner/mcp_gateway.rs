@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use webcodex_core::mcp_gateway::{
@@ -42,10 +42,6 @@ const MCP_GATEWAY_MAX_TOOLS_LIST_PAGES: usize = 8;
 // Limit bursts, not lifetime totals: an idle provider may ping indefinitely.
 const MCP_GATEWAY_UNSOLICITED_WINDOW: Duration = Duration::from_secs(5);
 const MCP_GATEWAY_MAX_PROVIDER_REQUEST_ID_BYTES: usize = 256;
-const PROVIDER_NEVER_STARTED: u8 = 0;
-const PROVIDER_HEALTHY: u8 = 1;
-const PROVIDER_CONNECTION_RETIRED: u8 = 2;
-
 pub(crate) struct McpGatewayManager {
     state: RwLock<McpGatewayState>,
     stopping: AtomicBool,
@@ -68,10 +64,58 @@ pub(crate) struct McpGatewayReloadSummary {
 struct ProviderEntry {
     config: McpGatewayProviderConfig,
     instance_id: String,
-    lifecycle: AtomicU8,
     accepting_requests: AtomicBool,
     session: Mutex<Option<ProviderConnection>>,
-    diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
+    diagnostics: Arc<Mutex<ProviderObservation>>,
+}
+/// One coherent snapshot and a terminal signal belonging only to its generation.
+// Transport threads never mutate the phase or a later generation's snapshot.
+struct ProviderObservation {
+    snapshot: McpGatewayProviderDiagnostics,
+    reader_fault: Option<Arc<Mutex<TerminalObservation>>>,
+}
+
+#[derive(Clone, Copy)]
+enum ProviderFailureStage {
+    Spawn,
+    Initialize,
+    ToolsList,
+    ToolsCall,
+    Idle,
+}
+
+impl ProviderFailureStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::Initialize => "initialize",
+            Self::ToolsList => "tools_list",
+            Self::ToolsCall => "tools_call",
+            Self::Idle => "idle",
+        }
+    }
+
+    fn during(phase: McpGatewayProviderPhase) -> Self {
+        match phase {
+            McpGatewayProviderPhase::Configured
+            | McpGatewayProviderPhase::Spawning
+            | McpGatewayProviderPhase::Spawned => Self::Spawn,
+            McpGatewayProviderPhase::Initializing => Self::Initialize,
+            McpGatewayProviderPhase::Listing => Self::ToolsList,
+            McpGatewayProviderPhase::Calling => Self::ToolsCall,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupFault {
+    MissingStdin,
+    MissingStdout,
+    MissingStderr,
+    RuntimeBuild,
+    MissingPeerInfo,
 }
 
 struct ProviderConnection {
@@ -80,15 +124,24 @@ struct ProviderConnection {
     client: RunningService<RoleClient, ClientConfig>,
     runtime: tokio::runtime::Runtime,
     child: ManagedChild,
-    reader_fault: Arc<Mutex<Option<ReaderFault>>>,
-    diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
+    reader_fault: Arc<Mutex<TerminalObservation>>,
+    diagnostics: Arc<Mutex<ProviderObservation>>,
     terminated: bool,
 }
 
 struct ProviderTransport {
     outgoing: tokio::sync::mpsc::Sender<TxJsonRpcMessage<RoleClient>>,
     incoming: tokio::sync::mpsc::Receiver<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
-    reader_fault: Arc<Mutex<Option<ReaderFault>>>,
+    reader_fault: Arc<Mutex<TerminalObservation>>,
+}
+// The slot is owned by one connection attempt. All phase changes and
+// terminal publication serialize on this lock (diagnostics -> slot).
+struct TerminalObservation {
+    stage: ProviderFailureStage,
+    first: Option<(ProviderFailureStage, &'static str)>,
+    service_started: bool,
+    service_ended: bool,
+    retiring: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -318,9 +371,10 @@ impl McpGatewayManager {
                 else {
                     return stale_provider();
                 };
+                let (state, snapshot) = provider.status_snapshot();
                 McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
-                    state: provider.lifecycle_state(),
-                    diagnostics: include_diagnostics.then(|| provider.diagnostics_snapshot()),
+                    state,
+                    diagnostics: include_diagnostics.then_some(snapshot),
                 })
             }
             McpGatewayRequest::ToolsList {
@@ -476,20 +530,25 @@ impl ProviderEntry {
         Self {
             config,
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
-            lifecycle: AtomicU8::new(PROVIDER_NEVER_STARTED),
             accepting_requests: AtomicBool::new(true),
             session: Mutex::new(None),
-            diagnostics: Arc::new(Mutex::new(McpGatewayProviderDiagnostics::default())),
+            diagnostics: Arc::new(Mutex::new(ProviderObservation {
+                snapshot: McpGatewayProviderDiagnostics {
+                    connection_generation: Some(0),
+                    ..Default::default()
+                },
+                reader_fault: None,
+            })),
         }
     }
 
     fn retire_connection_nonblocking(&self) {
         self.accepting_requests.store(false, Ordering::SeqCst);
-        self.lifecycle
-            .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
-        self.mark_retired();
         match self.session.try_lock() {
-            Ok(mut session) => drop(session.take()),
+            Ok(mut session) => {
+                drop(session.take());
+                self.mark_retired();
+            }
             Err(TryLockError::WouldBlock) => {
                 // An already-dispatched request owns the connection. Do not
                 // interrupt it or block config reload; once that request drops
@@ -498,6 +557,7 @@ impl ProviderEntry {
             Err(TryLockError::Poisoned(poisoned)) => {
                 let mut session = poisoned.into_inner();
                 drop(session.take());
+                self.mark_retired();
             }
         }
     }
@@ -508,33 +568,27 @@ impl ProviderEntry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         drop(session.take());
-        self.lifecycle
-            .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
         self.mark_retired();
     }
 
     fn diagnostics_snapshot(&self) -> McpGatewayProviderDiagnostics {
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        let observation = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = observation.snapshot.clone();
+        if let Some(fault) = &observation.reader_fault {
+            let slot = fault.lock().unwrap_or_else(|p| p.into_inner());
+            project_terminal(&mut snapshot, slot.first);
+        }
+        snapshot
     }
 
     fn update_diagnostics(&self, update: impl FnOnce(&mut McpGatewayProviderDiagnostics)) {
-        let mut diagnostics = self
-            .diagnostics
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        update(&mut diagnostics);
+        update_provider_diagnostics(&self.diagnostics, update);
     }
 
     fn mark_retired(&self) {
         self.update_diagnostics(|diagnostics| {
-            diagnostics.phase = McpGatewayProviderPhase::Retired;
-            diagnostics.process_alive = false;
-            diagnostics.transport_connected = false;
-            diagnostics.protocol_initialized = false;
-            diagnostics.tools_discovered = false;
+            // Retiring an identity does not establish OS process exit.
+            retire_provider_snapshot(diagnostics, false);
         });
     }
 
@@ -553,36 +607,71 @@ impl ProviderEntry {
             .unwrap_or(default)
     }
 
-    fn lifecycle_state(&self) -> McpGatewayProviderState {
+    /// Passive: no protocol I/O, startup or reconnect. The busy path
+    /// returns a single coherent last-observed snapshot.
+    fn status_snapshot(&self) -> (McpGatewayProviderState, McpGatewayProviderDiagnostics) {
         let mut session = match self.session.try_lock() {
             Ok(session) => session,
-            Err(TryLockError::WouldBlock) => return McpGatewayProviderState::Busy,
-            Err(TryLockError::Poisoned(_)) => return McpGatewayProviderState::ConnectionRetired,
+            Err(TryLockError::WouldBlock) => {
+                return (McpGatewayProviderState::Busy, self.diagnostics_snapshot())
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                let mut snapshot = self.diagnostics_snapshot();
+                if !matches!(
+                    snapshot.phase,
+                    McpGatewayProviderPhase::Failed | McpGatewayProviderPhase::Retired
+                ) {
+                    apply_failure(
+                        &mut snapshot,
+                        ProviderFailureStage::Idle,
+                        "provider_unavailable",
+                        true,
+                    );
+                }
+                if snapshot.connection_generation == Some(0) {
+                    snapshot.phase = McpGatewayProviderPhase::Retired;
+                }
+                return (McpGatewayProviderState::ConnectionRetired, snapshot);
+            }
         };
         if let Some(connection) = session.as_mut() {
-            match connection.child.try_wait() {
-                Ok(None) => {
-                    self.lifecycle.store(PROVIDER_HEALTHY, Ordering::SeqCst);
-                    return McpGatewayProviderState::Healthy;
+            match connection.observe_child() {
+                None => {
+                    let mut snapshot = self.diagnostics_snapshot();
+                    if !self.accepting_requests.load(Ordering::SeqCst) {
+                        snapshot.phase = McpGatewayProviderPhase::Retired;
+                        snapshot.transport_connected = false;
+                        snapshot.protocol_initialized = false;
+                        snapshot.tools_discovered = false;
+                        return (McpGatewayProviderState::ConnectionRetired, snapshot);
+                    }
+                    let state = if snapshot.transport_connected {
+                        McpGatewayProviderState::Healthy
+                    } else {
+                        McpGatewayProviderState::ConnectionRetired
+                    };
+                    return (state, snapshot);
                 }
-                Ok(Some(_)) | Err(_) => {
-                    // Reap/drop the dead owned connection without starting a
-                    // replacement. A later explicit interaction owns reconnect.
+                Some(_) => {
                     drop(session.take());
-                    self.lifecycle
-                        .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
                     self.mark_retired();
-                    return McpGatewayProviderState::ConnectionRetired;
                 }
             }
         }
-        match self.lifecycle.load(Ordering::SeqCst) {
-            PROVIDER_NEVER_STARTED => McpGatewayProviderState::NeverStarted,
-            PROVIDER_HEALTHY | PROVIDER_CONNECTION_RETIRED => {
-                McpGatewayProviderState::ConnectionRetired
-            }
-            _ => McpGatewayProviderState::ConnectionRetired,
+        // Derive the coarse state from the same snapshot, not a second
+        // lifecycle cache that can race with retirement or initialization.
+        let mut snapshot = self.diagnostics_snapshot();
+        if !self.accepting_requests.load(Ordering::SeqCst)
+            && snapshot.phase == McpGatewayProviderPhase::Configured
+        {
+            snapshot.phase = McpGatewayProviderPhase::Retired;
         }
+        let state = if snapshot.phase == McpGatewayProviderPhase::Configured {
+            McpGatewayProviderState::NeverStarted
+        } else {
+            McpGatewayProviderState::ConnectionRetired
+        };
+        (state, snapshot)
     }
 
     fn with_connection<T>(
@@ -612,38 +701,55 @@ impl ProviderEntry {
             }
         };
         admission_check()?;
+        // Only a new explicit request can replace a terminal idle
+        // connection. This is not replay of any previous request.
+        if let Some(connection) = session.as_mut() {
+            let observed_failure = connection.observe_child();
+            if observed_failure.is_some() || terminal_fault(&connection.reader_fault).is_some() {
+                drop(session.take());
+            }
+        }
+        admission_check()?;
         let remaining = timeout
             .checked_sub(started.elapsed())
             .filter(|remaining| !remaining.is_zero())
             .ok_or_else(|| ProviderFailure::not_started("provider_busy"))?;
         if session.is_none() {
-            self.update_diagnostics(|diagnostics| {
-                let last_successful_call_unix_ms = diagnostics.last_successful_call_unix_ms;
-                *diagnostics = McpGatewayProviderDiagnostics {
-                    phase: McpGatewayProviderPhase::Spawning,
-                    last_successful_call_unix_ms,
-                    ..McpGatewayProviderDiagnostics::default()
-                };
-            });
+            let mut observation = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+            let generation = observation
+                .snapshot
+                .connection_generation
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| ProviderFailure::not_started("provider_unavailable"))?;
+            observation.snapshot = McpGatewayProviderDiagnostics {
+                phase: McpGatewayProviderPhase::Spawning,
+                connection_generation: Some(generation),
+                last_successful_call_unix_ms: observation.snapshot.last_successful_call_unix_ms,
+                last_successful_call_generation: observation
+                    .snapshot
+                    .last_successful_call_generation,
+                ..McpGatewayProviderDiagnostics::default()
+            };
+            observation.reader_fault = None;
+            drop(observation);
             match ProviderConnection::spawn(&self.config, remaining, Arc::clone(&self.diagnostics))
             {
                 Ok(connection) => {
-                    self.lifecycle.store(PROVIDER_HEALTHY, Ordering::SeqCst);
                     *session = Some(connection);
                 }
                 Err(mut error) => {
-                    self.update_diagnostics(|diagnostics| {
-                        diagnostics.phase = McpGatewayProviderPhase::Failed;
-                        diagnostics.failure_stage =
-                            Some(provider_failure_stage(error.code).to_string());
-                        diagnostics.error_code = Some(error.code.to_string());
-                        diagnostics.process_alive = false;
-                        diagnostics.transport_connected = false;
-                        diagnostics.protocol_initialized = false;
-                        diagnostics.tools_discovered = false;
-                    });
-                    self.lifecycle
-                        .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
+                    // Partial setup already recorded its cause before cleanup.
+                    // Only pre-child failures reach here without a failed snapshot.
+                    let snapshot = self.diagnostics_snapshot();
+                    if !matches!(
+                        snapshot.phase,
+                        McpGatewayProviderPhase::Failed | McpGatewayProviderPhase::Retired
+                    ) {
+                        let stage = ProviderFailureStage::during(snapshot.phase);
+                        record_provider_failure(&self.diagnostics, stage, error.code, true);
+                    }
+                    // A failed setup is not proof that a spawned child exited.
                     // Initialization is provider lifecycle setup, not the
                     // requested tools/list or tools/call. Even if initialize
                     // reached the child, the caller's operation did not. A
@@ -657,9 +763,8 @@ impl ProviderEntry {
             .checked_sub(started.elapsed())
             .filter(|remaining| !remaining.is_zero())
         else {
-            self.lifecycle
-                .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
             if let Some(mut connection) = session.take() {
+                connection.record_failure(ProviderFailureStage::Idle, "provider_timeout", true);
                 connection.terminate();
             } else {
                 self.mark_retired();
@@ -672,8 +777,6 @@ impl ProviderEntry {
             remaining,
         );
         if result.as_ref().is_err_and(|error| error.fatal) {
-            self.lifecycle
-                .store(PROVIDER_CONNECTION_RETIRED, Ordering::SeqCst);
             // Retire only the desynchronized connection. Never replay the
             // failed request here; a later explicit request may spawn a fresh
             // connection under the same logical provider identity.
@@ -684,7 +787,6 @@ impl ProviderEntry {
         result
     }
 }
-
 fn resolve_provider_environment(
     config: &McpGatewayProviderConfig,
 ) -> Result<Vec<(String, std::ffi::OsString)>, ProviderFailure> {
@@ -781,7 +883,7 @@ impl ProviderTransport {
     fn new(
         outgoing: tokio::sync::mpsc::Sender<TxJsonRpcMessage<RoleClient>>,
         incoming: tokio::sync::mpsc::Receiver<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
-        reader_fault: Arc<Mutex<Option<ReaderFault>>>,
+        reader_fault: Arc<Mutex<TerminalObservation>>,
     ) -> Self {
         Self {
             outgoing,
@@ -799,8 +901,10 @@ impl Transport<RoleClient> for ProviderTransport {
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let outgoing = self.outgoing.clone();
+        let fault = Arc::clone(&self.reader_fault);
         async move {
             outgoing.send(item).await.map_err(|_| {
+                remember_terminal_fault(&fault, ReaderFault::Stdin);
                 std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "MCP provider stdio transport is closed",
@@ -814,19 +918,28 @@ impl Transport<RoleClient> for ProviderTransport {
             match self.incoming.recv().await {
                 Some(Ok(message)) => Some(message),
                 Some(Err(fault)) => {
-                    *self
-                        .reader_fault
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fault);
+                    remember_terminal_fault(&self.reader_fault, fault);
                     None
                 }
-                None => None,
+                None => {
+                    remember_terminal_fault(&self.reader_fault, ReaderFault::Eof);
+                    None
+                }
             }
         }
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async { Ok(()) }
+        async {
+            remember_service_end(&self.reader_fault);
+            Ok(())
+        }
+    }
+}
+
+impl Drop for ProviderTransport {
+    fn drop(&mut self) {
+        remember_service_end(&self.reader_fault);
     }
 }
 
@@ -834,7 +947,30 @@ impl ProviderConnection {
     fn spawn(
         config: &McpGatewayProviderConfig,
         timeout: Duration,
-        diagnostics: Arc<Mutex<McpGatewayProviderDiagnostics>>,
+        diagnostics: Arc<Mutex<ProviderObservation>>,
+    ) -> Result<Self, ProviderFailure> {
+        Self::spawn_with_worker_start(
+            config,
+            timeout,
+            diagnostics,
+            |name, work| {
+                std::thread::Builder::new()
+                    .name(name)
+                    .spawn(work)
+                    .map(|_| ())
+            },
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    // The private starter is also the deterministic failure-injection seam.
+    fn spawn_with_worker_start(
+        config: &McpGatewayProviderConfig,
+        timeout: Duration,
+        diagnostics: Arc<Mutex<ProviderObservation>>,
+        mut start_worker: impl FnMut(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        #[cfg(test)] setup_fault: Option<SetupFault>,
     ) -> Result<Self, ProviderFailure> {
         // Resolve the complete operator-declared execution context before
         // creating the child. Missing env sources or unavailable cwd therefore
@@ -868,175 +1004,240 @@ impl ProviderConnection {
             snapshot.tools_discovered = false;
         });
 
-        let stdin = child
-            .child_mut()
-            .stdin
-            .take()
-            .ok_or_else(|| ProviderFailure::before_send("provider_stdio_unavailable"))?;
-        let stdout = child
-            .child_mut()
-            .stdout
-            .take()
-            .ok_or_else(|| ProviderFailure::before_send("provider_stdio_unavailable"))?;
-        let stderr = child
-            .child_mut()
-            .stderr
-            .take()
-            .ok_or_else(|| ProviderFailure::before_send("provider_stdio_unavailable"))?;
-
-        // Both directions use bounded Tokio channels. Blocking OS pipe I/O is
-        // confined to dedicated threads; RMCP owns JSON-RPC correlation,
-        // notifications, server requests, cancellation, and protocol lifecycle.
-        let (incoming_sender, incoming_receiver) = tokio::sync::mpsc::channel(8);
-        let (outgoing_sender, outgoing_receiver) = tokio::sync::mpsc::channel(8);
-        let reader_fault = Arc::new(Mutex::new(None));
-
-        let stdout_sender = incoming_sender.clone();
-        std::thread::Builder::new()
-            .name(format!("wc-mcp-{}", config.id))
-            .spawn(move || provider_stdout_reader(stdout, stdout_sender))
-            .map_err(|_| ProviderFailure::before_send("provider_reader_unavailable"))?;
-
-        let writer_sender = incoming_sender.clone();
-        std::thread::Builder::new()
-            .name(format!("wc-mcp-stdin-{}", config.id))
-            .spawn(move || provider_stdin_writer(stdin, outgoing_receiver, writer_sender))
-            .map_err(|_| ProviderFailure::before_send("provider_writer_unavailable"))?;
-
-        let stderr_provider_id = config.id.clone();
-        std::thread::Builder::new()
-            .name(format!("wc-mcp-stderr-{}", config.id))
-            .spawn(move || provider_stderr_reader(stderr, &stderr_provider_id))
-            .map_err(|_| ProviderFailure::before_send("provider_reader_unavailable"))?;
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .map_err(|_| ProviderFailure::before_send("provider_runtime_unavailable"))?;
-
-        let transport = ProviderTransport::new(
-            outgoing_sender,
-            incoming_receiver,
-            Arc::clone(&reader_fault),
-        );
-        let client_config = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("webcodex-runner-mcp-gateway", env!("CARGO_PKG_VERSION")),
-        )
-        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
-
-        update_provider_diagnostics(&diagnostics, |snapshot| {
-            snapshot.phase = McpGatewayProviderPhase::Initializing;
-            snapshot.process_alive = true;
-            snapshot.transport_connected = true;
-        });
-
-        let initialized = runtime.block_on(async {
-            tokio::time::timeout(timeout, client_config.serve(transport)).await
-        });
-        let client = match initialized {
-            Ok(Ok(client)) => client,
-            Ok(Err(_)) => {
-                let code = reader_fault
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-                    .map(reader_fault_code)
-                    .unwrap_or("provider_initialize_invalid");
-                update_provider_diagnostics(&diagnostics, |snapshot| {
-                    snapshot.phase = McpGatewayProviderPhase::Failed;
-                    snapshot.failure_stage = Some("initialize".to_string());
-                    snapshot.error_code = Some(code.to_string());
-                    snapshot.process_alive = true;
-                    snapshot.transport_connected = false;
-                    snapshot.protocol_initialized = false;
-                    snapshot.tools_discovered = false;
-                });
-                return Err(ProviderFailure::before_send(code));
+        let setup = (|| {
+            // Test-only injection at the actual Option/Result boundaries.
+            // Production never selects a fault or changes the setup path.
+            #[cfg(test)]
+            match setup_fault {
+                Some(SetupFault::MissingStdin) => drop(child.child_mut().stdin.take()),
+                Some(SetupFault::MissingStdout) => drop(child.child_mut().stdout.take()),
+                Some(SetupFault::MissingStderr) => drop(child.child_mut().stderr.take()),
+                _ => {}
             }
-            Err(_) => {
-                update_provider_diagnostics(&diagnostics, |snapshot| {
-                    snapshot.phase = McpGatewayProviderPhase::Failed;
-                    snapshot.failure_stage = Some("initialize".to_string());
-                    snapshot.error_code = Some("provider_timeout".to_string());
-                    snapshot.process_alive = true;
-                    snapshot.transport_connected = false;
-                    snapshot.protocol_initialized = false;
-                    snapshot.tools_discovered = false;
-                });
-                return Err(ProviderFailure::before_send("provider_timeout"));
-            }
-        };
+            let stdio_failure = || {
+                setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Spawn,
+                    "provider_stdio_unavailable",
+                )
+            };
+            let stdin = child.child_mut().stdin.take().ok_or_else(stdio_failure)?;
+            let stdout = child.child_mut().stdout.take().ok_or_else(stdio_failure)?;
+            let stderr = child.child_mut().stderr.take().ok_or_else(stdio_failure)?;
 
-        let peer_info = client
-            .peer()
-            .peer_info()
-            .ok_or_else(|| ProviderFailure::before_send("provider_initialize_invalid"))?;
-        let negotiated_version = peer_info.protocol_version.clone();
-        if !ProtocolVersion::KNOWN_VERSIONS.contains(&negotiated_version)
-            || !negotiated_version.has_initialize()
-        {
+            // Both directions use bounded Tokio channels. Blocking OS pipe I/O is
+            // confined to dedicated threads; RMCP owns JSON-RPC correlation,
+            // notifications, server requests, cancellation, and protocol lifecycle.
+            let (incoming_sender, incoming_receiver) = tokio::sync::mpsc::channel(8);
+            let (outgoing_sender, outgoing_receiver) = tokio::sync::mpsc::channel(8);
+            let reader_fault = Arc::new(Mutex::new(TerminalObservation {
+                stage: ProviderFailureStage::Spawn,
+                first: None,
+                service_started: false,
+                service_ended: false,
+                retiring: false,
+            }));
+            diagnostics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reader_fault = Some(Arc::clone(&reader_fault));
+
+            let stdout_sender = incoming_sender.clone();
+            let stdout_fault = Arc::clone(&reader_fault);
+            start_setup_worker(
+                &diagnostics,
+                &mut start_worker,
+                format!("wc-mcp-{}", config.id),
+                "provider_reader_unavailable",
+                move || provider_stdout_reader(stdout, stdout_sender, stdout_fault),
+            )?;
+
+            let writer_sender = incoming_sender.clone();
+            let writer_fault = Arc::clone(&reader_fault);
+            start_setup_worker(
+                &diagnostics,
+                &mut start_worker,
+                format!("wc-mcp-stdin-{}", config.id),
+                "provider_writer_unavailable",
+                move || {
+                    provider_stdin_writer(stdin, outgoing_receiver, writer_sender, writer_fault)
+                },
+            )?;
+
+            let stderr_provider_id = config.id.clone();
+            start_setup_worker(
+                &diagnostics,
+                &mut start_worker,
+                format!("wc-mcp-stderr-{}", config.id),
+                "provider_reader_unavailable",
+                move || provider_stderr_reader(stderr, &stderr_provider_id),
+            )?;
+
+            let build_runtime = || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+            };
+            #[cfg(test)]
+            let build_runtime = || {
+                if setup_fault == Some(SetupFault::RuntimeBuild) {
+                    Err(std::io::Error::other("synthetic runtime build failure"))
+                } else {
+                    build_runtime()
+                }
+            };
+            let runtime = build_runtime().map_err(|_| {
+                setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Spawn,
+                    "provider_runtime_unavailable",
+                )
+            })?;
+
+            // Keep stdin alive until the handshake result is classified. SDK
+            // cancellation must not close stdin and manufacture the first EOF.
+            let handshake_stdin = outgoing_sender.clone();
+            let transport = ProviderTransport::new(
+                outgoing_sender,
+                incoming_receiver,
+                Arc::clone(&reader_fault),
+            );
+            let client_config = ClientConfig::new(
+                ClientCapabilities::default(),
+                Implementation::new("webcodex-runner-mcp-gateway", env!("CARGO_PKG_VERSION")),
+            )
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
+
             update_provider_diagnostics(&diagnostics, |snapshot| {
-                snapshot.phase = McpGatewayProviderPhase::Failed;
-                snapshot.failure_stage = Some("initialize".to_string());
-                snapshot.error_code = Some("provider_protocol_version_unsupported".to_string());
+                snapshot.phase = McpGatewayProviderPhase::Initializing;
                 snapshot.process_alive = true;
                 snapshot.transport_connected = true;
-                snapshot.protocol_initialized = false;
             });
-            return Err(ProviderFailure::before_send(
-                "provider_protocol_version_unsupported",
-            ));
-        }
-        if peer_info.capabilities.tools.is_none()
-            || peer_info.server_info.as_ref().is_none_or(|info| {
-                info.name.trim().is_empty()
-                    || info.version.trim().is_empty()
-                    || info.name.len() > 128
-                    || info.version.len() > 128
-                    || info.name.chars().any(char::is_control)
-                    || info.version.chars().any(char::is_control)
-            })
-        {
+
+            // A terminal event published before this transition owns the
+            // first failure. Do not begin negotiation on that failed transport.
+            if let Some(code) = terminal_fault(&reader_fault) {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    code,
+                ));
+            }
+            let initialized = runtime.block_on(async {
+                tokio::time::timeout(timeout, client_config.serve(transport)).await
+            });
+            let client = match initialized {
+                Ok(Ok(client)) => {
+                    mark_service_started(&reader_fault);
+                    client
+                }
+                Ok(Err(_)) => {
+                    return Err(setup_failure(
+                        &diagnostics,
+                        ProviderFailureStage::Initialize,
+                        "provider_initialize_invalid",
+                    ));
+                }
+                Err(_) => {
+                    return Err(setup_failure(
+                        &diagnostics,
+                        ProviderFailureStage::Initialize,
+                        "provider_timeout",
+                    ));
+                }
+            };
+
+            let peer_info = client.peer().peer_info();
+            #[cfg(test)]
+            let peer_info = if setup_fault == Some(SetupFault::MissingPeerInfo) {
+                None
+            } else {
+                peer_info
+            };
+            let peer_info = peer_info.ok_or_else(|| {
+                setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    "provider_initialize_invalid",
+                )
+            })?;
+            let negotiated_version = peer_info.protocol_version.clone();
+            if !ProtocolVersion::KNOWN_VERSIONS.contains(&negotiated_version)
+                || !negotiated_version.has_initialize()
+            {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    "provider_protocol_version_unsupported",
+                ));
+            }
+            if peer_info.capabilities.tools.is_none()
+                || peer_info.server_info.as_ref().is_none_or(|info| {
+                    info.name.trim().is_empty()
+                        || info.version.trim().is_empty()
+                        || info.name.len() > 128
+                        || info.version.len() > 128
+                        || info.name.chars().any(char::is_control)
+                        || info.version.chars().any(char::is_control)
+                })
+            {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    "provider_initialize_invalid",
+                ));
+            }
+            // Tool schemas are preflighted for every call. Disable RMCP's optional
+            // response cache so a provider-supplied TTL cannot hide schema changes.
+            runtime.block_on(
+                client
+                    .peer()
+                    .set_response_cache_config(ClientCacheConfig::disabled()),
+            );
+            let negotiated_protocol_version = negotiated_version.to_string();
             update_provider_diagnostics(&diagnostics, |snapshot| {
-                snapshot.phase = McpGatewayProviderPhase::Failed;
-                snapshot.failure_stage = Some("initialize".to_string());
-                snapshot.error_code = Some("provider_initialize_invalid".to_string());
+                snapshot.phase = McpGatewayProviderPhase::Initialized;
                 snapshot.process_alive = true;
                 snapshot.transport_connected = true;
-                snapshot.protocol_initialized = false;
+                snapshot.protocol_initialized = true;
+                snapshot.tools_discovered = false;
+                snapshot.negotiated_protocol_version = Some(negotiated_protocol_version);
+                snapshot.failure_stage = None;
+                snapshot.error_code = None;
             });
-            return Err(ProviderFailure::before_send("provider_initialize_invalid"));
+
+            if let Some(code) = terminal_fault(&reader_fault) {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    code,
+                ));
+            }
+            drop(handshake_stdin);
+            Ok((client, runtime, reader_fault))
+        })();
+        match setup {
+            Ok((client, runtime, reader_fault)) => Ok(Self {
+                client,
+                runtime,
+                child,
+                reader_fault,
+                diagnostics,
+                terminated: false,
+            }),
+            Err(error) => {
+                // Every setup error has already sealed its cause before any
+                // local cleanup. Confirm direct-child exit if possible.
+                let exited = terminate_owned_provider_child(&mut child);
+                if exited {
+                    update_provider_diagnostics(&diagnostics, |snapshot| {
+                        snapshot.process_alive = false
+                    });
+                }
+                Err(error)
+            }
         }
-
-        // Tool schemas are preflighted for every call. Disable RMCP's optional
-        // response cache so a provider-supplied TTL cannot hide schema changes.
-        runtime.block_on(
-            client
-                .peer()
-                .set_response_cache_config(ClientCacheConfig::disabled()),
-        );
-        let negotiated_protocol_version = negotiated_version.to_string();
-        update_provider_diagnostics(&diagnostics, |snapshot| {
-            snapshot.phase = McpGatewayProviderPhase::Initialized;
-            snapshot.process_alive = true;
-            snapshot.transport_connected = true;
-            snapshot.protocol_initialized = true;
-            snapshot.tools_discovered = false;
-            snapshot.negotiated_protocol_version = Some(negotiated_protocol_version);
-            snapshot.failure_stage = None;
-            snapshot.error_code = None;
-        });
-
-        Ok(Self {
-            client,
-            runtime,
-            child,
-            reader_fault,
-            diagnostics,
-            terminated: false,
-        })
     }
 
     fn tools_list(
@@ -1046,7 +1247,31 @@ impl ProviderConnection {
     ) -> Result<Vec<McpGatewayTool>, ProviderFailure> {
         update_provider_diagnostics(&self.diagnostics, |snapshot| {
             snapshot.phase = McpGatewayProviderPhase::Listing;
+            snapshot.tools_discovered = false;
         });
+        if let Some(code) = terminal_fault(&self.reader_fault) {
+            return Err(ProviderFailure::before_send(code));
+        }
+        let result = self.list_inner(timeout, max_description_bytes);
+        match &result {
+            Ok(_) => update_provider_diagnostics(&self.diagnostics, |snapshot| {
+                snapshot.phase = McpGatewayProviderPhase::Ready;
+                snapshot.tools_discovered = true;
+                snapshot.failure_stage = None;
+                snapshot.error_code = None;
+            }),
+            Err(error) => {
+                self.record_failure(ProviderFailureStage::ToolsList, error.code, error.fatal)
+            }
+        }
+        result
+    }
+
+    fn list_inner(
+        &self,
+        timeout: Duration,
+        max_description_bytes: usize,
+    ) -> Result<Vec<McpGatewayTool>, ProviderFailure> {
         let response = self.runtime.block_on(async {
             tokio::time::timeout(
                 timeout,
@@ -1058,33 +1283,17 @@ impl ProviderConnection {
         });
         let listed = match response {
             Err(_) => {
-                self.record_failure("tools_list", "provider_timeout", true);
                 return Err(ProviderFailure::after_send("provider_timeout"));
             }
             Ok(Err(error)) => {
-                return Err(self.service_failure(error, "tools_list", "invalid_provider_tools"));
+                return Err(self.service_failure(error, "invalid_provider_tools"));
             }
             Ok(Ok(listed)) => listed,
         };
         let result = serde_json::to_value(&listed.items)
             .map(|tools| json!({ "tools": tools }))
             .map_err(|_| ProviderFailure::completed("invalid_provider_tools"))?;
-        let tools = parse_provider_tools(result, max_description_bytes);
-        match tools {
-            Ok(tools) => {
-                update_provider_diagnostics(&self.diagnostics, |snapshot| {
-                    snapshot.phase = McpGatewayProviderPhase::Ready;
-                    snapshot.tools_discovered = true;
-                    snapshot.failure_stage = None;
-                    snapshot.error_code = None;
-                });
-                Ok(tools)
-            }
-            Err(error) => {
-                self.record_failure("tools_list", error.code, false);
-                Err(error)
-            }
-        }
+        parse_provider_tools(result, max_description_bytes)
     }
 
     fn tools_call(
@@ -1105,16 +1314,53 @@ impl ProviderConnection {
         update_provider_diagnostics(&self.diagnostics, |snapshot| {
             snapshot.phase = McpGatewayProviderPhase::Calling;
         });
+        if let Some(code) = terminal_fault(&self.reader_fault) {
+            return Err(ProviderFailure::before_send(code));
+        }
+        let result = self.call_inner(
+            params,
+            timeout,
+            allow_resource_links,
+            allow_embedded_resources,
+        );
+        match &result {
+            Ok(result) if !result.is_error => {
+                update_provider_diagnostics(&self.diagnostics, |snapshot| {
+                    snapshot.phase = McpGatewayProviderPhase::Ready;
+                    snapshot.last_successful_call_unix_ms = Some(current_unix_ms());
+                    snapshot.last_successful_call_generation = snapshot.connection_generation;
+                    snapshot.failure_stage = None;
+                    snapshot.error_code = None;
+                })
+            }
+            Ok(_) => self.record_failure(
+                ProviderFailureStage::ToolsCall,
+                "provider_business_error",
+                false,
+            ),
+            Err(error) => {
+                self.record_failure(ProviderFailureStage::ToolsCall, error.code, error.fatal)
+            }
+        }
+        result
+    }
+
+    fn call_inner(
+        &self,
+        params: CallToolRequestParams,
+        timeout: Duration,
+        allow_resource_links: bool,
+        allow_embedded_resources: bool,
+    ) -> Result<McpGatewayToolResult, ProviderFailure> {
         let response = self.runtime.block_on(async {
             tokio::time::timeout(timeout, self.client.peer().call_tool(params)).await
         });
         let provider_result = match response {
             Err(_) => {
-                self.record_failure("tools_call", "provider_timeout", true);
                 return Err(ProviderFailure::after_send("provider_timeout"));
             }
             Ok(Err(error)) => {
-                return Err(self.service_failure(error, "tools_call", "invalid_provider_result"));
+                return Err(self.service_failure(error, "invalid_provider_result"));
             }
             Ok(Ok(result)) => result,
         };
@@ -1126,15 +1372,12 @@ impl ProviderConnection {
         for block in provider_result.content {
             match &block {
                 ContentBlock::Resource(_) if !allow_embedded_resources => {
-                    self.record_failure("tools_call", "unsupported_provider_content", false);
                     return Err(ProviderFailure::completed("unsupported_provider_content"));
                 }
                 ContentBlock::ResourceLink(_) if !allow_resource_links => {
-                    self.record_failure("tools_call", "unsupported_provider_content", false);
                     return Err(ProviderFailure::completed("unsupported_provider_content"));
                 }
                 ContentBlock::Audio(_) => {
-                    self.record_failure("tools_call", "unsupported_provider_content", false);
                     return Err(ProviderFailure::completed("unsupported_provider_content"));
                 }
                 _ => {}
@@ -1151,32 +1394,18 @@ impl ProviderConnection {
             is_error: provider_result.is_error.unwrap_or(false),
         };
         if validate_tool_result(&result).is_err() {
-            self.record_failure("tools_call", "invalid_provider_result", false);
             return Err(ProviderFailure::completed("invalid_provider_result"));
         }
-        update_provider_diagnostics(&self.diagnostics, |snapshot| {
-            snapshot.phase = McpGatewayProviderPhase::Ready;
-            snapshot.tools_discovered = true;
-            snapshot.last_successful_call_unix_ms = Some(current_unix_ms());
-            snapshot.failure_stage = None;
-            snapshot.error_code = None;
-        });
         Ok(result)
     }
 
     fn service_failure(
         &self,
         error: ServiceError,
-        stage: &str,
         unexpected_code: &'static str,
     ) -> ProviderFailure {
-        let failure = if let Some(fault) = self
-            .reader_fault
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            ProviderFailure::after_send(reader_fault_code(fault))
+        let failure = if let Some(code) = terminal_fault(&self.reader_fault) {
+            ProviderFailure::after_send(code)
         } else {
             match error {
                 ServiceError::McpError(_) => ProviderFailure::rpc_error(),
@@ -1193,55 +1422,108 @@ impl ProviderConnection {
                 _ => ProviderFailure::after_send("provider_protocol_error"),
             }
         };
-        self.record_failure(stage, failure.code, failure.fatal);
         failure
     }
 
-    fn record_failure(&self, stage: &str, code: &'static str, fatal: bool) {
-        update_provider_diagnostics(&self.diagnostics, |snapshot| {
-            snapshot.phase = if fatal {
-                McpGatewayProviderPhase::Failed
-            } else {
-                McpGatewayProviderPhase::Ready
-            };
-            snapshot.failure_stage = Some(stage.to_string());
-            snapshot.error_code = Some(code.to_string());
-        });
+    // Both passive status and explicit recovery use the same process facts.
+    // Never turn an observation error into evidence of EOF or confirmed exit.
+    fn observe_child(&mut self) -> Option<&'static str> {
+        let observation = self.child.try_wait().map(|status| status.is_some());
+        observe_provider_child(&self.diagnostics, observation)
     }
 
+    fn record_failure(&self, stage: ProviderFailureStage, code: &'static str, fatal: bool) {
+        record_provider_failure(&self.diagnostics, stage, code, fatal);
+    }
     fn terminate(&mut self) {
         if self.terminated {
             return;
         }
         self.terminated = true;
+        // Local retirement is not a newly observed remote transport failure.
+        // Preserve an already published terminal event; ignore later signals
+        // caused by killing/dropping the connection ourselves.
+        self.reader_fault
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retiring = true;
         // ManagedChild remains the sole process-tree owner. Termination and
         // reaping share one bounded deadline; the RMCP service/runtime are
         // dropped immediately afterward and never outlive this child.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let _ = self.child.terminate_tree();
-        let _ = self
-            .child
-            .wait_tree_exit(deadline.saturating_duration_since(Instant::now()));
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10).min(remaining));
-                }
-            }
-        }
+        let exited = terminate_owned_provider_child(&mut self.child);
         update_provider_diagnostics(&self.diagnostics, |snapshot| {
-            snapshot.phase = McpGatewayProviderPhase::Retired;
-            snapshot.process_alive = false;
-            snapshot.transport_connected = false;
-            snapshot.protocol_initialized = false;
-            snapshot.tools_discovered = false;
+            retire_provider_snapshot(snapshot, exited);
         });
     }
+}
+
+// Observe direct child exit and connection failure atomically, so Busy status
+// cannot see P=false with a still-connected transport.
+fn observe_provider_child(
+    diagnostics: &Arc<Mutex<ProviderObservation>>,
+    result: std::io::Result<bool>,
+) -> Option<&'static str> {
+    match result {
+        Ok(false) => {
+            update_provider_diagnostics(diagnostics, |d| d.process_alive = true);
+            None
+        }
+        Ok(true) => Some(record_failure_observation(
+            diagnostics,
+            ProviderFailureStage::Idle,
+            "provider_eof",
+            true,
+            false,
+            Some(false),
+        )),
+        Err(_) => Some(record_failure_observation(
+            diagnostics,
+            ProviderFailureStage::Idle,
+            "provider_unavailable",
+            true,
+            false,
+            None,
+        )),
+    }
+}
+
+// Setup and full-connection retirement share the same bounded owned-child cleanup.
+fn terminate_owned_provider_child(child: &mut ManagedChild) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let _ = child.terminate_tree();
+    let _ = child.wait_tree_exit(deadline.saturating_duration_since(Instant::now()));
+    wait_for_provider_exit(deadline, || child.try_wait().map(|status| status.is_some()))
+}
+
+// Only successful direct-child exit observation establishes P=false.
+// A failed tree wait, timeout or try_wait error is not evidence of exit.
+fn wait_for_provider_exit(
+    deadline: Instant,
+    mut try_exited: impl FnMut() -> std::io::Result<bool>,
+) -> bool {
+    loop {
+        match try_exited() {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+            }
+        }
+    }
+}
+
+fn retire_provider_snapshot(snapshot: &mut McpGatewayProviderDiagnostics, exited: bool) {
+    snapshot.phase = McpGatewayProviderPhase::Retired;
+    if exited {
+        snapshot.process_alive = false;
+    }
+    snapshot.transport_connected = false;
+    snapshot.protocol_initialized = false;
+    snapshot.tools_discovered = false;
 }
 
 impl Drop for ProviderConnection {
@@ -1346,24 +1628,75 @@ fn reader_fault_code(fault: ReaderFault) -> &'static str {
     }
 }
 
-fn provider_failure_stage(code: &str) -> &'static str {
-    if code.contains("initialize")
-        || code.contains("protocol_version")
-        || code == "provider_timeout"
-    {
-        "initialize"
-    } else if code.contains("spawn")
-        || code.contains("stdio")
-        || code.contains("reader")
-        || code.contains("writer")
-        || code.contains("runtime")
-        || code.contains("env_")
-        || code.contains("cwd")
-    {
-        "spawn"
-    } else {
-        "transport"
+fn remember_terminal_fault(fault: &Mutex<TerminalObservation>, reason: ReaderFault) {
+    let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
+    if !slot.retiring && slot.first.is_none() {
+        slot.first = Some((slot.stage, reader_fault_code(reason)));
     }
+}
+
+// Local cancellation of an unfinished handshake is not a remote EOF.
+// If serve succeeds, any earlier service termination is promoted instead.
+fn remember_service_end(fault: &Mutex<TerminalObservation>) {
+    let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
+    slot.service_ended = true;
+    if !slot.retiring && slot.service_started && slot.first.is_none() {
+        slot.first = Some((slot.stage, "provider_eof"));
+    }
+}
+
+fn mark_service_started(fault: &Mutex<TerminalObservation>) {
+    let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
+    slot.service_started = true;
+    if !slot.retiring && slot.service_ended && slot.first.is_none() {
+        slot.first = Some((slot.stage, "provider_eof"));
+    }
+}
+
+fn terminal_fault(fault: &Mutex<TerminalObservation>) -> Option<&'static str> {
+    fault
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .first
+        .map(|(_, code)| code)
+}
+
+fn project_terminal(
+    snapshot: &mut McpGatewayProviderDiagnostics,
+    event: Option<(ProviderFailureStage, &'static str)>,
+) {
+    if let Some((stage, code)) = event {
+        let retired = snapshot.phase == McpGatewayProviderPhase::Retired;
+        apply_failure(snapshot, stage, code, true);
+        if retired {
+            snapshot.phase = McpGatewayProviderPhase::Retired;
+        }
+    }
+}
+
+fn apply_failure(
+    snapshot: &mut McpGatewayProviderDiagnostics,
+    stage: ProviderFailureStage,
+    code: &'static str,
+    fatal: bool,
+) {
+    if fatal {
+        snapshot.phase = McpGatewayProviderPhase::Failed;
+        snapshot.transport_connected = false;
+        snapshot.protocol_initialized = false;
+        snapshot.tools_discovered = false;
+    } else {
+        if matches!(stage, ProviderFailureStage::ToolsList) {
+            snapshot.tools_discovered = false;
+        }
+        snapshot.phase = if snapshot.tools_discovered {
+            McpGatewayProviderPhase::Ready
+        } else {
+            McpGatewayProviderPhase::Initialized
+        };
+    }
+    snapshot.failure_stage = Some(stage.as_str().to_string());
+    snapshot.error_code = Some(code.to_string());
 }
 
 fn current_unix_ms() -> u64 {
@@ -1374,15 +1707,110 @@ fn current_unix_ms() -> u64 {
 }
 
 fn update_provider_diagnostics(
-    diagnostics: &Arc<Mutex<McpGatewayProviderDiagnostics>>,
+    diagnostics: &Arc<Mutex<ProviderObservation>>,
     update: impl FnOnce(&mut McpGatewayProviderDiagnostics),
 ) {
-    let mut snapshot = diagnostics
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    update(&mut snapshot);
+    let mut observation = diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+    let fault = observation.reader_fault.clone();
+    if let Some(fault) = fault {
+        let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
+        update(&mut observation.snapshot);
+        project_terminal(&mut observation.snapshot, slot.first);
+        if slot.first.is_none() {
+            slot.stage = ProviderFailureStage::during(observation.snapshot.phase);
+        }
+    } else {
+        update(&mut observation.snapshot);
+    }
 }
 
+fn record_provider_failure(
+    diagnostics: &Arc<Mutex<ProviderObservation>>,
+    stage: ProviderFailureStage,
+    code: &'static str,
+    fatal: bool,
+) {
+    record_failure_observation(diagnostics, stage, code, fatal, false, None);
+}
+
+// The first event, local cleanup fence, and optional confirmed process exit
+// are published under the existing observation -> terminal slot lock order.
+fn record_failure_observation(
+    diagnostics: &Arc<Mutex<ProviderObservation>>,
+    stage: ProviderFailureStage,
+    code: &'static str,
+    fatal: bool,
+    local_cleanup: bool,
+    process_alive: Option<bool>,
+) -> &'static str {
+    let mut observation = diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(alive) = process_alive {
+        observation.snapshot.process_alive = alive;
+    }
+    let fault = observation.reader_fault.clone();
+    if let Some(fault) = fault {
+        let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
+        if fatal && slot.first.is_none() {
+            slot.first = Some((stage, code));
+        }
+        if local_cleanup {
+            slot.retiring = true;
+        }
+        if let Some(first) = slot.first {
+            project_terminal(&mut observation.snapshot, Some(first));
+            return first.1;
+        }
+        apply_failure(&mut observation.snapshot, stage, code, fatal);
+        slot.stage = ProviderFailureStage::during(observation.snapshot.phase);
+    } else {
+        apply_failure(&mut observation.snapshot, stage, code, fatal);
+    }
+    code
+}
+
+fn setup_failure(
+    diagnostics: &Arc<Mutex<ProviderObservation>>,
+    stage: ProviderFailureStage,
+    code: &'static str,
+) -> ProviderFailure {
+    ProviderFailure::before_send(record_failure_observation(
+        diagnostics,
+        stage,
+        code,
+        true,
+        true,
+        None,
+    ))
+}
+
+// A failed OS thread start drops its captured closure before returning Err.
+// Keep ownership of the pipe/channel work until its failure is sealed.
+fn start_setup_worker<F>(
+    diagnostics: &Arc<Mutex<ProviderObservation>>,
+    start: &mut impl FnMut(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    name: String,
+    error_code: &'static str,
+    work: F,
+) -> Result<(), ProviderFailure>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let pending = Arc::new(Mutex::new(Some(work)));
+    let worker = Arc::clone(&pending);
+    let result = start(
+        name,
+        Box::new(move || {
+            let work = worker.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(work) = work {
+                work();
+            }
+        }),
+    );
+    let result =
+        result.map_err(|_| setup_failure(diagnostics, ProviderFailureStage::Spawn, error_code));
+    drop(pending);
+    result
+}
 #[derive(Default)]
 struct UnsolicitedWindow {
     start: Option<Instant>,
@@ -1411,6 +1839,7 @@ impl UnsolicitedWindow {
 fn provider_stdout_reader(
     stdout: ChildStdout,
     sender: tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
+    reader_fault: Arc<Mutex<TerminalObservation>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut unsolicited_window = UnsolicitedWindow::default();
@@ -1418,24 +1847,24 @@ fn provider_stdout_reader(
         let line = match read_bounded_line(&mut reader) {
             Ok(Some(line)) => line,
             Ok(None) => {
-                send_provider_reader_fault(&sender, ReaderFault::Eof);
+                send_provider_reader_fault(&sender, &reader_fault, ReaderFault::Eof);
                 return;
             }
             Err(fault) => {
-                send_provider_reader_fault(&sender, fault);
+                send_provider_reader_fault(&sender, &reader_fault, fault);
                 return;
             }
         };
         let value = match serde_json::from_slice::<Value>(&line) {
             Ok(value) => value,
             Err(_) => {
-                send_provider_reader_fault(&sender, ReaderFault::Malformed);
+                send_provider_reader_fault(&sender, &reader_fault, ReaderFault::Malformed);
                 return;
             }
         };
         if is_provider_notification(&value) || provider_request_id(&value).is_some() {
             if unsolicited_window.exceeded(Instant::now()) {
-                send_provider_reader_fault(&sender, ReaderFault::NotificationFlood);
+                send_provider_reader_fault(&sender, &reader_fault, ReaderFault::NotificationFlood);
                 return;
             }
         } else {
@@ -1454,18 +1883,25 @@ fn provider_stdout_reader(
                 .find(|known| known.to_string() == protocol_version)
                 .is_some_and(ProtocolVersion::has_initialize);
             if !supported {
-                send_provider_reader_fault(&sender, ReaderFault::UnsupportedProtocolVersion);
+                send_provider_reader_fault(
+                    &sender,
+                    &reader_fault,
+                    ReaderFault::UnsupportedProtocolVersion,
+                );
                 return;
             }
         }
         let message = match serde_json::from_value::<RxJsonRpcMessage<RoleClient>>(value) {
             Ok(message) => message,
             Err(_) => {
-                send_provider_reader_fault(&sender, ReaderFault::Malformed);
+                send_provider_reader_fault(&sender, &reader_fault, ReaderFault::Malformed);
                 return;
             }
         };
         if sender.blocking_send(Ok(message)).is_err() {
+            // This is loss of our local receiver, not an observed pipe EOF.
+            // An unfinished handshake may be cancelled locally.
+            remember_service_end(&reader_fault);
             return;
         }
     }
@@ -1473,8 +1909,11 @@ fn provider_stdout_reader(
 
 fn send_provider_reader_fault(
     sender: &tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
+    reader_fault: &Mutex<TerminalObservation>,
     fault: ReaderFault,
 ) {
+    // Publish before the bounded queue; health cannot depend on draining it.
+    remember_terminal_fault(reader_fault, fault);
     let _ = sender.blocking_send(Err(fault));
 }
 
@@ -1482,27 +1921,28 @@ fn provider_stdin_writer(
     mut stdin: ChildStdin,
     mut receiver: tokio::sync::mpsc::Receiver<TxJsonRpcMessage<RoleClient>>,
     fault_sender: tokio::sync::mpsc::Sender<Result<RxJsonRpcMessage<RoleClient>, ReaderFault>>,
+    reader_fault: Arc<Mutex<TerminalObservation>>,
 ) {
     while let Some(message) = receiver.blocking_recv() {
         let mut encoded = match serde_json::to_vec(&message) {
             Ok(encoded) => encoded,
             Err(_) => {
-                send_provider_reader_fault(&fault_sender, ReaderFault::Stdin);
+                send_provider_reader_fault(&fault_sender, &reader_fault, ReaderFault::Stdin);
                 return;
             }
         };
         if encoded.len() > MCP_GATEWAY_MAX_MESSAGE_BYTES {
-            send_provider_reader_fault(&fault_sender, ReaderFault::TooLarge);
+            send_provider_reader_fault(&fault_sender, &reader_fault, ReaderFault::TooLarge);
             return;
         }
         encoded.push(b'\n');
         if stdin.write_all(&encoded).is_err() {
-            send_provider_reader_fault(&fault_sender, ReaderFault::Stdin);
+            send_provider_reader_fault(&fault_sender, &reader_fault, ReaderFault::Stdin);
             return;
         }
     }
+    remember_service_end(&reader_fault);
 }
-
 /// Drain stderr with fixed memory. Never decode or retain provider text.
 /// Emit only numerical facts to the existing Runner log at stream closure.
 fn provider_stderr_reader(stderr: ChildStderr, provider_id: &str) {

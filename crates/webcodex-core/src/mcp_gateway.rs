@@ -158,6 +158,12 @@ pub struct McpGatewayProviderDiagnostics {
     pub negotiated_protocol_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_successful_call_unix_ms: Option<u64>,
+    /// Logical connection attempt within this provider instance; absent on legacy Runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_generation: Option<u64>,
+    /// Generation of the last valid, non-error tool result (may be historical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_successful_call_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +204,8 @@ impl Default for McpGatewayProviderDiagnostics {
             tools_discovered: false,
             negotiated_protocol_version: None,
             last_successful_call_unix_ms: None,
+            connection_generation: None,
+            last_successful_call_generation: None,
             failure_stage: None,
             error_code: None,
             stderr_tail: None,
@@ -528,9 +536,28 @@ pub fn validate_response(response: &McpGatewayResponse) -> Result<(), String> {
         _ => {}
     }
     match response.payload.as_ref() {
-        Some(McpGatewayResponsePayload::ProviderStatus { diagnostics, .. }) => {
+        Some(McpGatewayResponsePayload::ProviderStatus { state, diagnostics }) => {
             if let Some(diagnostics) = diagnostics.as_ref() {
                 validate_provider_diagnostics(diagnostics)?;
+                if diagnostics.connection_generation.is_some() {
+                    use McpGatewayProviderPhase as Phase;
+                    let coherent = match state {
+                        McpGatewayProviderState::NeverStarted => {
+                            diagnostics.phase == Phase::Configured
+                        }
+                        McpGatewayProviderState::Healthy => {
+                            matches!(diagnostics.phase, Phase::Initialized | Phase::Ready)
+                        }
+                        McpGatewayProviderState::ConnectionRetired => {
+                            matches!(diagnostics.phase, Phase::Failed | Phase::Retired)
+                        }
+                        // The owner can hold the lock between phase transitions.
+                        McpGatewayProviderState::Busy => true,
+                    };
+                    if !coherent {
+                        return Err("provider status contradicts diagnostic phase".to_string());
+                    }
+                }
             }
             Ok(())
         }
@@ -955,6 +982,15 @@ pub fn validate_tool_result(result: &McpGatewayToolResult) -> Result<(), String>
     Ok(())
 }
 
+/// Finite negotiated-version vocabulary for current gateway diagnostics.
+/// Shared with the Server projection; legacy inbound diagnostics remain bounded.
+pub fn is_supported_diagnostic_protocol_version(version: &str) -> bool {
+    matches!(
+        version,
+        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+    )
+}
+
 fn validate_provider_diagnostics(
     diagnostics: &McpGatewayProviderDiagnostics,
 ) -> Result<(), String> {
@@ -971,13 +1007,181 @@ fn validate_provider_diagnostics(
     if diagnostics.tools_discovered && !diagnostics.protocol_initialized {
         return Err("provider diagnostics report tools before protocol initialization".to_string());
     }
+    // Keep the bounded legacy shape readable; the generation field marks
+    // the stronger lifecycle and business-success contract of new Runners.
+    if let Some(generation) = diagnostics.connection_generation {
+        use McpGatewayProviderPhase::*;
+        let p = diagnostics.process_alive;
+        let t = diagnostics.transport_connected;
+        let i = diagnostics.protocol_initialized;
+        let d = diagnostics.tools_discovered;
+        let valid = match diagnostics.phase {
+            Configured | Spawning => !p && !t && !i && !d,
+            Spawned => p && !t && !i && !d,
+            Initializing => p && t && !i && !d,
+            Initialized | Listing => p && t && i && !d,
+            Ready | Calling => p && t && i && d,
+            Failed | Retired => !t && !i && !d,
+        };
+        let generation_valid = if generation == 0 {
+            matches!(diagnostics.phase, Configured | Retired)
+                && !p
+                && diagnostics.negotiated_protocol_version.is_none()
+                && match (
+                    diagnostics.phase,
+                    diagnostics.failure_stage.as_deref(),
+                    diagnostics.error_code.as_deref(),
+                ) {
+                    (Configured | Retired, None, None) => true,
+                    // A poisoned local admission/session lock can retire an
+                    // unstarted instance; it is not a dispatched MCP failure.
+                    (Retired, Some("idle"), Some("provider_unavailable")) => true,
+                    _ => false,
+                }
+        } else {
+            diagnostics.phase != Configured
+        };
+        if !valid || !generation_valid {
+            return Err("provider diagnostics phase contradicts current facts".to_string());
+        }
+        match (
+            diagnostics.last_successful_call_unix_ms,
+            diagnostics.last_successful_call_generation,
+        ) {
+            (None, None) => {}
+            (Some(_), Some(success_generation))
+                if success_generation > 0 && success_generation <= generation => {}
+            _ => return Err("provider diagnostics success generation is invalid".to_string()),
+        }
+        // Generation-bearing snapshots describe one current connection plus
+        // an optional historical successful call, not independent field flags.
+        // A Busy response is subject to exactly the same lifecycle facts.
+        let stage = diagnostics.failure_stage.as_deref();
+        let code = diagnostics.error_code.as_deref();
+        let has_version = diagnostics.negotiated_protocol_version.is_some();
+        let current_success = diagnostics.last_successful_call_generation == Some(generation);
+        let no_failure = stage.is_none() && code.is_none();
+        let transport_failure = matches!(
+            code,
+            Some(
+                "provider_eof"
+                    | "provider_malformed_json"
+                    | "provider_message_too_large"
+                    | "provider_stdout_failed"
+                    | "provider_stdin_failed"
+                    | "provider_notification_flood"
+                    | "provider_protocol_version_unsupported"
+            )
+        );
+        let list_rejection = stage == Some("tools_list")
+            && matches!(
+                code,
+                Some("invalid_provider_tools" | "provider_pagination_limit" | "provider_rpc_error")
+            );
+        let call_rejection = stage == Some("tools_call")
+            && matches!(
+                code,
+                Some(
+                    "invalid_provider_result"
+                        | "unsupported_provider_content"
+                        | "provider_business_error"
+                        | "provider_rpc_error"
+                        | "provider_pagination_limit"
+                )
+            );
+        let joint_valid = match diagnostics.phase {
+            Configured | Spawning | Spawned | Initializing => {
+                !has_version && !current_success && no_failure
+            }
+            Initialized => has_version && (no_failure || list_rejection),
+            Listing => has_version && (no_failure || list_rejection || call_rejection),
+            Ready => has_version && (no_failure || call_rejection),
+            Calling => has_version && no_failure,
+            Failed | Retired => {
+                // A terminal event can precede projection of a valid initialize
+                // or call response. Preserve real negotiated/history facts.
+                let terminal_failure = match stage {
+                    Some("spawn") => {
+                        !has_version
+                            && !current_success
+                            && (transport_failure
+                                || matches!(
+                                    code,
+                                    Some(
+                                        "provider_stdio_unavailable"
+                                            | "provider_reader_unavailable"
+                                            | "provider_writer_unavailable"
+                                            | "provider_runtime_unavailable"
+                                    )
+                                )
+                                || (!p
+                                    && matches!(
+                                        code,
+                                        Some(
+                                            "provider_env_forbidden"
+                                                | "provider_env_missing"
+                                                | "provider_cwd_invalid"
+                                                | "provider_cwd_unavailable"
+                                                | "provider_spawn_failed"
+                                        )
+                                    )))
+                    }
+                    Some("initialize") => {
+                        !current_success
+                            && (transport_failure
+                                || (!has_version
+                                    && matches!(
+                                        code,
+                                        Some("provider_initialize_invalid" | "provider_timeout")
+                                    )))
+                    }
+                    Some("tools_list" | "tools_call") => {
+                        has_version
+                            && (transport_failure
+                                || matches!(
+                                    code,
+                                    Some(
+                                        "provider_timeout"
+                                            | "provider_cancelled"
+                                            | "provider_protocol_error"
+                                    )
+                                ))
+                    }
+                    Some("idle") => {
+                        // Local lock poison can occur before negotiation. Idle
+                        // timeout here denotes an explicit operation budget,
+                        // never expiration caused by passive silence.
+                        code == Some("provider_unavailable")
+                            || (has_version
+                                && (transport_failure || code == Some("provider_timeout")))
+                    }
+                    _ => false,
+                };
+                (!current_success || has_version)
+                    && (terminal_failure
+                        || (diagnostics.phase == Retired
+                            && (no_failure || (has_version && (list_rejection || call_rejection)))))
+            }
+        };
+        if !joint_valid {
+            return Err("provider diagnostics lifecycle facts are inconsistent".to_string());
+        }
+    } else if diagnostics.last_successful_call_generation.is_some() {
+        return Err(
+            "provider diagnostics success generation requires connection generation".to_string(),
+        );
+    }
     if let Some(version) = diagnostics.negotiated_protocol_version.as_deref() {
-        if version.is_empty()
-            || version.len() > 32
-            || !version
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'-')
-        {
+        let valid = if diagnostics.connection_generation.is_some() {
+            is_supported_diagnostic_protocol_version(version)
+        } else {
+            !version.is_empty()
+                && version.len() <= 32
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        };
+        if !valid {
             return Err("provider diagnostics protocol version is invalid".to_string());
         }
     }
@@ -1555,6 +1759,395 @@ mod tests {
     }
 
     #[test]
+    fn provider_diagnostic_phase_generation_and_status_invariants() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        let phases = [
+            (Phase::Configured, [false, false, false, false]),
+            (Phase::Spawning, [false, false, false, false]),
+            (Phase::Spawned, [true, false, false, false]),
+            (Phase::Initializing, [true, true, false, false]),
+            (Phase::Initialized, [true, true, true, false]),
+            (Phase::Listing, [true, true, true, false]),
+            (Phase::Ready, [true, true, true, true]),
+            (Phase::Calling, [true, true, true, true]),
+            (Phase::Failed, [true, false, false, false]),
+            (Phase::Retired, [false, false, false, false]),
+        ];
+        for (phase, facts) in phases {
+            for bits in 0..16 {
+                let actual = [bits & 8 != 0, bits & 4 != 0, bits & 2 != 0, bits & 1 != 0];
+                let d = McpGatewayProviderDiagnostics {
+                    phase,
+                    process_alive: actual[0],
+                    transport_connected: actual[1],
+                    protocol_initialized: actual[2],
+                    tools_discovered: actual[3],
+                    connection_generation: Some(if phase == Phase::Configured { 0 } else { 1 }),
+                    negotiated_protocol_version: (actual[2] || phase == Phase::Failed)
+                        .then(|| "2025-11-25".into()),
+                    failure_stage: (phase == Phase::Failed).then(|| "idle".into()),
+                    error_code: (phase == Phase::Failed).then(|| "provider_eof".into()),
+                    ..Default::default()
+                };
+                let valid = actual == facts
+                    || (matches!(phase, Phase::Failed | Phase::Retired)
+                        && !actual[1]
+                        && !actual[2]
+                        && !actual[3]);
+                assert_eq!(
+                    validate_provider_diagnostics(&d).is_ok(),
+                    valid,
+                    "{phase:?}: {actual:?}"
+                );
+                if valid {
+                    for state in [
+                        State::NeverStarted,
+                        State::Healthy,
+                        State::Busy,
+                        State::ConnectionRetired,
+                    ] {
+                        let expected = state == State::Busy
+                            || (state == State::NeverStarted && phase == Phase::Configured)
+                            || (state == State::Healthy
+                                && matches!(phase, Phase::Initialized | Phase::Ready))
+                            || (state == State::ConnectionRetired
+                                && matches!(phase, Phase::Failed | Phase::Retired));
+                        let response = McpGatewayResponse::success(
+                            McpGatewayResponsePayload::ProviderStatus {
+                                state,
+                                diagnostics: Some(d.clone()),
+                            },
+                        );
+                        assert_eq!(
+                            validate_response(&response).is_ok(),
+                            expected,
+                            "{phase:?}: {state:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut d = McpGatewayProviderDiagnostics {
+            connection_generation: Some(2),
+            phase: Phase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            negotiated_protocol_version: Some("2025-11-25".into()),
+            last_successful_call_unix_ms: Some(123),
+            last_successful_call_generation: Some(1),
+            ..Default::default()
+        };
+        assert!(validate_provider_diagnostics(&d).is_ok());
+        d.last_successful_call_generation = Some(3);
+        assert!(validate_provider_diagnostics(&d).is_err());
+        d.last_successful_call_generation = None;
+        assert!(validate_provider_diagnostics(&d).is_err());
+        d.connection_generation = None; // bounded legacy data remains decodable
+        d.tools_discovered = false;
+        assert!(validate_provider_diagnostics(&d).is_ok());
+    }
+
+    #[test]
+    fn r4_zero_generation_failure_fact_matrix() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        for (phase, state) in [
+            (Phase::Configured, State::NeverStarted),
+            (Phase::Retired, State::ConnectionRetired),
+        ] {
+            for stage in [
+                None,
+                Some("spawn"),
+                Some("initialize"),
+                Some("tools_list"),
+                Some("tools_call"),
+                Some("idle"),
+            ] {
+                for code in [
+                    None,
+                    Some("provider_unavailable"),
+                    Some("provider_timeout"),
+                    Some("provider_eof"),
+                ] {
+                    let d = McpGatewayProviderDiagnostics {
+                        phase,
+                        connection_generation: Some(0),
+                        failure_stage: stage.map(str::to_owned),
+                        error_code: code.map(str::to_owned),
+                        ..Default::default()
+                    };
+                    let expected = (stage.is_none() && code.is_none())
+                        || (phase == Phase::Retired
+                            && stage == Some("idle")
+                            && code == Some("provider_unavailable"));
+                    assert_eq!(
+                        validate_response(&McpGatewayResponse::success(
+                            McpGatewayResponsePayload::ProviderStatus {
+                                state,
+                                diagnostics: Some(d)
+                            },
+                        ))
+                        .is_ok(),
+                        expected,
+                        "{phase:?} {stage:?} {code:?}"
+                    );
+                }
+            }
+        }
+        // No new restrictions on bounded legacy snapshots without a generation.
+        let legacy = McpGatewayProviderDiagnostics {
+            phase: Phase::Retired,
+            failure_stage: Some("tools_call".into()),
+            error_code: Some("provider_timeout".into()),
+            ..Default::default()
+        };
+        assert!(validate_provider_diagnostics(&legacy).is_ok());
+    }
+
+    #[test]
+    fn r6_generation_bearing_joint_fact_matrix() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        // Independent table oracle: columns are phase masks for
+        // (no version, no current success), (version, no current success),
+        // (version, current success). No version + current success is
+        // never reachable. Each row lists the observed failure class.
+        const CONFIG: u16 = 1 << 0;
+        const SPAWNING: u16 = 1 << 1;
+        const SPAWNED: u16 = 1 << 2;
+        const INITIALIZING: u16 = 1 << 3;
+        const INITIALIZED: u16 = 1 << 4;
+        const LISTING: u16 = 1 << 5;
+        const READY: u16 = 1 << 6;
+        const CALLING: u16 = 1 << 7;
+        const FAILED: u16 = 1 << 8;
+        const RETIRED: u16 = 1 << 9;
+        const START: u16 = SPAWNING | SPAWNED | INITIALIZING;
+        const ACTIVE: u16 = INITIALIZED | LISTING | READY | CALLING;
+        const TERMINAL: u16 = FAILED | RETIRED;
+        const LIST_HISTORY: u16 = INITIALIZED | LISTING | RETIRED;
+        const CALL_HISTORY: u16 = LISTING | READY | RETIRED;
+        let phases = [
+            (Phase::Configured, CONFIG, [false; 4]),
+            (Phase::Spawning, SPAWNING, [false; 4]),
+            (Phase::Spawned, SPAWNED, [true, false, false, false]),
+            (
+                Phase::Initializing,
+                INITIALIZING,
+                [true, true, false, false],
+            ),
+            (Phase::Initialized, INITIALIZED, [true, true, true, false]),
+            (Phase::Listing, LISTING, [true, true, true, false]),
+            (Phase::Ready, READY, [true; 4]),
+            (Phase::Calling, CALLING, [true; 4]),
+            (Phase::Failed, FAILED, [true, false, false, false]),
+            (Phase::Failed, FAILED, [false; 4]),
+            (Phase::Retired, RETIRED, [true, false, false, false]),
+            (Phase::Retired, RETIRED, [false; 4]),
+        ];
+        let mut rows = vec![
+            (
+                None,
+                None,
+                [START | RETIRED, ACTIVE | RETIRED, ACTIVE | RETIRED],
+                false,
+            ),
+            (
+                Some("idle"),
+                Some("provider_unavailable"),
+                [TERMINAL; 3],
+                false,
+            ),
+        ];
+        // Pre-child errors cannot have a process, even after retirement.
+        for code in [
+            "provider_env_forbidden",
+            "provider_env_missing",
+            "provider_cwd_invalid",
+            "provider_cwd_unavailable",
+            "provider_spawn_failed",
+        ] {
+            rows.push((Some("spawn"), Some(code), [TERMINAL, 0, 0], true));
+        }
+        for code in [
+            "provider_stdio_unavailable",
+            "provider_reader_unavailable",
+            "provider_writer_unavailable",
+            "provider_runtime_unavailable",
+        ] {
+            rows.push((Some("spawn"), Some(code), [TERMINAL, 0, 0], false));
+        }
+        for code in [
+            "provider_eof",
+            "provider_malformed_json",
+            "provider_message_too_large",
+            "provider_stdout_failed",
+            "provider_stdin_failed",
+            "provider_notification_flood",
+            "provider_protocol_version_unsupported",
+        ] {
+            rows.push((Some("spawn"), Some(code), [TERMINAL, 0, 0], false));
+            rows.push((
+                Some("initialize"),
+                Some(code),
+                [TERMINAL, TERMINAL, 0],
+                false,
+            ));
+            for stage in ["tools_list", "tools_call", "idle"] {
+                rows.push((Some(stage), Some(code), [0, TERMINAL, TERMINAL], false));
+            }
+        }
+        for code in ["provider_initialize_invalid", "provider_timeout"] {
+            rows.push((Some("initialize"), Some(code), [TERMINAL, 0, 0], false));
+        }
+        for code in [
+            "provider_timeout",
+            "provider_cancelled",
+            "provider_protocol_error",
+        ] {
+            for stage in ["tools_list", "tools_call"] {
+                rows.push((Some(stage), Some(code), [0, TERMINAL, TERMINAL], false));
+            }
+        }
+        rows.push((
+            Some("idle"),
+            Some("provider_timeout"),
+            [0, TERMINAL, TERMINAL],
+            false,
+        ));
+        for code in [
+            "invalid_provider_tools",
+            "provider_rpc_error",
+            "provider_pagination_limit",
+        ] {
+            rows.push((
+                Some("tools_list"),
+                Some(code),
+                [0, LIST_HISTORY, LIST_HISTORY],
+                false,
+            ));
+        }
+        for code in [
+            "invalid_provider_result",
+            "unsupported_provider_content",
+            "provider_business_error",
+            "provider_rpc_error",
+            "provider_pagination_limit",
+        ] {
+            rows.push((
+                Some("tools_call"),
+                Some(code),
+                [0, CALL_HISTORY, CALL_HISTORY],
+                false,
+            ));
+        }
+        let mut codes = vec![None, Some("unknown_reason")];
+        for (_, code, _, _) in &rows {
+            if !codes.contains(code) {
+                codes.push(*code);
+            }
+        }
+        let mut observations = 0;
+        let mut accepts = 0;
+        for (phase, phase_bit, facts) in phases {
+            for generation in [0, 1, 2] {
+                for version in [None, Some("2025-11-25")] {
+                    for (success_time, success_generation) in [
+                        (None, None),
+                        (Some(123), Some(1)),
+                        (Some(123), Some(2)),
+                        (Some(123), Some(3)),
+                        (Some(123), Some(0)),
+                        (Some(123), None),
+                        (None, Some(1)),
+                    ] {
+                        for stage in [
+                            None,
+                            Some("spawn"),
+                            Some("initialize"),
+                            Some("tools_list"),
+                            Some("tools_call"),
+                            Some("idle"),
+                            Some("unknown_stage"),
+                        ] {
+                            for code in codes.iter().copied() {
+                                let valid_history = match (success_time, success_generation) {
+                                    (None, None) => true,
+                                    (Some(_), Some(sg)) => (1..=generation).contains(&sg),
+                                    _ => false,
+                                };
+                                let current = success_generation == Some(generation);
+                                let expected = valid_history
+                                    && if generation == 0 {
+                                        !facts[0]
+                                            && version.is_none()
+                                            && ((phase == Phase::Configured
+                                                && stage.is_none()
+                                                && code.is_none())
+                                                || (phase == Phase::Retired
+                                                    && ((stage.is_none() && code.is_none())
+                                                        || (stage == Some("idle")
+                                                            && code
+                                                                == Some("provider_unavailable")))))
+                                    } else if version.is_none() && current {
+                                        false
+                                    } else {
+                                        let column = if version.is_none() {
+                                            0
+                                        } else if current {
+                                            2
+                                        } else {
+                                            1
+                                        };
+                                        rows.iter().any(
+                                            |(allowed_stage, allowed_code, masks, pre_child)| {
+                                                *allowed_stage == stage
+                                                    && *allowed_code == code
+                                                    && masks[column] & phase_bit != 0
+                                                    && (!pre_child || !facts[0])
+                                            },
+                                        )
+                                    };
+                                let diag = McpGatewayProviderDiagnostics {
+                                    phase,
+                                    process_alive: facts[0],
+                                    transport_connected: facts[1],
+                                    protocol_initialized: facts[2],
+                                    tools_discovered: facts[3],
+                                    connection_generation: Some(generation),
+                                    last_successful_call_unix_ms: success_time,
+                                    last_successful_call_generation: success_generation,
+                                    negotiated_protocol_version: version.map(str::to_owned),
+                                    failure_stage: stage.map(str::to_owned),
+                                    error_code: code.map(str::to_owned),
+                                    ..Default::default()
+                                };
+                                let response = McpGatewayResponse::success(
+                                    McpGatewayResponsePayload::ProviderStatus {
+                                        state: State::Busy,
+                                        diagnostics: Some(diag),
+                                    },
+                                );
+                                assert_eq!(
+                                    validate_response(&response).is_ok(), expected,
+                                    "{phase:?} {facts:?} g={generation} sg={success_generation:?} time={success_time:?} version={version:?} stage={stage:?} code={code:?}"
+                                );
+                                observations += 1;
+                                accepts += usize::from(expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("R6 joint matrix: {observations} observations; {accepts} accepts");
+        assert!(observations > 50_000 && accepts > 0);
+    }
+
+    #[test]
     fn provider_diagnostics_discard_bounded_legacy_stderr() {
         let diagnostics = McpGatewayProviderDiagnostics {
             phase: McpGatewayProviderPhase::Ready,
@@ -1564,6 +2157,8 @@ mod tests {
             tools_discovered: true,
             negotiated_protocol_version: Some("2025-11-25".to_string()),
             last_successful_call_unix_ms: Some(1_796_700_000_000),
+            connection_generation: Some(1),
+            last_successful_call_generation: Some(1),
             failure_stage: None,
             error_code: None,
             stderr_tail: Some("provider started\nready".to_string()),

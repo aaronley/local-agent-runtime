@@ -1,0 +1,3 @@
+# E04 archived evidence is SHA-256 anchored; preserve original bytes and terminal blank lines.
+evidence/E04/** -text whitespace=cr-at-eol,-blank-at-eof
+E04-result.md whitespace=-blank-at-eof

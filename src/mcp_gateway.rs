@@ -325,15 +325,33 @@ async fn status(
 /// arbitrary identifiers received from an older or incompatible Runner.
 fn model_provider_diagnostics(mut diagnostics: McpGatewayProviderDiagnostics) -> Value {
     diagnostics.stderr_tail = None;
-    diagnostics.negotiated_protocol_version =
-        diagnostics.negotiated_protocol_version.filter(|version| {
-            matches!(
-                version.as_str(),
-                "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-            )
-        });
+    // Legacy success timestamps may include business errors; never present
+    // them as confirmed successes. Legacy Ready without discovery is not Ready.
+    if diagnostics.connection_generation.is_none() {
+        diagnostics.last_successful_call_unix_ms = None;
+        diagnostics.last_successful_call_generation = None;
+        if matches!(
+            diagnostics.phase,
+            webcodex_core::mcp_gateway::McpGatewayProviderPhase::Ready
+        ) && !diagnostics.tools_discovered
+        {
+            use webcodex_core::mcp_gateway::McpGatewayProviderPhase as Phase;
+            diagnostics.phase = if diagnostics.protocol_initialized {
+                Phase::Initialized
+            } else if diagnostics.transport_connected {
+                Phase::Initializing
+            } else if diagnostics.process_alive {
+                Phase::Spawned
+            } else {
+                Phase::Retired
+            };
+        }
+    }
+    diagnostics.negotiated_protocol_version = diagnostics
+        .negotiated_protocol_version
+        .filter(|version| is_supported_diagnostic_protocol_version(version));
     diagnostics.failure_stage = diagnostics.failure_stage.map(|stage| match stage.as_str() {
-        "initialize" | "spawn" | "transport" | "tools_list" | "tools_call" => stage,
+        "initialize" | "spawn" | "transport" | "tools_list" | "tools_call" | "idle" => stage,
         _ => "unknown".to_string(),
     });
     diagnostics.error_code = diagnostics
@@ -349,6 +367,7 @@ fn safe_bridge_error_code(code: &str) -> &str {
         "invalid_provider_result"
         | "invalid_provider_tools"
         | "provider_busy"
+        | "provider_business_error"
         | "provider_cancelled"
         | "provider_cwd_invalid"
         | "provider_cwd_unavailable"
@@ -1066,6 +1085,107 @@ mod tests {
             serde_json::to_value(sanitize_bridge_error(business.clone())).unwrap(),
             serde_json::to_value(business).unwrap()
         );
+    }
+
+    #[test]
+    fn provider_diagnostics_keep_current_and_historical_generations_distinct() {
+        use webcodex_core::mcp_gateway::McpGatewayProviderPhase as Phase;
+        let mut diagnostic = McpGatewayProviderDiagnostics {
+            phase: Phase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            connection_generation: Some(2),
+            last_successful_call_unix_ms: Some(123),
+            last_successful_call_generation: Some(1),
+            failure_stage: Some("tools_call".into()),
+            error_code: Some("provider_business_error".into()),
+            ..Default::default()
+        };
+        let current = model_provider_diagnostics(diagnostic.clone());
+        assert_eq!(current["connection_generation"], 2);
+        assert_eq!(current["last_successful_call_generation"], 1);
+        assert_eq!(current["error_code"], "provider_business_error");
+        diagnostic.connection_generation = None;
+        diagnostic.tools_discovered = false;
+        let legacy = model_provider_diagnostics(diagnostic);
+        assert_eq!(legacy["phase"], "initialized");
+        assert!(legacy.get("last_successful_call_unix_ms").is_none());
+        assert!(legacy.get("last_successful_call_generation").is_none());
+    }
+
+    #[test]
+    fn negotiated_diagnostic_version_survives_validation_and_projection() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        let request = McpGatewayRequest::ProviderStatus {
+            provider_id: "fake".into(),
+            provider_instance_id: "synthetic".into(),
+            include_diagnostics: true,
+        };
+        let mut diagnostic = McpGatewayProviderDiagnostics {
+            phase: Phase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            connection_generation: Some(1),
+            last_successful_call_generation: Some(1),
+            last_successful_call_unix_ms: Some(123),
+            ..Default::default()
+        };
+        let response = |state, diagnostic: &McpGatewayProviderDiagnostics| {
+            McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                state,
+                diagnostics: Some(diagnostic.clone()),
+            })
+        };
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            diagnostic.negotiated_protocol_version = Some(version.into());
+            let accepted = response(State::Healthy, &diagnostic);
+            validate_response_for_request(&request, &accepted).unwrap();
+            let (state, diagnostics) = response_provider_status(accepted).unwrap();
+            assert_eq!(state, State::Healthy);
+            let public = model_provider_diagnostics(diagnostics.unwrap());
+            assert_eq!(public["phase"], "ready");
+            assert_eq!(public["negotiated_protocol_version"], version);
+        }
+        for version in ["9999-11-11", "---", "2026-07-28"] {
+            diagnostic.negotiated_protocol_version = Some(version.into());
+            assert!(validate_response_for_request(
+                &request,
+                &response(State::Healthy, &diagnostic)
+            )
+            .is_err());
+            let mut listing = diagnostic.clone();
+            listing.phase = Phase::Listing;
+            listing.tools_discovered = false;
+            assert!(
+                validate_response_for_request(&request, &response(State::Busy, &listing)).is_err()
+            );
+            let mut retired = diagnostic.clone();
+            retired.phase = Phase::Retired;
+            retired.process_alive = false;
+            retired.transport_connected = false;
+            retired.protocol_initialized = false;
+            retired.tools_discovered = false;
+            assert!(validate_response_for_request(
+                &request,
+                &response(State::ConnectionRetired, &retired)
+            )
+            .is_err());
+        }
+        // Preserve the old bounded wire contract and filter unknown legacy values.
+        diagnostic.connection_generation = None;
+        diagnostic.last_successful_call_generation = None;
+        diagnostic.negotiated_protocol_version = Some("9999-11-11".into());
+        let legacy = response(State::Healthy, &diagnostic);
+        validate_response_for_request(&request, &legacy).unwrap();
+        let (_, diagnostics) = response_provider_status(legacy).unwrap();
+        let public = model_provider_diagnostics(diagnostics.unwrap());
+        assert!(public.get("negotiated_protocol_version").is_none());
+        assert!(public.get("last_successful_call_unix_ms").is_none());
     }
 
     #[test]

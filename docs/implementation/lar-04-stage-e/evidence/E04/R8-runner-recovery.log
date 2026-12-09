@@ -1,0 +1,138 @@
+E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\webcodex_runner-ea9bf1ccf512e0da.exe mcp_gateway --test-threads=1 --nocapture
+
+running 89 tests
+test tests::registration::mcp_gateway_register_request_projects_bounded_provider_inventory_without_local_launch_details ... ok
+test tests::runner_config::runner_config_accepts_static_literal_mcp_gateway_provider ... ok
+test tests::runner_config::runner_config_mcp_gateway_provider_timeout_defaults_to_gateway_timeout ... ok
+test tests::runner_config::runner_config_rejects_unsafe_or_ambiguous_mcp_gateway_identity ... ok
+test webcodex_runner::config::mcp_gateway_config_tests::mcp_gateway_description_limit_has_bounded_operator_override ... ok
+test webcodex_runner::config::mcp_gateway_config_tests::mcp_gateway_execution_context_accepts_explicit_cwd_and_env_mapping ... ok
+test webcodex_runner::config::mcp_gateway_config_tests::mcp_gateway_execution_context_rejects_invalid_cwd_and_env_bounds ... ok
+test webcodex_runner::config::mcp_gateway_config_tests::mcp_gateway_execution_context_rejects_sensitive_and_platform_duplicate_names ... ok
+test webcodex_runner::mcp_gateway::tests::concurrent_provider_call_waits_for_existing_connection ... ok
+test webcodex_runner::mcp_gateway::tests::config_candidate_adds_and_removes_provider_identities_atomically ... ok
+test webcodex_runner::mcp_gateway::tests::config_candidate_does_not_wait_for_busy_retired_provider ... ok
+test webcodex_runner::mcp_gateway::tests::config_candidate_preserves_unchanged_provider_identity_and_connection ... ok
+test webcodex_runner::mcp_gateway::tests::config_candidate_replaces_changed_provider_without_retargeting_old_identity ... ok
+test webcodex_runner::mcp_gateway::tests::correlated_invalid_result_does_not_retire_provider_instance ... ok
+test webcodex_runner::mcp_gateway::tests::correlated_jsonrpc_error_has_unknown_effect_without_retry ... ok
+test webcodex_runner::mcp_gateway::tests::crash_is_outcome_unknown_but_later_request_reconnects_without_replay ... ok
+test webcodex_runner::mcp_gateway::tests::description_limit_reload_is_operator_owned_and_preserves_provider_identity ... ok
+test webcodex_runner::mcp_gateway::tests::diagnostics_busy_snapshot_preserves_first_terminal_signal_and_generation ... ok
+test webcodex_runner::mcp_gateway::tests::diagnostics_discovery_failures_are_not_ready_even_after_prior_success ... ok
+test webcodex_runner::mcp_gateway::tests::diagnostics_idle_fault_is_passive_and_next_generation_retains_history ... ok
+test webcodex_runner::mcp_gateway::tests::diagnostics_only_valid_non_error_business_results_update_success ... ok
+test webcodex_runner::mcp_gateway::tests::diagnostics_rejected_results_exit_calling_without_success ... ok
+test webcodex_runner::mcp_gateway::tests::embedded_text_and_blob_resources_are_preserved_and_capability_gated ... ok
+test webcodex_runner::mcp_gateway::tests::image_only_result_succeeds_with_standard_wire_fields ... ok
+test webcodex_runner::mcp_gateway::tests::image_result_crosses_expanded_provider_wire_bound_and_reuses_connection ... ok
+test webcodex_runner::mcp_gateway::tests::image_result_preserves_provider_is_error_semantics ... ok
+test webcodex_runner::mcp_gateway::tests::independent_e04_rejects_impossible_generation_shapes ... ok
+test webcodex_runner::mcp_gateway::tests::independent_e04_terminal_stage_survives_successful_phase_transition ... ok
+test webcodex_runner::mcp_gateway::tests::initialization_failure_is_not_tool_dispatch_and_later_requests_retry_spawn ... ok
+test webcodex_runner::mcp_gateway::tests::large_tool_result_crosses_local_mcp_bridge_below_result_and_message_bounds ... ok
+test webcodex_runner::mcp_gateway::tests::long_provider_description_is_listed_and_oversize_names_the_tool ... ok
+test webcodex_runner::mcp_gateway::tests::malformed_and_oversized_images_fail_as_invalid_results_without_hidden_retry ... ok
+test webcodex_runner::mcp_gateway::tests::malformed_and_oversized_resource_links_fail_without_hidden_retry ... ok
+test webcodex_runner::mcp_gateway::tests::malformed_unknown_and_duplicate_responses_fail_closed ... ok
+test webcodex_runner::mcp_gateway::tests::missing_mapped_source_fails_before_provider_spawn ... ok
+test webcodex_runner::mcp_gateway::tests::mixed_text_image_resource_link_result_preserves_order_and_metadata ... ok
+test webcodex_runner::mcp_gateway::tests::old_server_request_never_returns_resource_link_variant_after_dispatch ... ok
+test webcodex_runner::mcp_gateway::tests::persistent_provider_initializes_once_and_serves_repeated_calls ... ok
+test webcodex_runner::mcp_gateway::tests::protocol_version_compatibility_matrix_accepts_legacy_and_rejects_unknown ... ok
+test webcodex_runner::mcp_gateway::tests::provider_admission_timeout_preserves_connection_and_does_not_dispatch ... ok
+test webcodex_runner::mcp_gateway::tests::provider_callback_is_rejected_without_terminating_original_tool_call ... ok
+test webcodex_runner::mcp_gateway::tests::provider_diagnostics_report_negotiated_protocol_without_stderr ... ok
+test webcodex_runner::mcp_gateway::tests::provider_effect_is_fenced_when_replaced_or_stopped_during_schema_preflight ... ok
+test webcodex_runner::mcp_gateway::tests::provider_execution_context_is_explicit_cleared_and_private ... ok
+test webcodex_runner::mcp_gateway::tests::provider_failure_stage_distinguishes_context_not_error_code ... ok
+test webcodex_runner::mcp_gateway::tests::provider_idle_ping_with_numeric_and_string_ids_is_answered ... ok
+test webcodex_runner::mcp_gateway::tests::provider_notification_flood_is_bounded_and_reconnects_on_next_request ... ok
+test webcodex_runner::mcp_gateway::tests::provider_notifications_are_consumed_without_retiring_the_session ... ok
+test webcodex_runner::mcp_gateway::tests::provider_ping_during_initialize_does_not_block_handshake ... ok
+test webcodex_runner::mcp_gateway::tests::provider_ping_during_tool_execution_does_not_complete_or_replay_call ... ok
+test webcodex_runner::mcp_gateway::tests::provider_request_id_rejects_unbounded_or_non_integer_ids ... ok
+test webcodex_runner::mcp_gateway::tests::provider_status_is_passive_and_tracks_connection_lifecycle ... ok
+test webcodex_runner::mcp_gateway::tests::provider_status_reaps_an_exited_connection_without_restarting_it ... ok
+test webcodex_runner::mcp_gateway::tests::provider_status_reports_busy_without_waiting_or_starting_work ... ok
+test webcodex_runner::mcp_gateway::tests::provider_stderr_drain_retains_only_counts ... ok
+test webcodex_runner::mcp_gateway::tests::provider_timeout_override_and_default_fallback_are_enforced ... ok
+test webcodex_runner::mcp_gateway::tests::queued_provider_call_does_not_dispatch_after_replacement_or_stop ... ok
+R2 matrix initialize/eof: initialize/provider_eof, NotStarted, passive counts [1, 1, 0, 0]
+R2 matrix initialize/timeout: initialize/provider_timeout, NotStarted, passive counts [1, 1, 0, 0]
+R2 matrix initialize/malformed: initialize/provider_malformed_json, NotStarted, passive counts [1, 1, 0, 0]
+R2 matrix list/eof: tools_list/provider_eof, OutcomeUnknown, passive counts [1, 1, 1, 0]
+R2 matrix list/timeout: tools_list/provider_timeout, OutcomeUnknown, passive counts [1, 1, 1, 0]
+R2 matrix list/malformed: tools_list/provider_malformed_json, OutcomeUnknown, passive counts [1, 1, 1, 0]
+R2 matrix call/eof: tools_call/provider_eof, OutcomeUnknown, passive counts [1, 1, 2, 2]
+R2 matrix call/timeout: tools_call/provider_timeout, OutcomeUnknown, passive counts [1, 1, 2, 2]
+R2 matrix call/malformed: tools_call/provider_malformed_json, OutcomeUnknown, passive counts [1, 1, 2, 2]
+test webcodex_runner::mcp_gateway::tests::r2_actual_transport_failure_matrix_and_busy_snapshots ... ok
+test webcodex_runner::mcp_gateway::tests::r2_cleanup_unconfirmed_exit_preserves_last_observed_process_fact ... ok
+test webcodex_runner::mcp_gateway::tests::r2_exit_after_initialize_before_list_is_passively_detected ... ok
+test webcodex_runner::mcp_gateway::tests::r2_initialize_missing_server_info_is_rejected ... ok
+test webcodex_runner::mcp_gateway::tests::r2_missing_executable_and_invalid_executable_fail_before_dispatch ... ok
+test webcodex_runner::mcp_gateway::tests::r2_replaced_instance_does_not_inherit_history_or_accept_old_requests ... ok
+test webcodex_runner::mcp_gateway::tests::r3_core_rejects_impossible_zero_generation_call_failure ... ok
+test webcodex_runner::mcp_gateway::tests::r3_local_retirement_and_zero_generation_are_coherent ... ok
+R3 queued r3_queued_list_eof: response=Completed, stage=Some("tools_list"), code=Some("provider_eof"), elapsed_ms=5
+R3 queued r3_queued_list_malformed: response=Completed, stage=Some("tools_list"), code=Some("provider_malformed_json"), elapsed_ms=6
+R3 queued r3_queued_call_eof: response=Completed, stage=Some("tools_call"), code=Some("provider_eof"), elapsed_ms=5
+R3 queued r3_queued_call_malformed: response=Completed, stage=Some("tools_call"), code=Some("provider_malformed_json"), elapsed_ms=4
+test webcodex_runner::mcp_gateway::tests::r3_queued_valid_response_cannot_erase_terminal_stage ... ok
+R3 history bad_result: OutcomeUnknown Some("unsupported_provider_content")
+R3 history unknown_content_result: OutcomeUnknown Some("invalid_provider_result")
+R3 history oversized_result: OutcomeUnknown Some("invalid_provider_result")
+R3 history rpc_error: OutcomeUnknown Some("provider_rpc_error")
+R3 history invalid_image_base64: OutcomeUnknown Some("invalid_provider_result")
+R3 history missing_image_data: OutcomeUnknown Some("invalid_provider_result")
+R3 history missing_image_mime: OutcomeUnknown Some("invalid_provider_result")
+R3 history invalid_image_mime: OutcomeUnknown Some("invalid_provider_result")
+R3 history mismatched_image_mime: OutcomeUnknown Some("invalid_provider_result")
+R3 history oversized_image: OutcomeUnknown Some("invalid_provider_result")
+R3 history missing_resource_link_uri: OutcomeUnknown Some("invalid_provider_result")
+R3 history invalid_resource_link_metadata: OutcomeUnknown Some("invalid_provider_result")
+R3 history oversized_resource_link: OutcomeUnknown Some("invalid_provider_result")
+R3 history resource_link_result: OutcomeUnknown Some("unsupported_provider_content")
+R3 history embedded_resource: OutcomeUnknown Some("unsupported_provider_content")
+test webcodex_runner::mcp_gateway::tests::r3_related_invalid_results_preserve_existing_success_history ... ok
+R4 startup worker 2, remote_first=false: Some("spawn") Some("provider_writer_unavailable")
+test webcodex_runner::mcp_gateway::tests::r3_spawn_cleanup_eof_cannot_replace_known_local_setup_failure ... ok
+test webcodex_runner::mcp_gateway::tests::r3_status_does_not_send_client_ping ... ok
+test webcodex_runner::mcp_gateway::tests::r4_child_probe_failure_is_not_exit_and_preserves_first_event ... ok
+R4 idle silence: elapsed_ms=5041, timeout_ms=5000, status_reads=101, implicit_ping=0
+test webcodex_runner::mcp_gateway::tests::r4_idle_silence_does_not_manufacture_timeout_or_protocol_traffic ... ok
+test webcodex_runner::mcp_gateway::tests::r4_initialize_timeout_is_not_cleanup_eof ... ok
+R4 startup worker 1, remote_first=false: Some("spawn") Some("provider_reader_unavailable")
+R4 startup worker 3, remote_first=false: Some("spawn") Some("provider_reader_unavailable")
+R4 startup worker 2, remote_first=true: Some("spawn") Some("provider_eof")
+test webcodex_runner::mcp_gateway::tests::r4_other_worker_failures_and_true_remote_first_are_preserved ... ok
+
+thread 'webcodex_runner::mcp_gateway::tests::r4_poisoned_unstarted_session_is_local_retirement_not_remote_failure' (30360) panicked at crates\webcodex-runner\src\webcodex_runner\mcp_gateway_tests.rs:2113:9:
+intentional fixture session poison
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test webcodex_runner::mcp_gateway::tests::r4_poisoned_unstarted_session_is_local_retirement_not_remote_failure ... ok
+R6 MissingStdin: spawn/provider_stdio_unavailable, counts=[0, 0, 0, 0], old history preserved
+R6 MissingStdout: spawn/provider_stdio_unavailable, counts=[0, 0, 0, 0], old history preserved
+R6 MissingStderr: spawn/provider_stdio_unavailable, counts=[0, 0, 0, 0], old history preserved
+R6 RuntimeBuild: spawn/provider_runtime_unavailable, counts=[0, 0, 0, 0], old history preserved
+R6 MissingPeerInfo: initialize/provider_initialize_invalid, counts=[1, 1, 0, 0], old history preserved
+test webcodex_runner::mcp_gateway::tests::r6_rare_setup_early_returns_preserve_first_cause_and_old_history ... ok
+test webcodex_runner::mcp_gateway::tests::r6_spawn_terminal_event_fences_initialize_before_send ... ok
+test webcodex_runner::mcp_gateway::tests::reconnect_revalidates_schema_before_effectful_dispatch ... ok
+test webcodex_runner::mcp_gateway::tests::resource_link_result_succeeds_with_standard_wire_fields ... ok
+test webcodex_runner::mcp_gateway::tests::schema_change_blocks_effectful_call_without_retiring_provider ... ok
+test webcodex_runner::mcp_gateway::tests::sensitive_runner_env_mapping_is_blocked_before_provider_spawn ... ok
+test webcodex_runner::mcp_gateway::tests::stale_provider_instance_fails_without_starting_child ... ok
+test webcodex_runner::mcp_gateway::tests::timeout_and_invalid_untrusted_outputs_are_bounded ... ok
+test webcodex_runner::mcp_gateway::tests::tool_catalog_keeps_per_tool_nodes_total_bytes_and_envelope_depth_limits ... ok
+test webcodex_runner::mcp_gateway::tests::tool_catalog_node_budget_is_applied_per_tool ... ok
+test webcodex_runner::mcp_gateway::tests::tools_call_sends_only_gateway_owned_name_and_arguments ... ok
+test webcodex_runner::mcp_gateway::tests::tools_list_pagination_is_followed_and_bounded ... ok
+test webcodex_runner::mcp_gateway::tests::transient_initialization_failure_recovers_on_next_explicit_request ... ok
+test webcodex_runner::mcp_gateway::tests::unavailable_provider_cwd_fails_before_provider_spawn ... ok
+test webcodex_runner::mcp_gateway::tests::unsolicited_window_allows_long_lived_idle_ping_but_still_rejects_bursts ... ok
+
+test result: ok. 89 passed; 0 failed; 0 ignored; 0 measured; 1049 filtered out; finished in 134.14s
+
+exit=0

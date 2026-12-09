@@ -1,0 +1,15 @@
+HEAD=c0fa341ed6f0936f4f980d7aee9afff1a9e21bd6 STAGED=0
+docs/implementation/lar-04-stage-e/evidence/E04/R6-candidate-sha256.txt verified=19
+docs/implementation/lar-04-stage-e/manifest.md verified=18
+1f55ca9e0e52353023afa6a01065f27a9429df31ddb8fe3dbd406bad7f98f144 docs/implementation/lar-04-stage-e/evidence/E04/R6-candidate-sha256.txt
+d0fa6b290729a6ce1b22115372c83f604f814d6c919014e4f2fae7e386eb45f3 docs/implementation/lar-04-stage-e/E04-R6-result.md
+git diff --check exit=0
+f19981e4bd5d4129131f0a33fe365e6e6c98394a3dd60d514a69bdab5bf44ce0 R7-artifact-identity.log
+01f254bb4735a00cb277bd623162e6851485b4a9dec64ebf88cb110ac8fcf6b6 R7-coding-agent.log
+646ec76b0d29501b6514b2d422915221f7af8aebfe1f610b829cccc8f7a4d651 R7-core-probe.log
+6e6dd7b207d322f2c01688593c30e3d81e2bbdef9633c3390acd6af693622a09 R7-core-probe.rs
+db1615a4d4cc6f0f3227de7e60390a5cc9e8e17b88b6b84710fa2dc38fd029fd R7-format.log
+6eacece6f339c1a49b1117dab3175b4405e28abf43067c8fa848993ab91158de R7-history-identity.log
+fbcd8f9320fd4c93847467153d4f132c2bb0d3672ca472b30e450aedea83d529 R7-plugin.log
+469350cf9a2e94e99d5be352403af72b0b380566009e1c51fb9a5294067ca643 R7-regression.log
+dd3dce1ac24248dda570b618231a82aed248a5f5c7868c4e0f71ef0daeabbb70 R7-trace.log
