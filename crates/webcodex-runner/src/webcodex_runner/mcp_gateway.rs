@@ -176,6 +176,16 @@ impl ProviderFailure {
         error
     }
 
+    fn effect_outcome(mut error: Self) -> Self {
+        // The provider exchange may be correlated even when its result is
+        // unusable. Do not imply the effect is known; preserve connection
+        // retirement independently of this public execution state.
+        if error.dispatch_state == McpGatewayDispatchState::Completed {
+            error.dispatch_state = McpGatewayDispatchState::OutcomeUnknown;
+        }
+        error
+    }
+
     fn rpc_error() -> Self {
         Self {
             code: "provider_rpc_error",
@@ -375,13 +385,15 @@ impl McpGatewayManager {
                             return Err(ProviderFailure::not_started("provider_timeout"));
                         }
                         self.commit_provider_dispatch(&provider)?;
-                        connection.tools_call(
-                            &name,
-                            arguments,
-                            remaining,
-                            allow_resource_links,
-                            allow_embedded_resources,
-                        )
+                        connection
+                            .tools_call(
+                                &name,
+                                arguments,
+                                remaining,
+                                allow_resource_links,
+                                allow_embedded_resources,
+                            )
+                            .map_err(ProviderFailure::effect_outcome)
                     },
                 ) {
                     Ok(result) => {

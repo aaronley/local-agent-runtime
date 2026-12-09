@@ -184,11 +184,105 @@ async fn validated_tool_result_observes_exact_requests_before_delivery_once() {
 }
 
 #[tokio::test]
+async fn mixed_envelopes_finish_mcp_waiter_once_without_redispatch() {
+    use webcodex_core::coding_agent::{CodingAgentDispatchState, CodingAgentResponse};
+    use webcodex_core::plugin::{PluginDispatchState, PluginGatewayResponse};
+    let observer = Arc::new(Observer::default());
+    let registry = RunnerRegistry::with_telemetry(observer.clone());
+    register_bridge_runner(&registry).await;
+    for dispatched in [false, true] {
+        for kind in ["coding", "plugin", "both"] {
+            let (id, receiver) = enqueue(&registry).await;
+            if dispatched {
+                dequeue(&registry).await;
+            }
+            let mut payload = result(&id, "must-not-observe");
+            if kind != "plugin" {
+                payload.coding_agent = Some(CodingAgentResponse::error(
+                    CodingAgentDispatchState::NotStarted,
+                    "synthetic",
+                    "synthetic",
+                    None,
+                    None,
+                ));
+            }
+            if kind != "coding" {
+                payload.plugin_gateway = Some(PluginGatewayResponse::error(
+                    PluginDispatchState::NotStarted,
+                    "synthetic",
+                    "synthetic",
+                ));
+            }
+            registry.complete(payload.clone()).await.unwrap();
+            let response = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+                .await
+                .expect("waiter must finish immediately")
+                .unwrap();
+            assert_eq!(
+                response.dispatch_state,
+                if dispatched {
+                    McpGatewayDispatchState::OutcomeUnknown
+                } else {
+                    McpGatewayDispatchState::NotStarted
+                },
+                "{kind}"
+            );
+            assert_eq!(response.error.unwrap().code, "invalid_runner_response");
+            assert!(response.payload.is_none());
+            assert!(registry.complete(payload).await.is_err());
+        }
+    }
+    assert!(observer.accepted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_completed_tool_error_is_unknown_but_preflight_not_started_is_preserved() {
+    let registry = RunnerRegistry::default();
+    register_bridge_runner(&registry).await;
+    for (input, expected) in [
+        (
+            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
+        ),
+        (
+            McpGatewayDispatchState::NotStarted,
+            McpGatewayDispatchState::NotStarted,
+        ),
+        (
+            McpGatewayDispatchState::OutcomeUnknown,
+            McpGatewayDispatchState::OutcomeUnknown,
+        ),
+    ] {
+        let (id, receiver) = enqueue(&registry).await;
+        dequeue(&registry).await;
+        let mut payload = result(&id, "unused");
+        let code = if input == McpGatewayDispatchState::NotStarted {
+            "provider_schema_changed"
+        } else {
+            "invalid_provider_result"
+        };
+        payload.mcp_gateway = Some(McpGatewayResponse::error(input, code, "synthetic"));
+        registry.complete(payload).await.unwrap();
+        let delivered = receiver.await.unwrap();
+        assert_eq!(delivered.dispatch_state, expected);
+        assert_eq!(delivered.error.unwrap().code, code);
+        assert!(delivered.payload.is_none());
+    }
+}
+
+#[tokio::test]
 async fn invalid_or_non_tool_results_never_reach_validated_observer() {
     let observer = Arc::new(Observer::default());
     let registry = RunnerRegistry::with_telemetry(observer.clone());
     register_bridge_runner(&registry).await;
-    for kind in ["mixed", "oversized", "wrong_variant", "error"] {
+    for kind in [
+        "mixed",
+        "oversized",
+        "wrong_variant",
+        "unnegotiated_link",
+        "unnegotiated_resource",
+        "error",
+    ] {
         let (id, receiver) = enqueue(&registry).await;
         dequeue(&registry).await;
         let mut payload = result(&id, "must-not-observe");
@@ -207,6 +301,22 @@ async fn invalid_or_non_tool_results_never_reach_validated_observer() {
                     McpGatewayResponsePayload::Tools { tools: vec![] },
                 ))
             }
+            "unnegotiated_link" | "unnegotiated_resource" => {
+                let content = if kind == "unnegotiated_link" {
+                    serde_json::json!({"type":"resource_link","uri":"file:///synthetic.txt","name":"synthetic.txt"})
+                } else {
+                    serde_json::json!({"type":"resource","resource":{"uri":"file:///synthetic.txt","text":"synthetic","mimeType":"text/plain"}})
+                };
+                payload.mcp_gateway = Some(McpGatewayResponse::success(
+                    McpGatewayResponsePayload::ToolResult {
+                        result: serde_json::from_value(serde_json::json!({
+                            "content": [content],
+                            "isError": false
+                        }))
+                        .unwrap(),
+                    },
+                ));
+            }
             "error" => {
                 payload.mcp_gateway = Some(McpGatewayResponse::error(
                     McpGatewayDispatchState::OutcomeUnknown,
@@ -217,10 +327,22 @@ async fn invalid_or_non_tool_results_never_reach_validated_observer() {
             _ => unreachable!(),
         }
         registry.complete(payload).await.unwrap();
-        receiver.await.unwrap();
+        let delivered = receiver.await.unwrap();
+        assert_eq!(
+            delivered.dispatch_state,
+            McpGatewayDispatchState::OutcomeUnknown,
+            "{kind}"
+        );
+        assert!(delivered.payload.is_none(), "{kind}");
+        let expected = if kind == "error" {
+            "provider_failed"
+        } else {
+            "invalid_runner_response"
+        };
+        assert_eq!(delivered.error.as_ref().unwrap().code, expected, "{kind}");
     }
     // This explicitly shows why the older generic pre-validation callback is insufficient.
-    assert_eq!(*observer.generic_accepted.lock().unwrap(), 4);
+    assert_eq!(*observer.generic_accepted.lock().unwrap(), 6);
     assert!(observer.accepted.lock().unwrap().is_empty());
 }
 
@@ -246,7 +368,13 @@ async fn not_dispatched_wrong_instance_and_late_results_do_not_observe() {
     register_bridge_runner(&registry).await;
     let (id, receiver) = enqueue(&registry).await;
     registry.complete(result(&id, "unsolicited")).await.unwrap();
-    receiver.await.unwrap();
+    let unsolicited = receiver.await.unwrap();
+    assert_eq!(
+        unsolicited.dispatch_state,
+        McpGatewayDispatchState::NotStarted
+    );
+    assert!(unsolicited.payload.is_none());
+    assert_eq!(unsolicited.error.unwrap().code, "invalid_runner_response");
     assert!(observer.accepted.lock().unwrap().is_empty());
     let (id, receiver) = enqueue(&registry).await;
     dequeue(&registry).await;
@@ -371,7 +499,14 @@ async fn missing_or_mismatched_saved_fences_do_not_certify_observation() {
             .complete(result(&id, "must-not-certify"))
             .await
             .unwrap();
-        receiver.await.unwrap();
+        let response = receiver.await.unwrap();
+        assert_eq!(
+            response.dispatch_state,
+            McpGatewayDispatchState::OutcomeUnknown,
+            "{field}"
+        );
+        assert!(response.payload.is_none());
+        assert_eq!(response.error.unwrap().code, "invalid_runner_response");
     }
     assert!(observer.accepted.lock().unwrap().is_empty());
 }

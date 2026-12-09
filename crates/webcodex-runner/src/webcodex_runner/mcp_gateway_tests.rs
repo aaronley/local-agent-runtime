@@ -708,7 +708,10 @@ fn old_server_request_never_returns_resource_link_variant_after_dispatch() {
     let provider = fixture.provider();
     assert!(fixture.list(&provider).error.is_none());
     let response = fixture.call_with_resource_links(&provider, false);
-    assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+    assert_eq!(
+        response.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
     assert_eq!(
         response.error.as_ref().map(|error| error.code.as_str()),
         Some("unsupported_provider_content")
@@ -819,7 +822,7 @@ fn malformed_and_oversized_resource_links_fail_without_hidden_retry() {
         let response = fixture.call(&provider);
         assert_eq!(
             response.dispatch_state,
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
             "{scenario}"
         );
         assert_eq!(
@@ -872,7 +875,7 @@ fn malformed_and_oversized_images_fail_as_invalid_results_without_hidden_retry()
         let response = fixture.call(&provider);
         assert_eq!(
             response.dispatch_state,
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
             "{scenario}"
         );
         assert_eq!(
@@ -1443,19 +1446,19 @@ fn timeout_and_invalid_untrusted_outputs_are_bounded() {
             "bad_result",
             "call",
             "unsupported_provider_content",
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
         ),
         (
             "unknown_content_result",
             "call",
             "invalid_provider_result",
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
         ),
         (
             "oversized_result",
             "call",
             "invalid_provider_result",
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
         ),
     ] {
         let fixture = Fixture::new(scenario, 2);
@@ -1468,6 +1471,9 @@ fn timeout_and_invalid_untrusted_outputs_are_bounded() {
         };
         assert_eq!(response.error.as_ref().unwrap().code, code, "{scenario}");
         assert_eq!(response.dispatch_state, state, "{scenario}");
+        if operation == "call" {
+            assert_eq!(fixture.marker_count("call"), 1, "{scenario}");
+        }
     }
 }
 
@@ -1478,7 +1484,10 @@ fn correlated_invalid_result_does_not_retire_provider_instance() {
     assert!(fixture.list(&provider).error.is_none());
 
     let response = fixture.call(&provider);
-    assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+    assert_eq!(
+        response.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
     assert_eq!(
         response.error.as_ref().unwrap().code,
         "unsupported_provider_content"
@@ -1516,12 +1525,15 @@ fn provider_timeout_override_and_default_fallback_are_enforced() {
 }
 
 #[test]
-fn correlated_jsonrpc_error_is_completed_without_retry() {
+fn correlated_jsonrpc_error_has_unknown_effect_without_retry() {
     let fixture = Fixture::new("rpc_error", 2);
     let provider = fixture.provider();
     assert!(fixture.list(&provider).error.is_none());
     let response = fixture.call(&provider);
-    assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+    assert_eq!(
+        response.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
     assert_eq!(response.error.as_ref().unwrap().code, "provider_rpc_error");
     assert_eq!(fixture.marker_count("call"), 1);
 }
@@ -1583,7 +1595,10 @@ fn embedded_text_and_blob_resources_are_preserved_and_capability_gated() {
     let provider = fixture.provider();
     assert!(fixture.list(&provider).error.is_none());
     let rejected = fixture.call_with_embedded_resources(&provider, false);
-    assert_eq!(rejected.dispatch_state, McpGatewayDispatchState::Completed);
+    assert_eq!(
+        rejected.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
     assert_eq!(
         rejected.error.as_ref().unwrap().code,
         "unsupported_provider_content"

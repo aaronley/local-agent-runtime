@@ -518,6 +518,55 @@ pub fn validate_response(response: &McpGatewayResponse) -> Result<(), String> {
     }
 }
 
+/// Validate a response against the exact request and its negotiated result
+/// contract. A structurally valid response is not necessarily correlated.
+pub fn validate_response_for_request(
+    request: &McpGatewayRequest,
+    response: &McpGatewayResponse,
+) -> Result<(), String> {
+    validate_response(response)?;
+    match (request, response.payload.as_ref()) {
+        (_, None) => Ok(()),
+        (
+            McpGatewayRequest::ProviderStatus {
+                include_diagnostics,
+                ..
+            },
+            Some(McpGatewayResponsePayload::ProviderStatus { diagnostics, .. }),
+        ) => {
+            if diagnostics.is_some() && !include_diagnostics {
+                return Err("provider diagnostics were not negotiated".to_string());
+            }
+            Ok(())
+        }
+        (McpGatewayRequest::ToolsList { .. }, Some(McpGatewayResponsePayload::Tools { .. })) => {
+            Ok(())
+        }
+        (
+            McpGatewayRequest::ToolsCall {
+                allow_resource_links,
+                allow_embedded_resources,
+                ..
+            },
+            Some(McpGatewayResponsePayload::ToolResult { result }),
+        ) => {
+            for content in &result.content {
+                match content {
+                    McpGatewayContent::ResourceLink { .. } if !allow_resource_links => {
+                        return Err("resource link was not negotiated".to_string());
+                    }
+                    McpGatewayContent::EmbeddedResource { .. } if !allow_embedded_resources => {
+                        return Err("embedded resource was not negotiated".to_string());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Err("bridge response variant does not match the request".to_string()),
+    }
+}
+
 fn validate_error(error: &McpGatewayError) -> Result<(), String> {
     validate_identifier(&error.code, "bridge error code", 80, true)?;
     if error.message.is_empty() || error.message.len() > 512 {
@@ -1014,6 +1063,87 @@ fn validate_text_controls(value: &str, field: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn request_aware_response_matrix_and_independent_capabilities() {
+        let list = McpGatewayRequest::ToolsList {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+        };
+        let status = McpGatewayRequest::ProviderStatus {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+            include_diagnostics: false,
+        };
+        let call = |links, resources| McpGatewayRequest::ToolsCall {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+            name: "echo".into(),
+            arguments: json!({}),
+            expected_schema: McpGatewaySchemaObservation {
+                input_schema: json!({"type":"object"}),
+                output_schema: None,
+                annotations: None,
+            },
+            allow_resource_links: links,
+            allow_embedded_resources: resources,
+        };
+        let result = |raw: Value| {
+            McpGatewayResponse::success(McpGatewayResponsePayload::ToolResult {
+                result: serde_json::from_value(raw).unwrap(),
+            })
+        };
+        let responses = [
+            McpGatewayResponse::success(McpGatewayResponsePayload::Tools { tools: vec![] }),
+            McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                state: McpGatewayProviderState::NeverStarted,
+                diagnostics: None,
+            }),
+            result(json!({"content":[{"type":"text","text":"business error"}],"isError":true})),
+        ];
+        for (i, request) in [list, status.clone(), call(false, false)]
+            .iter()
+            .enumerate()
+        {
+            for (j, response) in responses.iter().enumerate() {
+                assert_eq!(
+                    validate_response_for_request(request, response).is_ok(),
+                    i == j
+                );
+            }
+        }
+        let diagnostics = McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+            state: McpGatewayProviderState::NeverStarted,
+            diagnostics: Some(McpGatewayProviderDiagnostics::default()),
+        });
+        assert!(validate_response_for_request(&status, &diagnostics).is_err());
+        let status_with = McpGatewayRequest::ProviderStatus {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+            include_diagnostics: true,
+        };
+        assert!(validate_response_for_request(&status_with, &diagnostics).is_ok());
+
+        let link = result(
+            json!({"content":[{"type":"resource_link","uri":"file:///synthetic.txt","name":"synthetic.txt"}],"isError":false}),
+        );
+        let resource = result(
+            json!({"content":[{"type":"resource","resource":{"uri":"file:///synthetic.txt","text":"synthetic","mimeType":"text/plain"}}],"isError":false}),
+        );
+        for links in [false, true] {
+            for resources in [false, true] {
+                let request = call(links, resources);
+                assert_eq!(
+                    validate_response_for_request(&request, &link).is_ok(),
+                    links
+                );
+                assert_eq!(
+                    validate_response_for_request(&request, &resource).is_ok(),
+                    resources
+                );
+            }
+        }
+    }
 
     #[test]
     fn rejects_recursive_and_excessive_values() {
