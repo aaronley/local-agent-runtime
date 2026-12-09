@@ -16,8 +16,8 @@ use webcodex_core::coding_agent::{
     CodingAgentResponse,
 };
 use webcodex_core::mcp_gateway::{
-    validate_response as validate_mcp_gateway_response, McpGatewayDispatchState, McpGatewayRequest,
-    McpGatewayResponse, McpGatewayResponsePayload,
+    validate_response_for_request as validate_mcp_gateway_response, McpGatewayDispatchState,
+    McpGatewayRequest, McpGatewayResponse, McpGatewayResponsePayload,
 };
 use webcodex_core::plugin::{
     validate_response_for_request as validate_plugin_gateway_response, PluginDispatchState,
@@ -539,8 +539,12 @@ impl RunnerRegistry {
         if pending.request.client_id != body.client_id {
             return Err("request_id does not belong to client_id".to_string());
         }
-        if !matches!(&pending.operation, RunnerOperation::CodingAgent(_))
-            && payload.coding_agent.is_some()
+        // MCP requests own a canonical invalid-response completion path.
+        // Let that path consume mixed envelopes instead of stranding a waiter.
+        if !matches!(
+            &pending.operation,
+            RunnerOperation::CodingAgent(_) | RunnerOperation::McpGateway(_)
+        ) && payload.coding_agent.is_some()
         {
             return Err("unexpected CodingAgentRun result for non-coding request".to_string());
         }
@@ -549,8 +553,10 @@ impl RunnerRegistry {
         {
             return Err("unexpected MCP gateway result for non-bridge request".to_string());
         }
-        if !matches!(&pending.operation, RunnerOperation::PluginGateway(_))
-            && payload.plugin_gateway.is_some()
+        if !matches!(
+            &pending.operation,
+            RunnerOperation::PluginGateway(_) | RunnerOperation::McpGateway(_)
+        ) && payload.plugin_gateway.is_some()
         {
             return Err("unexpected Plugin gateway result for non-Plugin request".to_string());
         }
@@ -579,16 +585,28 @@ impl RunnerRegistry {
                 body.request_id
             ));
         };
-        if matches!(&pending.operation, RunnerOperation::McpGateway(_)) {
-            let response = match mcp_gateway {
+        if let RunnerOperation::McpGateway(request) = &pending.operation {
+            let mut response = match mcp_gateway {
                 Some(response)
-                    if command_execution_state.is_none()
+                    if pending.dispatched
+                        && matches!(
+                            &pending.dispatch_fence,
+                            PendingDispatchFence::McpGateway(fence)
+                                if fence.runner_instance_id == body.runner_instance_id
+                                    && fence.provider_id == request.provider_id()
+                                    && fence.provider_instance_id == request.provider_instance_id()
+                        )
+                        && command_execution_state.is_none()
+                        && plugin_gateway.is_none()
+                        && coding_agent.is_none()
+                        && !body.stdout_truncated
+                        && !body.stderr_truncated
                         && body.exit_code.is_none()
                         && body.stdout.is_none()
                         && body.stderr.is_none()
                         && body.duration_ms.is_none()
                         && body.error.is_none()
-                        && validate_mcp_gateway_response(&response).is_ok() =>
+                        && validate_mcp_gateway_response(request, &response).is_ok() =>
                 {
                     response
                 }
@@ -606,6 +624,18 @@ impl RunnerRegistry {
                     },
                 ),
             };
+            // A legacy Runner may label a correlated rejected tool result
+            // Completed. An error has no trustworthy effect result. Preserve
+            // explicit preflight NotStarted and valid business ToolResult.
+            if matches!(request, McpGatewayRequest::ToolsCall { .. })
+                && response.error.is_some()
+                && response.dispatch_state == McpGatewayDispatchState::Completed
+            {
+                response.dispatch_state = McpGatewayDispatchState::OutcomeUnknown;
+                if let Some(error) = response.error.as_mut() {
+                    error.message = "Provider exchange returned an error; effect outcome is unknown and must not be retried automatically".to_string();
+                }
+            }
             if pending.dispatched {
                 if let (
                     RunnerOperation::McpGateway(McpGatewayRequest::ToolsCall {

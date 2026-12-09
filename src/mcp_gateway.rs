@@ -105,6 +105,17 @@ impl GatewayError {
         }
     }
 
+    /// The request may already have executed. Do not turn a malformed
+    /// response or serialization failure into a retryable pre-dispatch error.
+    fn uncertain(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            recovery: Some("Do not automatically retry. Inspect target state first; the prior outcome is unknown."),
+            dispatch_state: Some(McpGatewayDispatchState::OutcomeUnknown),
+        }
+    }
+
     fn recovery(mut self, recovery: &'static str) -> Self {
         self.recovery = Some(recovery);
         self
@@ -531,7 +542,7 @@ async fn call_upstream(
             && gateway_error.recovery.is_none()
         {
             gateway_error.recovery = Some(
-                "Do not automatically retry the uncertain call. Inspect target state first. The failed provider connection was retired; a later explicit request may establish a fresh connection under the same provider identity, and effectful calls revalidate tool schema before dispatch.",
+                "Do not automatically retry the uncertain call. Inspect target state first; a later explicit request must revalidate the tool schema before dispatch. Connection retirement is not implied by an invalid bridge response.",
             );
         }
         if error.code == "stale_provider" {
@@ -544,7 +555,7 @@ async fn call_upstream(
     }
     match response.payload {
         Some(McpGatewayResponsePayload::ToolResult { result }) => Ok(result),
-        _ => Err(GatewayError::local(
+        _ => Err(GatewayError::uncertain(
             "invalid_provider_result",
             "provider returned an unexpected response shape",
         )),
@@ -717,7 +728,7 @@ fn response_provider_status(
         Some(McpGatewayResponsePayload::ProviderStatus { state, diagnostics }) => {
             Ok((state, diagnostics))
         }
-        _ => Err(GatewayError::local(
+        _ => Err(GatewayError::uncertain(
             "invalid_provider_status",
             "Runner returned an unexpected provider status response",
         )),
@@ -752,7 +763,7 @@ fn response_tools(response: McpGatewayResponse) -> Result<Vec<McpGatewayTool>, G
     }
     match response.payload {
         Some(McpGatewayResponsePayload::Tools { tools }) => Ok(tools),
-        _ => Err(GatewayError::local(
+        _ => Err(GatewayError::uncertain(
             "invalid_provider_tools",
             "provider returned an unexpected tools/list response",
         )),
@@ -785,7 +796,7 @@ fn render_gateway_result(result: Result<GatewaySuccess, GatewayError>) -> Value 
         Ok(GatewaySuccess::Metadata(value)) => gateway_success_result(value),
         Ok(GatewaySuccess::UpstreamToolResult(result)) => serde_json::to_value(result)
             .unwrap_or_else(|_| {
-                gateway_error_result(GatewayError::local(
+                gateway_error_result(GatewayError::uncertain(
                     "invalid_provider_result",
                     "provider result could not be encoded",
                 ))
@@ -826,7 +837,17 @@ fn gateway_error_result(mut error: GatewayError) -> Value {
     }
     // Some hosts expose only content text. Keep recovery canonical in the
     // structured result while projecting the same instruction into its fallback.
-    let fallback = if error.code == "provider_busy"
+    if error.dispatch_state == Some(McpGatewayDispatchState::OutcomeUnknown) {
+        error.recovery = Some(
+            "Do not automatically retry. Inspect target state first; the prior outcome is unknown.",
+        );
+    }
+    let fallback = if error.dispatch_state == Some(McpGatewayDispatchState::OutcomeUnknown) {
+        Some(format!(
+            "outcome_unknown: Do not automatically retry. Inspect target state first. {}",
+            error.message
+        ))
+    } else if error.code == "provider_busy"
         && error.dispatch_state == Some(McpGatewayDispatchState::NotStarted)
     {
         error
@@ -890,11 +911,13 @@ mod tests {
                     .unwrap()
                     .contains("original arguments and any idempotency key"));
             } else {
-                assert!(result["structuredContent"].get("recovery").is_none());
-                assert!(!result["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("retry"));
+                let recovery = result["structuredContent"]["recovery"].as_str().unwrap();
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert!(recovery.contains("Do not automatically retry"));
+                assert!(recovery.contains("Inspect target state"));
+                assert!(text.starts_with("outcome_unknown: Do not automatically retry."));
+                assert!(!recovery.contains("Wait briefly"));
+                assert!(!text.contains("original arguments and any idempotency key"));
             }
         }
     }
@@ -936,10 +959,13 @@ mod tests {
         );
         assert_eq!(
             rendered["structuredContent"]["recovery"],
-            "Describe the provider tool again before retrying."
+            "Do not automatically retry. Inspect target state first; the prior outcome is unknown."
         );
         let fallback = rendered["content"][0]["text"].as_str().unwrap();
         assert!(fallback.len() <= GATEWAY_ERROR_FALLBACK_BYTES);
+        assert!(fallback.starts_with(
+            "outcome_unknown: Do not automatically retry. Inspect target state first."
+        ));
         assert!(!fallback.contains("provider_schema_changed"));
         assert!(!fallback.contains("Describe the provider tool"));
     }
@@ -1058,6 +1084,29 @@ mod tests {
         assert_eq!(public["failure_stage"], "unknown");
         assert_eq!(public["error_code"], "unknown");
         assert!(public.get("negotiated_protocol_version").is_none());
+    }
+
+    #[test]    fn wrong_response_and_unknown_fallback_never_say_not_started() {
+        let response =
+            McpGatewayResponse::success(McpGatewayResponsePayload::Tools { tools: vec![] });
+        let error = response_provider_status(response).unwrap_err();
+        assert_eq!(
+            error.dispatch_state,
+            Some(McpGatewayDispatchState::OutcomeUnknown)
+        );
+        let output = gateway_error_result(error);
+        assert_eq!(
+            output["structuredContent"]["dispatchState"],
+            "outcome_unknown"
+        );
+        assert!(output["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Do not automatically retry"));
+        assert!(output["structuredContent"]["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("Inspect target state"));
     }
 
     #[test]
