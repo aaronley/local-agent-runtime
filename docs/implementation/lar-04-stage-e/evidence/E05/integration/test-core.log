@@ -1,0 +1,26 @@
+HEAD=9f88917e630b76f9e9e45c9788100335d6500eb2 E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5\target\e05-integrated-tests\debug\deps\webcodex_core-9107688c8493cc7c.exe mcp_gateway --test-threads=1 --nocapture
+
+running 18 tests
+test mcp_gateway::tests::composite_tool_description_above_four_kib_remains_listed ... ok
+test mcp_gateway::tests::embedded_resource_blob_rejects_invalid_base64 ... ok
+test mcp_gateway::tests::embedded_resource_content_preserves_text_and_blob_shapes_with_separate_bounds ... ok
+test mcp_gateway::tests::image_content_round_trips_standard_wire_for_supported_mimes ... ok
+test mcp_gateway::tests::image_validation_rejects_bad_base64_mime_and_decoded_or_aggregate_oversize ... ok
+test mcp_gateway::tests::mixed_text_image_and_structured_content_preserve_order_and_budget ... ok
+test mcp_gateway::tests::provider_diagnostic_phase_generation_and_status_invariants ... ok
+test mcp_gateway::tests::provider_diagnostics_discard_bounded_legacy_stderr ... ok
+test mcp_gateway::tests::provider_status_wire_is_bounded_and_contains_no_local_process_details ... ok
+test mcp_gateway::tests::r4_zero_generation_failure_fact_matrix ... ok
+R6 joint matrix: 102312 observations; 1154 accepts
+test mcp_gateway::tests::r6_generation_bearing_joint_fact_matrix ... ok
+test mcp_gateway::tests::rejects_duplicate_tools_and_unsupported_content ... ok
+test mcp_gateway::tests::rejects_recursive_and_excessive_values ... ok
+test mcp_gateway::tests::request_aware_response_matrix_and_independent_capabilities ... ok
+test mcp_gateway::tests::resource_link_metadata_shares_non_image_and_json_structure_bounds ... ok
+test mcp_gateway::tests::resource_link_wire_opt_in_defaults_off_for_older_servers ... ok
+test mcp_gateway::tests::tool_result_bounds_keep_non_image_limits_and_add_narrow_image_budget ... ok
+test mcp_gateway::tests::tools_call_wire_has_no_caller_meta_but_tool_descriptor_meta_is_preserved ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 371 filtered out; finished in 1.02s
+
+exit=0
