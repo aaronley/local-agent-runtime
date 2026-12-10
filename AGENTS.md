@@ -4,6 +4,10 @@ Use the host's tools for local WebCodex work and [`CONTRIBUTING.md`](CONTRIBUTIN
 
 WebCodex is actively developed. Features, fixes, and reliability work are welcome, but preserve credential, process-tree, transport, durability, authority, replay-safety, and boundedness contracts.
 
+## Local Agent Runtime — development standard
+
+本项目以 [《GPT 通用项目卓越开发与交付规范 v2.0》](docs/DEVELOPMENT_GOVERNANCE.md) 为唯一通用开发治理规范。所有参与本项目的 GPT Agent 必须完整读取并遵循该规范。现有项目专用技术、安全、验收合同与用户授权边界保持有效。
+
 ## 1. Product and authority invariants
 
 - Protect real authority boundaries: credentials, public entry points, destructive actions, execution targets, process ownership, history, and published artifacts. Model new credential audiences, scopes, identities, leases, and replaceable targets explicitly; stale requests must not retarget or gain authority.
