@@ -266,6 +266,51 @@ mod tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_path_tests {
+    use super::*;
+
+    #[test]
+    fn private_store_rejects_windows_junction_ancestors_without_mutation() {
+        let temp = crate::test_tempdir().unwrap();
+        let real = temp.path().join("real");
+        let existing = real.join("existing");
+        ensure_private_directory(&existing).unwrap();
+        assert!(EnvironmentStore::open_existing(existing.clone())
+            .unwrap()
+            .is_some());
+
+        // Create an owned test junction without changing filesystem policy.
+        let alias = temp.path().join("alias");
+        let created = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:E06_TEST_ALIAS -Target $env:E06_TEST_REAL | Out-Null",
+            ])
+            .env("E06_TEST_ALIAS", &alias)
+            .env("E06_TEST_REAL", &real)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "owned junction creation failed");
+        assert!(is_link(&std::fs::symlink_metadata(&alias).unwrap()));
+
+        let create_result = ensure_private_directory(&alias.join("new-environment"));
+        let observe_result = EnvironmentStore::open_existing(alias.join("existing"));
+        let existing_result = EnvironmentStore::existing(alias.join("existing"));
+        let created_through_alias = real.join("new-environment").exists();
+
+        // Remove only the junction itself, never the target tree.
+        std::fs::remove_dir(&alias).unwrap();
+        assert_eq!(create_result.unwrap_err().code, "unsafe_path");
+        assert!(observe_result.is_err());
+        assert_eq!(existing_result.err().unwrap().code, "unsafe_path");
+        assert!(!created_through_alias);
+        assert!(EnvironmentStore::open_existing(existing).unwrap().is_some());
+    }
+}
+
 pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {

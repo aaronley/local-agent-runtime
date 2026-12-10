@@ -158,16 +158,33 @@ async fn exact_recovery_archives_starts_existing_owner_and_checks_both_ready() {
     assert_eq!(plan.status, "tunnel_restart_uncertain");
     assert!(marker_present(&root));
     assert_eq!(services.starts.get(), 0);
-    let result = recover(&store, "primary", apply(&run), &root, &services)
-        .await
-        .unwrap();
-    assert_eq!(result.status, "ready");
-    assert_eq!(services.starts.get(), 1);
-    assert!(!marker_present(&root));
-    assert!(recover(&store, "primary", apply(&run), &root, &services)
-        .await
-        .is_err());
-    assert_eq!(services.starts.get(), 1);
+    let result = recover(&store, "primary", apply(&run), &root, &services).await;
+    #[cfg(not(unix))]
+    {
+        assert_eq!(
+            result.unwrap_err().code,
+            "tunnel_recovery_owner_unsupported"
+        );
+        assert_eq!(services.starts.get(), 0);
+        assert_eq!(
+            run_fence::observe(&root, ORIGIN, "tunnel_fixture")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            run
+        );
+    }
+    #[cfg(unix)]
+    {
+        let result = result.unwrap();
+        assert_eq!(result.status, "ready");
+        assert_eq!(services.starts.get(), 1);
+        assert!(!marker_present(&root));
+        assert!(recover(&store, "primary", apply(&run), &root, &services)
+            .await
+            .is_err());
+        assert_eq!(services.starts.get(), 1);
+    }
 }
 #[tokio::test]
 async fn active_foreign_competing_and_stale_authorities_preserve_the_fence() {
@@ -211,8 +228,23 @@ async fn changed_pid_during_readiness_verification_cannot_report_success() {
     let error = recover(&store, "primary", apply(&run), &root, &services)
         .await
         .unwrap_err();
-    assert_eq!(error.code, "tunnel_recovery_owner_changed");
-    assert_eq!(services.starts.get(), 1);
-    assert!(!marker_present(&root)); // Original evidence remains in the archive.
-    assert!(!owner_absent(std::process::id()));
+    #[cfg(unix)]
+    {
+        assert_eq!(error.code, "tunnel_recovery_owner_changed");
+        assert_eq!(services.starts.get(), 1);
+        assert!(!marker_present(&root)); // Original evidence remains in the archive.
+        assert!(!owner_absent(std::process::id()));
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(error.code, "tunnel_recovery_owner_unsupported");
+        assert_eq!(services.starts.get(), 0);
+        assert_eq!(
+            run_fence::observe(&root, ORIGIN, "tunnel_fixture")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            run
+        );
+    }
 }

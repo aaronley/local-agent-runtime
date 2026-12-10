@@ -79,20 +79,122 @@ fn shell_config_default_shell_is_platform_native() {
 #[cfg(windows)]
 #[test]
 fn shell_config_windows_default_prefers_pwsh_and_falls_back() {
-    let pwsh_dir = tempfile::tempdir().unwrap();
-    std::fs::write(pwsh_dir.path().join("pwsh.exe"), b"").unwrap();
-    let pwsh_path = std::env::join_paths([pwsh_dir.path()]).unwrap();
+    // Run from a private application directory so no installed application
+    // candidate shadows the parent PATH fixtures. Never edit global PATH.
+    const MODE: &str = "WEBCODEX_CLOSEOUT_SHELL_FIXTURE";
+    if std::env::var_os(MODE).is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("runner-fixture.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let out = std::process::Command::new(&exe)
+            .env(MODE, "1")
+            .args([
+                "--exact",
+                "tests::shell_config::shell_config_windows_default_prefers_pwsh_and_falls_back",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("CLOSEOUT_SHELL_MATRIX_PASS"));
+        println!("{stdout}");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let app = exe.parent().unwrap();
+    let parent = app.join("parent");
+    let empty = app.join("empty");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::create_dir(&empty).unwrap();
+    let parent_pwsh = parent.join("pwsh.exe");
+    let app_pwsh = app.join("pwsh.exe");
+    std::fs::copy(&exe, &parent_pwsh).unwrap();
+    let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    // The expected system fallback is known independently of the resolver.
+    // Fail rather than silently choosing a different oracle on another host.
+    for path in [root.join("System32/pwsh.exe"), root.join("pwsh.exe")] {
+        assert!(
+            !path.exists(),
+            "fixture requires no preinstalled system-directory pwsh: {path:?}"
+        );
+    }
+    let parent_path = std::env::join_paths([parent.as_path()]).unwrap();
+    let empty_path = std::env::join_paths([empty.as_path()]).unwrap();
     assert_eq!(
-        default_windows_shell_program_for_path(Some(pwsh_path.as_os_str())),
-        "pwsh.exe"
+        Path::new(&default_windows_shell_program_for_path(Some(&parent_path))),
+        parent_pwsh
     );
+    std::fs::copy(&exe, &app_pwsh).unwrap();
+    assert_eq!(
+        Path::new(&default_windows_shell_program_for_path(Some(&parent_path))),
+        app_pwsh
+    );
+    std::fs::remove_file(&app_pwsh).unwrap();
+    let fallback = root.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    assert!(fallback.is_file());
+    assert_eq!(
+        std::fs::canonicalize(default_windows_shell_program_for_path(Some(&empty_path))).unwrap(),
+        std::fs::canonicalize(&fallback).unwrap()
+    ); // A configured absolute native target is not reinterpreted by child PATH.
+    let selected = default_windows_shell_program_for_path(Some(&parent_path));
+    let mut command = std::process::Command::new(&selected);
+    command.env("PATH", &empty_path).args([
+        "--exact",
+        "tests::shell_config::closeout_shell_image_fixture",
+    ]);
+    command.env("WEBCODEX_CLOSEOUT_EXPECTED_IMAGE", &parent_pwsh);
+    let out = command.output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    // Real alias check where the previously observed package is available.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let alias_dir =
+            PathBuf::from(local).join("Microsoft/WindowsApps/Microsoft.PowerShell_8wekyb3d8bbwe");
+        let alias = alias_dir.join("pwsh.exe");
+        if std::fs::symlink_metadata(&alias).is_ok() {
+            assert_eq!(
+                webcodex_process::reject_windows_app_execution_alias(&alias)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::Unsupported
+            );
+            let alias_first =
+                std::env::join_paths([alias_dir.as_path(), parent.as_path()]).unwrap();
+            let native_first =
+                std::env::join_paths([parent.as_path(), alias_dir.as_path()]).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(default_windows_shell_program_for_path(Some(&alias_first)))
+                    .unwrap(),
+                std::fs::canonicalize(&fallback).unwrap()
+            );
+            assert_eq!(
+                Path::new(&default_windows_shell_program_for_path(Some(&native_first))),
+                parent_pwsh
+            );
+            println!("CLOSEOUT_REAL_ALIAS_ORDER_PASS");
+        } else {
+            println!("CLOSEOUT_REAL_ALIAS_ORDER_NOT_RUN");
+        }
+    }
+    println!("CLOSEOUT_SHELL_MATRIX_PASS");
+}
 
-    let fallback_dir = tempfile::tempdir().unwrap();
-    let fallback_path = std::env::join_paths([fallback_dir.path()]).unwrap();
-    assert_eq!(
-        default_windows_shell_program_for_path(Some(fallback_path.as_os_str())),
-        "powershell.exe"
-    );
+#[cfg(windows)]
+#[test]
+fn closeout_shell_image_fixture() {
+    if let Some(expected) = std::env::var_os("WEBCODEX_CLOSEOUT_EXPECTED_IMAGE") {
+        assert_eq!(
+            std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
+            std::fs::canonicalize(PathBuf::from(expected)).unwrap()
+        );
+    }
 }
 
 #[cfg(unix)]

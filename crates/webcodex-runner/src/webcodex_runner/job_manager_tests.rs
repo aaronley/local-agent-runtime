@@ -19,6 +19,9 @@ use std::sync::OnceLock;
 use tempfile::TempDir;
 use webcodex_core::runner_protocol::{RunnerEnvelope, VALIDATION_STEP_WAIT_FAILED_CODE};
 
+#[cfg(windows)]
+include!("job_manager_tests/p1_windows_worker.rs");
+
 #[path = "job_manager_tests/capacity.rs"]
 mod capacity;
 #[path = "job_manager_tests/heartbeat.rs"]
@@ -3503,6 +3506,101 @@ fn phase_f_windows_structured_job_normalizes_oem_stdout_and_stderr() {
     );
     assert_eq!(logs.stdout.tail, expected);
     assert_eq!(logs.stderr.tail, expected);
+}
+
+#[cfg(windows)]
+#[test]
+fn r4_local_shell_finite_high_output_complete_stop_timeout() {
+    let helper = structured_process_helper();
+    let helper = helper.path.to_string_lossy().replace('\'', "''");
+    for (mode, timeout, expected, execution) in [
+        (
+            "complete",
+            15,
+            "completed",
+            ShellCommandExecutionState::Completed,
+        ),
+        ("stop", 15, "stopped", ShellCommandExecutionState::Completed),
+        (
+            "timeout",
+            5,
+            "timeout",
+            ShellCommandExecutionState::TimedOut,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("started.log");
+        let ready = temp.path().join("ready");
+        let marker_arg = marker.to_string_lossy().replace('\'', "''");
+        let ready_arg = ready.to_string_lossy().replace('\'', "''");
+        let id = format!("r4-local-shell-{mode}");
+        // The fixture has finite output and finite lifetime even if the
+        // stop/timeout assertion fails. No external service or process.
+        let command = if mode == "complete" {
+            format!("& '{helper}' mark-chatty '{marker_arg}' '{id}' 160; [Console]::Out.WriteLine('r4-final-stdout'); [Console]::Error.WriteLine('r4-final-stderr')")
+        } else {
+            format!("& '{helper}' mark-chatty-sleep '{marker_arg}' '{ready_arg}' '{id}' 160 8000")
+        };
+        let (sink, mut rx) = structured_test_sink("structured-agent", "structured-instance");
+        let manager = JobManager::new(1);
+        manager.enqueue(
+            sink,
+            PendingJobStart::from_wire(
+                1,
+                RunnerPolicy {
+                    allow_cwd_anywhere: true,
+                    ..RunnerPolicy::default()
+                },
+                ShellConfig::default(),
+                SshConfig::default(),
+                temp.path().join("project-registry"),
+                serde_json::from_value(json!({
+                    "request_id": format!("request-{id}"),
+                    "client_id": "structured-agent",
+                    "kind": "start_job",
+                    "job_id": id,
+                    "cwd": temp.path(),
+                    "command": command,
+                    "timeout_secs": timeout,
+                    "requested_by": "test",
+                    "created_at": chrono::Utc::now().timestamp(),
+                    "job_context": test_job_context(temp.path(), Vec::new()),
+                }))
+                .unwrap(),
+            ),
+        );
+        if mode == "stop" {
+            assert!(
+                wait_until(Duration::from_secs(5), || ready.exists()),
+                "finite output fixture never became ready"
+            );
+            manager.stop(&id).unwrap();
+        }
+        let updates = collect_job_updates(&mut rx, Duration::from_secs(10));
+        wait_for_job_workers(&manager);
+        let final_update = updates.last().expect("terminal update");
+        assert!(final_update.finished, "{mode}: terminal not observed");
+        assert_eq!(final_update.status, expected, "{mode}: {final_update:?}");
+        assert_eq!(final_update.command_execution_state, Some(execution));
+        assert_eq!(updates.iter().filter(|update| update.finished).count(), 1);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+        let logs = final_update.log_snapshot.as_ref().unwrap();
+        assert!(logs.stdout.tail.contains('x'), "{mode}: stdout missing");
+        assert!(logs.stderr.tail.contains('y'), "{mode}: stderr missing");
+        if mode == "complete" {
+            assert!(logs.stdout.tail.contains("r4-final-stdout"));
+            assert!(logs.stderr.tail.contains("r4-final-stderr"));
+        } else {
+            assert!(
+                ready.exists(),
+                "{mode}: helper did not finish finite output"
+            );
+        }
+        println!(
+            "R4_REAL mode={mode} status={} exact_once=true",
+            final_update.status
+        );
+    }
 }
 
 #[cfg(windows)]

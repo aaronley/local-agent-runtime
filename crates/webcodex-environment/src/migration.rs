@@ -1899,11 +1899,14 @@ mod tests {
         import_original_files(&store, &lock, &migration).unwrap();
         let imported_env = read_private(&store.root().join("server/webcodex.env")).unwrap();
         let imported_env = String::from_utf8(imported_env).unwrap();
+        let imported_data = exactly_one_env(&imported_env, "WEBCODEX_DATA")
+            .unwrap()
+            .unwrap();
+        // Compare path components, not mixed-separator display spelling.
+        // Still require the exact managed absolute destination.
         assert_eq!(
-            exactly_one_env(&imported_env, "WEBCODEX_DATA")
-                .unwrap()
-                .as_deref(),
-            store.root().join("server/data").to_str()
+            Path::new(&imported_data),
+            store.root().join("server").join("data").as_path()
         );
         let imported_runner: toml::Value = toml::from_str(
             std::str::from_utf8(&read_private(&store.root().join("runner.toml")).unwrap()).unwrap(),

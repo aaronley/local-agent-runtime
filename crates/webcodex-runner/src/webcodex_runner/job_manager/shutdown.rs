@@ -329,7 +329,11 @@ impl JobManager {
                 .ok_or_else(|| format!("unknown local job: {job_id}"))?;
             (job.child.clone(), job.stop_requested.clone())
         };
+        #[cfg(all(test, windows))]
+        super::p1_observer::stop_before(job_id);
         stop_requested.store(true, Ordering::SeqCst);
+        #[cfg(all(test, windows))]
+        super::p1_observer::stop_after(job_id);
         self.update_and_send(
             job_id,
             RunnerJobDelta {
@@ -355,9 +359,10 @@ impl JobManager {
                     return Err(format!("failed to wait for job {} tree: {}", job_id, e));
                 }
             }
-            // Best-effort reap of the direct child so a Unix parent killed by
-            // termination is not left as a zombie for the worker to discover
-            // late.
+            // Stop acknowledges the requested termination and empty owned
+            // tree; it does not publish terminal worker state or promise
+            // that all retained native descendant handles are signaled.
+            // The worker independently observes child status and drains IO.
             let _ = reap_managed_direct_child(&child, deadline);
             Ok(())
         } else {

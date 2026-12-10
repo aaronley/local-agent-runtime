@@ -1731,6 +1731,14 @@ fn result_app_auth() -> crate::auth::AuthContext {
 }
 
 async fn register_job_runner(runtime: &ToolRuntime, auth: &crate::auth::AuthContext) {
+    register_job_runner_at(runtime, auth, "/tmp/result-app-demo").await;
+}
+
+async fn register_job_runner_at(
+    runtime: &ToolRuntime,
+    auth: &crate::auth::AuthContext,
+    project_path: &str,
+) {
     let capabilities = RunnerCapabilities {
         shell: true,
         git: true,
@@ -1775,7 +1783,7 @@ async fn register_job_runner(runtime: &ToolRuntime, auth: &crate::auth::AuthCont
             registration_incarnation: None,
             id: "demo".to_string(),
             name: Some("Result App Demo".to_string()),
-            path: "/tmp/result-app-demo".to_string(),
+            path: project_path.to_string(),
             allow_patch: true,
             kind: Some("repo".to_string()),
             registration_source: None,
@@ -2207,10 +2215,10 @@ async fn mcp_job_presentation_tracks_real_running_to_terminal_transition() {
 
 #[tokio::test]
 async fn mcp_validation_run_and_summary_use_real_canonical_contracts() {
-    std::fs::create_dir_all("/tmp/result-app-demo").unwrap();
+    let project_root = tempfile::tempdir().unwrap();
     let runtime = test_runtime().with_validation_sync_wait(std::time::Duration::from_millis(500));
     let auth = result_app_auth();
-    register_job_runner(&runtime, &auth).await;
+    register_job_runner_at(&runtime, &auth, project_root.path().to_str().unwrap()).await;
     let project = "agent:result-app-runner:demo";
     let session = runtime.sessions.start_session(
         Some(project.to_string()),

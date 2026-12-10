@@ -87,13 +87,16 @@ async fn goal_plan_app_descriptor_is_sparse_app_only_resource_backed_and_adaptiv
     assert!(state.pointer("/_meta/ui/resourceUri").is_none());
     assert!(tool(&ui["result"], "goal_plan_recheck_attention").is_none());
     assert_eq!(state["inputSchema"]["required"], json!(["goal_id"]));
+    // JSON object member order is not part of this schema contract.
+    let mut property_names = state["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    property_names.sort();
     assert_eq!(
-        state["inputSchema"]["properties"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
+        property_names,
         vec!["app_call_id".to_string(), "goal_id".to_string()]
     );
 

@@ -164,6 +164,8 @@ pub(crate) struct JobManager {
     delivery_signal: Arc<JobUpdateDeliverySignal>,
     owner_lifetime: Option<Arc<JobManagerOwnerLifetime>>,
     detached_profile_server_url: String,
+    #[cfg(all(test, windows))]
+    test_producer_threads: Arc<Mutex<Option<[std::thread::JoinHandle<()>; 2]>>>,
     #[cfg(test)]
     fail_detached_observer_spawn: Arc<AtomicBool>,
     #[cfg(test)]
@@ -178,14 +180,14 @@ impl JobManager {
         let pending_job_updates = Arc::new(Mutex::new(HashMap::new()));
         let job_update_delivery_order = Arc::new(Mutex::new(()));
         let delivery_signal = Arc::new(JobUpdateDeliverySignal::default());
-        spawn_job_update_delivery_worker(
+        let _delivery_thread = spawn_job_update_delivery_worker(
             Arc::downgrade(&jobs),
             Arc::downgrade(&current_sink),
             Arc::downgrade(&pending_job_updates),
             Arc::downgrade(&job_update_delivery_order),
             Arc::clone(&delivery_signal),
         );
-        spawn_job_heartbeat_worker(
+        let _heartbeat_thread = spawn_job_heartbeat_worker(
             Arc::downgrade(&jobs),
             Arc::downgrade(&pending_job_updates),
             Arc::downgrade(&job_update_delivery_order),
@@ -214,6 +216,11 @@ impl JobManager {
             delivery_signal,
             owner_lifetime: Some(owner_lifetime),
             detached_profile_server_url: String::new(),
+            #[cfg(all(test, windows))]
+            test_producer_threads: Arc::new(Mutex::new(Some([
+                _delivery_thread,
+                _heartbeat_thread,
+            ]))),
             #[cfg(test)]
             fail_detached_observer_spawn: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -379,6 +386,8 @@ mod node_report;
 mod process;
 #[cfg(test)]
 use retained::{append_runner_stream, trim_runner_stream_to};
+#[cfg(all(test, windows))]
+mod p1_observer;
 mod retained;
 mod shell_worker;
 mod shutdown;

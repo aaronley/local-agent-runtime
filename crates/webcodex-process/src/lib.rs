@@ -35,6 +35,11 @@ pub use program::{
     find_executable_in_path, is_executable_file, resolve_program_in_path, ResolvedProgram,
 };
 
+#[cfg(windows)]
+pub use program::{
+    reject_windows_app_execution_alias, resolve_windows_managed_program, windows_system_directory,
+};
+
 #[cfg(unix)]
 mod unix;
 
