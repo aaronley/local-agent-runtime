@@ -23,10 +23,31 @@ pub(crate) enum OutputChunk {
 }
 
 pub(crate) fn spawn_reader<R: Read + Send + 'static>(
+    reader: R,
+    tx: mpsc::SyncSender<OutputChunk>,
+    stdout: bool,
+    source: OutputTextSource,
+) -> std::thread::JoinHandle<bool> {
+    // SSH and non-Windows local callers retain their existing drain-to-EOF contract.
+    spawn_reader_inner(reader, tx, stdout, source, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_windows_worker_reader<R: Read + Send + 'static>(
+    reader: R,
+    tx: mpsc::SyncSender<OutputChunk>,
+    stdout: bool,
+    source: OutputTextSource,
+) -> std::thread::JoinHandle<bool> {
+    spawn_reader_inner(reader, tx, stdout, source, true)
+}
+
+fn spawn_reader_inner<R: Read + Send + 'static>(
     mut reader: R,
     tx: mpsc::SyncSender<OutputChunk>,
     stdout: bool,
     source: OutputTextSource,
+    stop_on_disconnect: bool,
 ) -> std::thread::JoinHandle<bool> {
     std::thread::spawn(move || {
         // A bounded channel plus fixed-size reads prevents a fast child (or
@@ -44,7 +65,7 @@ pub(crate) fn spawn_reader<R: Read + Send + 'static>(
                         } else {
                             tx.send(OutputChunk::Stderr(text))
                         };
-                        if sent.is_err() {
+                        if sent.is_err() && stop_on_disconnect {
                             return false;
                         }
                     }
@@ -61,7 +82,7 @@ pub(crate) fn spawn_reader<R: Read + Send + 'static>(
                         // Once the consumer is gone, there is no owner for
                         // further output. Stop reading rather than draining a
                         // potentially unbounded producer after terminalization.
-                        if sent.is_err() {
+                        if sent.is_err() && stop_on_disconnect {
                             return false;
                         }
                     }
@@ -399,8 +420,33 @@ mod r4_tests {
         }
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
-        let reader = spawn_reader(OneRead(false), tx, true, OutputTextSource::LocalProcess);
+        let reader =
+            spawn_windows_worker_reader(OneRead(false), tx, true, OutputTextSource::LocalProcess);
         assert_eq!(reader.join().unwrap(), false);
+    }
+
+    #[test]
+    fn legacy_shared_reader_drains_to_eof_after_consumer_disconnect() {
+        struct FiniteReader(Arc<std::sync::atomic::AtomicUsize>);
+        impl Read for FiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 2 {
+                    return Ok(0);
+                }
+                assert!(n < 2);
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        for source in [OutputTextSource::LocalProcess, OutputTextSource::RemoteSsh] {
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (tx, rx) = mpsc::sync_channel(1);
+            drop(rx);
+            let reader = spawn_reader(FiniteReader(count.clone()), tx, true, source);
+            assert!(reader.join().unwrap());
+            assert_eq!(count.load(Ordering::SeqCst), 3);
+        }
     }
 
     #[test]

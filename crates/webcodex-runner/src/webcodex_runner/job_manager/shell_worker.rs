@@ -8,9 +8,13 @@ use super::*;
 
 #[cfg(windows)]
 use crate::webcodex_runner::execution_io::{
-    drain_windows_worker_output_batch, drain_windows_worker_readers_until, WorkerOutputBatchEnd,
+    drain_windows_worker_output_batch, drain_windows_worker_readers_until,
+    spawn_windows_worker_reader as local_worker_reader, WorkerOutputBatchEnd,
     WINDOWS_WORKER_OUTPUT_BATCH,
 };
+
+#[cfg(not(windows))]
+use crate::webcodex_runner::execution_io::spawn_reader as local_worker_reader;
 
 // Ordinary short shell/validation steps previously checked child exit only
 // every 250 ms, adding a full poll interval to many 10–100 ms commands.
@@ -404,7 +408,7 @@ impl JobManager {
                 if let Some(stdout) = stdout {
                     #[cfg(all(test, windows))]
                     let stdout = super::p1_observer::gate_reader(&job_id, stdout);
-                    readers.push(spawn_reader(
+                    readers.push(local_worker_reader(
                         stdout,
                         tx.clone(),
                         true,
@@ -414,7 +418,7 @@ impl JobManager {
                 if let Some(stderr) = stderr {
                     #[cfg(all(test, windows))]
                     let stderr = super::p1_observer::gate_reader(&job_id, stderr);
-                    readers.push(spawn_reader(
+                    readers.push(local_worker_reader(
                         stderr,
                         tx.clone(),
                         false,

@@ -86,4 +86,8 @@ Stop QPC：armed.after=921584436750，grant=921584436813，receipt=[921584539763
 
 证据根 target/e06-p1-consolidated/joint-guarded-runs/native-{stop,timeout}/evidence/native-{stop,timeout}/，native-io.txt SHA256 分别 0b61e5b756f3c649bd489b031c24f0fafc6f7b72834cdbd75bac0178a948bd81、9e74c13fe3f8f10f7718f5f76f687e43e24e72e47394a7dea9213866a3b103a5。保留 summary、updates、全流、worker-events、握手、外层 joint-guard-*.log 与 joint-worker-build.*。归档 joint-worker-test-fc1a7bf2.exe SHA256 fc1a7bf207004b31e9d7fff41fc391523f1ce7cca671712901c898071039f9da；fixture 259e87fd2bc392869645558efa36494cbc77ff8716e3c12c09c9b492d8ce22ad；guard 292716d60e20cd5b4dfe0cf53b9d23462024b6e9a6842a2cbb32d82c62bca245；joint-guard-inputs.json 92a172c26d26f8bd74f10a7c5fe46a03fbed3847aa0a79bf98711bace05208dc。HEAD 4ba428a1，staged=0；本轮未提交。
 
+## 集成前共享 Reader 兼容性验证
+
+本地提交 7e9c8153 固化已通过的最终测试及审查报告。为保持 R4 原有 SSH/Unix 行为不变，新增 Windows Local Worker 专用 reader 入口，公共 inner 仅按 stop_on_disconnect 分流：Windows Local Worker 的已验收行为保持，其他共享调用方恢复原有 drain-to-EOF 行为，未修改 SSH/Unix 调用点。锁定离线构建 PASS，精确回归 3/3 PASS（legacy_shared_reader_drains_to_eof_after_consumer_disconnect 覆盖 LocalProcess/RemoteSsh，worker_reader_stops_when_output_consumer_disconnects，r4_terminal_real_reader_eof_read_error_and_panic），git diff --check PASS。证据位于原 Worker Worktree target/e06-p1-consolidated/reader-compat-build.*、compat-*.log。测试在 Windows 宿主执行，不宣称实际 Unix 平台构建/SSH 联机回归；旧分支语义保留且无跨平台行为变更。未重跑未受影响历史专项。
+
 结论：独立复审指出的联合竞争缺口已有直接实证补齐，两项实际测试与原始证据复算均 PASS。最终独立增量核查 Run wc_agent_run_CWUmGboLg0cTQRwmCjmKqLhzczbzzanqqkyh_b9ZT_s 已 completed/end_turn，正式 APPROVE；24 项审查输入与 7 项不变文件一致，专项技术关闭。前两次独立审查尝试未完成，不计入有效裁决。详细裁决已更新于独立审查 Worktree 的 E06-R3-P1-INDEPENDENT-REVIEW.md。共享 Reader 非 Windows 回归仍是集成前覆盖事项；未获授权执行提交、集成、推送或其他专项。本次仅更新既有记录，不修改源码。
