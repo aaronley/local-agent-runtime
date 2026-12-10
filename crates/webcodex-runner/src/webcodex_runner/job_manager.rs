@@ -387,6 +387,8 @@ mod process;
 #[cfg(test)]
 use retained::{append_runner_stream, trim_runner_stream_to};
 #[cfg(all(test, windows))]
+mod p1_native_io;
+#[cfg(all(test, windows))]
 mod p1_observer;
 mod retained;
 mod shell_worker;

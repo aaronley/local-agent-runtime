@@ -33,6 +33,8 @@ pub(super) struct Capture {
     pub(super) cleanup: Option<(bool, usize, usize, bool)>,
     pub(super) native: Option<(u32, bool, bool)>,
     pub(super) inject: bool,
+    pub(super) native_io: Option<super::p1_native_io::NativeIo>,
+    pub(super) native_error: Option<String>,
 }
 static CAP: OnceLock<Mutex<Option<(String, Capture)>>> = OnceLock::new();
 fn slot() -> &'static Mutex<Option<(String, Capture)>> {
@@ -55,6 +57,9 @@ pub(super) fn arm(id: &str, inject: bool) {
         id.to_owned(),
         Capture {
             inject,
+            native_io: id
+                .starts_with("p1-guarded-native-")
+                .then(super::p1_native_io::NativeIo::new),
             ..Default::default()
         },
     ));
@@ -73,14 +78,90 @@ pub(super) fn start_after(id: &str, budget: u64) {
         c.budget_secs = budget;
     });
 }
-pub(super) fn stop_before(id: &str) {
-    with(id, |c| c.stop_before = Some(qpc()));
+fn observe(c: &mut Capture, label: &'static str) {
+    if let Some(io) = c.native_io.as_mut() {
+        if let Err(e) = io.sample(label, true) {
+            c.native_error = Some(e.to_string());
+        }
+    }
 }
-pub(super) fn stop_after(id: &str) {
-    with(id, |c| c.stop_after = Some(qpc()));
+pub(super) fn store_stop(id: &str, flag: &AtomicBool) {
+    let mut stored = false;
+    with(id, |c| {
+        observe(c, "stop-before");
+        c.stop_before = Some(qpc());
+        flag.store(true, Ordering::SeqCst);
+        c.stop_after = Some(qpc());
+        observe(c, "stop-after");
+        stored = true;
+    });
+    if !stored {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+pub(super) fn timeout_boundary(id: &str) {
+    with(id, |c| observe(c, "timeout-after"));
+}
+pub(super) fn gate_reader<R>(id: &str, inner: R) -> super::p1_native_io::GateReader<R> {
+    let mut gate = None;
+    let mut progress_gate = None;
+    with(id, |c| {
+        if let Some(io) = c.native_io.as_ref() {
+            gate = Some(Arc::clone(&io.gate));
+            progress_gate = Some(Arc::clone(&io.progress_gate));
+        }
+    });
+    super::p1_native_io::GateReader::new(inner, gate, progress_gate)
+}
+pub(super) fn attach_native(id: &str, pid: u32, tids: [u32; 2]) -> std::io::Result<()> {
+    let mut result = Err(std::io::Error::other("missing observer"));
+    with(id, |c| {
+        if let Some(io) = c.native_io.as_mut() {
+            result = io.attach(pid, tids);
+        }
+    });
+    result
+}
+pub(super) fn sample_native(
+    id: &str,
+    label: &'static str,
+    record_false: bool,
+) -> std::io::Result<[bool; 2]> {
+    let mut result = Err(std::io::Error::other("missing observer"));
+    with(id, |c| {
+        if let Some(io) = c.native_io.as_mut() {
+            result = io.sample(label, record_false);
+        }
+    });
+    result
+}
+pub(super) fn grant_native_progress(id: &str) {
+    with(id, |c| {
+        let io = c.native_io.as_mut().expect("native observer missing");
+        assert!(io.progress_grant.is_none());
+        let armed = io.samples.last().expect("pending sample missing");
+        assert_eq!(armed.label, "armed-before");
+        assert_eq!(armed.pending, [true, true]);
+        io.progress_grant = Some(qpc());
+        io.progress_gate.store(true, Ordering::Release);
+    });
+}
+pub(super) fn native_progress_received(id: &str) -> [Option<i64>; 2] {
+    let mut received = [None, None];
+    with(id, |c| {
+        if let Some(io) = c.native_io.as_ref() {
+            received = io.progress_received;
+        }
+    });
+    received
 }
 pub(super) fn event(id: &str, name: &str) {
     with(id, |c| {
+        if name == "tree_decision_reader_begin" {
+            if let Some(io) = c.native_io.as_ref() {
+                io.gate.store(true, Ordering::Release);
+            }
+        }
         if c.events.len() >= 8192 {
             c.overflow = true;
         } else {
@@ -103,6 +184,16 @@ pub(super) fn capture_chunks(id: &str, stdout: Option<&str>, stderr: Option<&str
                     c.overflow = true;
                 } else {
                     dest.push_str(data);
+                }
+            }
+        }
+        if let Some(io) = c.native_io.as_mut() {
+            // Timestamp actual Worker receipt, not the fixture's claim that
+            // it wrote. The additional frame is only admitted after pending.
+            for (i, len) in [c.stdout.len(), c.stderr.len()].into_iter().enumerate() {
+                if len >= 2 * 8192 && io.progress_received[i].is_none() {
+                    assert!(io.progress_grant.is_some());
+                    io.progress_received[i] = Some(qpc());
                 }
             }
         }

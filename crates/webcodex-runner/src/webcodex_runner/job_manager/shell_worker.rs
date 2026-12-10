@@ -402,6 +402,8 @@ impl JobManager {
                 #[cfg(windows)]
                 let missing_output_pipe = stdout.is_none() || stderr.is_none();
                 if let Some(stdout) = stdout {
+                    #[cfg(all(test, windows))]
+                    let stdout = super::p1_observer::gate_reader(&job_id, stdout);
                     readers.push(spawn_reader(
                         stdout,
                         tx.clone(),
@@ -410,6 +412,8 @@ impl JobManager {
                     ));
                 }
                 if let Some(stderr) = stderr {
+                    #[cfg(all(test, windows))]
+                    let stderr = super::p1_observer::gate_reader(&job_id, stderr);
                     readers.push(spawn_reader(
                         stderr,
                         tx.clone(),
@@ -494,6 +498,8 @@ impl JobManager {
                                 );
                             }
                             if start.elapsed() >= Duration::from_secs(timeout_secs) {
+                                #[cfg(all(test, windows))]
+                                super::p1_observer::timeout_boundary(&job_id);
                                 stop_requested.store(true, Ordering::SeqCst);
                                 #[cfg(not(windows))]
                                 let _ = terminate_managed_tree(&child);

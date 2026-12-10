@@ -6,6 +6,7 @@ fn p1_fixture(name: &str) -> PathBuf {
         "dual" => "P1_DUAL_FIXTURE",
         "probe" => "P1_PROBE_FIXTURE",
         "validation" => "P1_VALIDATION_FIXTURE",
+        "native" => "P1_NATIVE_FIXTURE",
         _ => panic!("unknown fixture"),
     };
     let path = PathBuf::from(std::env::var_os(key).expect("guard-owned fixture required"));
@@ -343,6 +344,192 @@ fn p1_guarded_prepared_profiles() {
             }
         }
     }
+}
+
+fn p1_native_control(mode: &str) {
+    let dir = p1_dir(mode);
+    let temp = tempfile::tempdir().unwrap();
+    let nonce = p1_nonce();
+    let ready = dir.join("native-ready.tsv");
+    let go = dir.join("native-go");
+    let timeout = if mode == "native-timeout" { 5 } else { 15 };
+    // The fixture is the configured shell executable: its process is the
+    // actual directly owned Worker child, not an inferred descendant PID.
+    let mut shell = p1_shell(true);
+    shell.program = p1_fixture("native").to_string_lossy().into_owned();
+    shell.dialect = Some(ShellDialect::Posix);
+    shell.args = vec!["--native-pipe".into()];
+    shell.env.insert(
+        "P1_NATIVE_READY".into(),
+        ready.to_string_lossy().into_owned(),
+    );
+    shell
+        .env
+        .insert("P1_NATIVE_GO".into(), go.to_string_lossy().into_owned());
+    let (id, manager, rx) = p1_start(mode, shell, temp.path(), nonce.clone(), timeout, false);
+    let start = Instant::now();
+    let handshake = loop {
+        if let Ok(value) = std::fs::read_to_string(&ready) {
+            if value.ends_with('\n') {
+                break value;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "fixture handshake absent"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let fields: Vec<_> = handshake.trim().split('\t').collect();
+    assert_eq!(fields.len(), 4);
+    let pid: u32 = fields[0].parse().unwrap();
+    assert_eq!(fields[1], nonce);
+    let tids = [fields[2].parse().unwrap(), fields[3].parse().unwrap()];
+    let child = {
+        let jobs = lock_unpoison(&manager.jobs);
+        jobs.get(&id)
+            .unwrap()
+            .child
+            .clone()
+            .expect("direct managed child")
+    };
+    {
+        let mut owned = lock_unpoison(&child);
+        assert_eq!(owned.id(), pid);
+        assert!(owned.try_wait().unwrap().is_none());
+    }
+    // Hold the ManagedChild identity through handle acquisition and checks.
+    p1_observer::attach_native(&id, pid, tids).unwrap();
+    assert_eq!(
+        p1_observer::sample_native(&id, "idle", true).unwrap(),
+        [false, false]
+    );
+    drop(child);
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&go)
+        .unwrap();
+    file.write_all(nonce.as_bytes()).unwrap();
+    file.flush().unwrap();
+    drop(file);
+    loop {
+        if p1_observer::sample_native(&id, "armed-before", false).unwrap() == [true, true] {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "both native writers not pending"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    p1_observer::grant_native_progress(&id);
+    loop {
+        if p1_observer::native_progress_received(&id)
+            .iter()
+            .all(Option::is_some)
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "both streams must advance within the pending window"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        p1_observer::sample_native(&id, "progress-after", true).unwrap(),
+        [true, true]
+    );
+    if mode == "native-stop" {
+        manager.stop(&id).unwrap();
+    }
+    let (cap, terminal) = p1_finish(&id, &dir, manager, rx);
+    let native = cap.native_io.as_ref().expect("native observation missing");
+    let evidence = format!("pid={} tids={:?}\nstart_before={} start_after={} budget_secs={}\nstop_before={:?} stop_after={:?}\nerror={:?}\nthreads_signaled={}\nprogress_grant={:?}\nprogress_received={:?}\n{:?}\n",
+        native.pid, native.tids, cap.start_before, cap.start_after, cap.budget_secs, cap.stop_before, cap.stop_after,
+        cap.native_error, native.threads_signaled(), native.progress_grant, native.progress_received, native.samples);
+    std::fs::write(dir.join("native-io.txt"), &evidence).unwrap();
+    println!("{evidence}");
+    p1_confirmed(&cap, timeout);
+    assert!(cap.native_error.is_none());
+    assert_eq!(native.pid, pid);
+    assert_eq!(native.tids, tids);
+    assert!(native.threads_signaled());
+    assert_eq!(cap.native.map(|n| n.0), Some(pid));
+    for (stream, data, fill) in [("stdout", &cap.stdout, 'x'), ("stderr", &cap.stderr, 'y')] {
+        let mut expected = String::new();
+        for seq in 0..=128 {
+            let tag = format!("P1:{nonce}:{stream}:{seq:04}:");
+            expected.push_str(&tag);
+            expected.push_str(&fill.to_string().repeat(8191 - tag.len()));
+            expected.push('\n');
+        }
+        // Interrupted writes need not finish. Every received byte must be
+        // the correct prefix, including at least frame 1 of the pending write.
+        assert!(
+            data.len() >= 16384 && expected.starts_with(data),
+            "{stream}: invalid or insufficient ordered data"
+        );
+    }
+    let sample = |label| {
+        native
+            .samples
+            .iter()
+            .find(|s| s.label == label)
+            .expect("required sample absent")
+    };
+    assert_eq!(sample("idle").pending, [false, false]);
+    let before = sample("armed-before");
+    assert_eq!(before.pending, [true, true]);
+    let grant = native.progress_grant.unwrap();
+    let progress = sample("progress-after");
+    assert_eq!(progress.pending, [true, true]);
+    assert!(before.after <= grant);
+    for received in native.progress_received {
+        let tick = received.expect("missing actual Worker receipt");
+        assert!(grant <= tick && tick <= progress.before);
+    }
+    if mode == "native-stop" {
+        let pre = sample("stop-before");
+        let post = sample("stop-after");
+        assert_eq!(pre.pending, [true, true]);
+        assert_eq!(post.pending, [true, true]);
+        assert!(progress.after <= pre.before);
+        assert!(pre.after <= cap.stop_before.unwrap());
+        assert!(post.before >= cap.stop_after.unwrap());
+        assert_eq!(terminal.status, "stopped");
+        assert_eq!(
+            terminal.command_execution_state,
+            Some(ShellCommandExecutionState::Completed)
+        );
+    } else {
+        let deadline_lo = cap.start_before + timeout as i64 * p1_observer::frequency();
+        let deadline_hi = cap.start_after + timeout as i64 * p1_observer::frequency();
+        let post = sample("timeout-after");
+        assert!(progress.after <= deadline_lo);
+        assert!(post.before >= deadline_hi);
+        assert_eq!(post.pending, [true, true]);
+        assert!(cap.stop_before.is_none() && cap.stop_after.is_none());
+        assert_eq!(terminal.status, "timeout");
+        assert_eq!(
+            terminal.command_execution_state,
+            Some(ShellCommandExecutionState::TimedOut)
+        );
+    }
+    println!("NATIVE_IO_OVERLAP=PASS (controlled backpressure; direct owned Worker child)");
+    println!("DUAL_STREAM_PROGRESS_IN_PENDING_WINDOW=PASS");
+}
+#[test]
+#[ignore = "requires pinned, owned native Worker guard"]
+fn p1_guarded_native_stop() {
+    p1_native_control("native-stop");
+}
+#[test]
+#[ignore = "requires pinned, owned native Worker guard"]
+fn p1_guarded_native_timeout() {
+    p1_native_control("native-timeout");
 }
 
 fn p1_stream_case(mode: &str) {

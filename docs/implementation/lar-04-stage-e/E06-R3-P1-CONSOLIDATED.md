@@ -1,13 +1,13 @@
 # E06-R3-P1-CONSOLIDATED — Windows Worker 执行可靠性集中整改与验收
 
-状态：生产整改与本地回归完成（11 个测试，6 个真实 Worker 测试包含 13 个子场景），P1/E06 仍 BLOCKED：Stop/Timeout 独立内核 I/O 跨边界证据缺失，最终独立综合复审尚未开始。不得据此提交、集成、发布或宣称 P1 整体 PASS。
+状态：Windows Worker 专项技术验收 CLOSED / APPROVE（2026-12-10）。生产整改、原回归及新增联合竞争回归通过，新增差异针对性独立核查正式 APPROVE；不再开启本专项整改轮次。P1 Windows Worker 范围关闭，不等于 E06 整体准出、跨平台回归或集成完成。当前新增测试候选未提交、未集成、未发布。
 
 ## 边界与基线
 
-- 遵循主项目现行 docs/DEVELOPMENT_GOVERNANCE.md v1.0，用户本轮集中开发授权；单一综合记录，不建立逐项准入/审计轮次。
+- 当前执行规范为 docs/DEVELOPMENT_GOVERNANCE.md v2.0；既有技术、安全和验收合同及用户授权继续有效。
 - 独立 Worktree: E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e25ed749-4002c850-7a38cd8f。
 - Git HEAD e2a03f14d5c741126e6ba8bfd6a94923b03d4f34；以冻结 R8 **实际产品候选**重建（不是仅 checkout HEAD），编辑前核对 3339/3339 项；R8 product-final-sha256.txt SHA256 e79ae24a5dbf97c8b7c182a5ee8bda3f26e6459ebf1073ea5f93252a017f5daf。R4–R10 原始事实及已通过证据沿用，未重跑无关专项。历史 Worktree、原守卫、原始证据未修改。
-- 本阶段仅合成夹具、真实本地 Worker、离线构建；无 Git stage/commit/merge/push、真实 Provider、凭据操作、系统安全策略、部署或其他专项。
+- 合成夹具、真实本地 Worker、离线构建。先前阶段未提交；本轮按明确授权已本地提交主目录规范 `9ed6df948540212d1606fed370e175149b7e526d`，及独立 Worktree 检查点 `4ba428a1a26da8825e73dd812430132ad13c54ac`。之后的竞争测试改动未提交；无 merge/push、真实 Provider、凭据操作、系统安全策略修改、部署或其他专项。
 
 ## 源码整改
 
@@ -41,7 +41,7 @@ cargo test --locked --offline --no-run -p webcodex-runner --jobs 1 --message-for
 
 ## 剩余门禁与低风险事项
 
-- R6/R5 明确要求 Stop/Timeout 时存在有身份、独立证实的真实内核 I/O 区间跨越 Stop 请求/真实超时边界；已测生命周期回归明确输出 KERNEL_IO_OVERLAP=NOT_PROVEN。不能用用户态 QPC begin/end、进程活着、单次 GetThreadIOPendingFlag 或 Job accounting=0 代替该证据，也不能通过重跑筛样。需在现有安全边界内实现确定性、可核验的独立 I/O 观测，保持原预算和受控所有权；若现有权限/观测设施无法完成，保留 BLOCKED，不降低合同。尚未开展最终冷上下文综合复审（用户要求完成全部适用验收后再安排）。
+- R6/R5 要求 Stop/Timeout 时存在有身份、独立证实的真实内核 I/O 区间跨越控制边界。原生命周期回归为 NOT_PROVEN；后续直接 Worker 补证见下方实际结果，待独立复审判断是否充分覆盖强制合同。不得把控制背压测试解释为未经干预的 PowerShell 负载实验。最终冷上下文综合复审尚未开始。
 - 低风险/未证实事项：共享 reader 非 Windows 回归、异常环境配置中的非目标扩展边界以及各后代独立 signal（不由 accounting=0 推断）；不另设专项或扩大生产修改。仅有明确失败/证据缺口才作后续必要变更。
 
 ## 内核 I/O 竞争验证的技术进展（v2.0 生效后）
@@ -52,4 +52,38 @@ cargo test --locked --offline --no-run -p webcodex-runner --jobs 1 --message-for
 
 原型源码 SHA256 `e2c79f2f6a23e928be38f35647ebc10a6e1f1fe8e39c025c0a7e8a9b1d3ec0a2`；exe SHA256 `262f11c464845b4f3cec49deced44f2c54a45e7de6ec6e0fd6d26133f1d56d90`；原始日志 `target/e06-p1-consolidated/p1-pipe-pending-probe.log` SHA256 `58de107a3eaebcc6073e8a9e6ac97ce5b486b794d9e5970b2072759a10f4b1be`。离线 rustc 复用既有 windows-sys 0.61.2 依赖工件，未改生产代码或运行真实 Provider。
 
-结论：集中整改取得实质性生产源码修改、测试和真实 Worker 回归；配置确定性、Profile/init、终态生产方关闭、Unconfirmed 的已列反证通过；Stop/Timeout 生命周期已验证但独立内核重叠未证明。P1/E06 BLOCKED，非整体准出。
+## 真实 Worker 内核 I/O 竞争回归
+
+检查点之后新增 `p1_native_writer.rs`、`p1_native_io.rs`、`p1_native_io_guard.rs` 及现有 Worker 测试与 test-only 观测入口。没有改变非测试构建的控制流程、生产超时、清理预算或安全合同。
+
+测试通过 JobManager 的正常 configured shell 入口直接启动固定指纹的原生夹具（不是 PowerShell 后代）。夹具的真实 stdout/stderr 各一个独立线程，先写 8192 字节带 nonce 的前缀，再握手等待，随后各执行唯一一个 1 MiB 同步 WriteFile。仅 test-only reader 限制前缀后读取，直到真实 tree cleanup 决策后解除；此受控背压用于确定性建立 I/O 竞争，不代表自然负载。根据仍由 ManagedChild 持有的直接进程身份，保留两个已核对 PID/TID 的原生线程句柄。空闲 pending 双 false；同一写请求在控制边界前后 GetThreadIOPendingFlag 双 true。实际 Stop flag 写入由同一观测锁包围，Timeout 在真实 job-wide deadline 分支之后、tree cleanup 之前观测；没有新增生产等待。终态后原生线程句柄及 direct child 均 signaled，所属 Job 树清空。
+
+| 用例 | 原期限 | 实际结果 | 时间证据 |
+|---|---:|---|---|
+| p1_guarded_native_stop | 15 s | PASS，stopped | 10 MHz QPC；stop_before=911977138338, stop_after=911977138339；双 pending 的 pre.after=911977138337, post.before=911977138339（同一 tick 允许等号，调用次序明确） |
+| p1_guarded_native_timeout | 5 s | PASS，timeout | 双 pending 前观测较最早真实截止早 4975.3906 ms；后观测较最晚截止晚 0.1942 ms；同一写请求保持 pending 的下界 4975.5864 ms |
+
+2/2 原生回归通过；每个 stdout/stderr 前缀各 8192 B；terminal_count=1、worker_count=0、pending=0、delivery/heartbeat join=2、receiver_disconnected=true、cleanup=Some((true,0,0,false))、外层 guard 自然空树、direct signal、无应急清理。两个写线程均 signaled。无需系统级跟踪、权限提升或外部服务。独立复审尚未执行；不能由本次 direct child 证明所有 PowerShell 后代在任意自然负载下同样竞争。
+
+构建：首次 test-only reader 包装变量作用域错误（E0308），修复后 cargo locked offline no-run PASS。最终测试 exe SHA256 `155a90a945f3e2bf0492c314fea2c84f384301f33ca848ff4d5f6a8715d3f0b3`，保存为 target/e06-p1-consolidated/native-worker-test-155a90a9.exe。历史 R8 consolidated 测试 exe 的可变 Cargo target 路径被新构建更新，旧记录仍保留原指纹与结果，不声称旧二进制仍可按原路径复跑。
+原生 fixture SHA256 `98d39529ee27000116a86256e62039af457d628175cc1d61068487682675bb05`，guard SHA256 `210b4f7cc4e36e90efec2f119c5e598cd348d12c5ba96bbf2eedad39003350f3`，guard-inputs SHA256 `35155ddc8a2529421a77361eef56e461cff5ab5cb0d58dd3af76c194319e664c`。
+证据：target/e06-p1-consolidated/native-guarded-runs/native-{stop,timeout}/evidence/native-{stop,timeout}/native-io.txt；分别 SHA256 `acaa6e4a705975bdbf3996a23895cd4711b31d328ba8dee837f40eb8ac6939ff`、`e5dd41e67f89ad6173e22c103b014221285c7f6af7828ec6e1f5244e262e3464`。同目录原始 summary、updates、worker-events、全流、握手；外层 native-guard-*.log。原始时间与终态证据二次计算核对 PASS；源码 diff --check PASS。
+
+## 双流实际推进与内核竞争联合回归
+
+前次独立复审（独立 Worktree 报告 E06-R3-P1-INDEPENDENT-REVIEW.md）为 PARTIAL，已确认原生 I/O 跨界但同窗口双流推进未证实。按用户授权，仅调整四个 test-only 文件：p1_native_writer.rs、p1_native_io.rs、p1_observer.rs、p1_windows_worker.rs。守卫源码、非测试生产逻辑、15s/5s Job 预算、原清理期限和进程所有权保持不变。
+
+每流先写 seq=0000 的 8192 B 前缀，再在握手后执行唯一一次 1 MiB WriteFile（128 个 8192 B 逻辑帧 seq=0001..0128，带 nonce/stream/序号及确定性填充）。独立双 pending 确认后，测试 Reader 才允许再读一个完整帧；实际 Worker 接收该帧的 QPC 由 capture_chunks 记录，两流接收后再次核验同一请求双 pending，之后才调用 Stop 或等待原 5s deadline。终态全流按独立构造的预期字节前缀验证，不强求被中断写入的未交付后缀。
+
+| 用例 | 每流实际收到 | grant→stdout/stderr | 进展后仍 pending 的观测下界 | 终态 |
+|---|---:|---|---:|---|
+| Stop（15s） | 16384 B，seq 0/1 | 10.295 / 10.2951 ms | 0.025 ms，跨实际 Stop | stopped，PASS |
+| Timeout（5s） | 16384 B，seq 0/1 | 12.1847 / 12.1848 ms | 4962.158 ms，跨实际 deadline | timeout，PASS |
+
+Stop QPC：armed.after=921584436750，grant=921584436813，receipt=[921584539763,921584539764]，progress-after=[921584543829,921584543844]，stop_before=921584544093，stop_after=921584544094，post.before=921584544094。Timeout QPC：armed.after=921593033730，grant=921593033781，receipt=[921593155628,921593155629]，progress-after=[921593170826,921593170843]，deadline=[921642786979,921642786986]，timeout-after.before=921642792423。两侧原生 pending 双 true、idle 双 false。10 MHz QPC。无主动 Stop 混入 Timeout。
+
+两项首次运行即 PASS，独立字节复算每流 16384 B 均 exact_prefix=PASS；终态唯一、线程与直接进程 signaled、Job 自然空树、worker_count=0、pending=0、两生产线程 join、receiver 自然断开、无应急清理。离线 locked no-run 构建 PASS，git diff --check PASS。原始测试及原生观测的历史证据保留；未重复无关回归。新证据仍限定于受控直接 Worker 子进程，不代表任意自然 PowerShell 后代负载；共享 Reader 非 Windows 回归未执行。
+
+证据根 target/e06-p1-consolidated/joint-guarded-runs/native-{stop,timeout}/evidence/native-{stop,timeout}/，native-io.txt SHA256 分别 0b61e5b756f3c649bd489b031c24f0fafc6f7b72834cdbd75bac0178a948bd81、9e74c13fe3f8f10f7718f5f76f687e43e24e72e47394a7dea9213866a3b103a5。保留 summary、updates、全流、worker-events、握手、外层 joint-guard-*.log 与 joint-worker-build.*。归档 joint-worker-test-fc1a7bf2.exe SHA256 fc1a7bf207004b31e9d7fff41fc391523f1ce7cca671712901c898071039f9da；fixture 259e87fd2bc392869645558efa36494cbc77ff8716e3c12c09c9b492d8ce22ad；guard 292716d60e20cd5b4dfe0cf53b9d23462024b6e9a6842a2cbb32d82c62bca245；joint-guard-inputs.json 92a172c26d26f8bd74f10a7c5fe46a03fbed3847aa0a79bf98711bace05208dc。HEAD 4ba428a1，staged=0；本轮未提交。
+
+结论：独立复审指出的联合竞争缺口已有直接实证补齐，两项实际测试与原始证据复算均 PASS。最终独立增量核查 Run wc_agent_run_CWUmGboLg0cTQRwmCjmKqLhzczbzzanqqkyh_b9ZT_s 已 completed/end_turn，正式 APPROVE；24 项审查输入与 7 项不变文件一致，专项技术关闭。前两次独立审查尝试未完成，不计入有效裁决。详细裁决已更新于独立审查 Worktree 的 E06-R3-P1-INDEPENDENT-REVIEW.md。共享 Reader 非 Windows 回归仍是集成前覆盖事项；未获授权执行提交、集成、推送或其他专项。本次仅更新既有记录，不修改源码。

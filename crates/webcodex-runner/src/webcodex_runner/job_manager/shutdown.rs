@@ -330,10 +330,9 @@ impl JobManager {
             (job.child.clone(), job.stop_requested.clone())
         };
         #[cfg(all(test, windows))]
-        super::p1_observer::stop_before(job_id);
+        super::p1_observer::store_stop(job_id, &stop_requested);
+        #[cfg(not(all(test, windows)))]
         stop_requested.store(true, Ordering::SeqCst);
-        #[cfg(all(test, windows))]
-        super::p1_observer::stop_after(job_id);
         self.update_and_send(
             job_id,
             RunnerJobDelta {
