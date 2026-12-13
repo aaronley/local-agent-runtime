@@ -1,16 +1,28 @@
 # Windows Unified Local Preview (#1394)
 
-This is an **unsigned Windows x64 test installer** built locally or by the
-dedicated GitHub Actions Preview workflow, not an official WebCodex release. It exists to validate the official v0.4.3 Desktop -> v0.5
-migration **before** any v0.5.1 publication. Never present it as a published
-upgrade or use it without an independent recovery backup.
+This is an **unsigned Windows x64 test installer**, not an official WebCodex
+release. The current `main` source version is 0.5.1. The local-preview path was
+designed to validate the exact official v0.4.3 Desktop -> v0.5 migration bridge;
+it is not a general-purpose upgrade path for existing Environment-backed 0.5.x
+installations. Never present it as a published release or use it without an
+independent recovery backup.
 
 ## Build on Windows x64 (no CI required)
 
-Requirements: Windows x64, Rust/Cargo, Node.js 22, Python 3.12 (py -3.12),
-NSIS 3.13 (makensis.exe), 7-Zip (7z.exe, including Chocolatey's bundled
-copy), and a **clean committed** WebCodex checkout.
-From the repository root on fix/1394-windows-v043-upgrade:
+Requirements: native Windows x64, Rust/Cargo, Node.js 22, Python 3.12, NSIS
+3.13 or newer (`makensis.exe`), 7-Zip (`7z.exe`), and a **clean committed**
+WebCodex checkout. The default tool locations are detected automatically. A
+non-admin, user-local toolchain can be selected explicitly:
+
+```powershell
+$env:WEBCODEX_PYTHON312 = 'D:\tools\python312\python.exe'
+$env:WEBCODEX_NSIS = 'D:\tools\NSIS-3.13\makensis.exe'
+$env:WEBCODEX_7ZIP = 'D:\tools\7-Zip\7z.exe'
+```
+
+The builder validates Python 3.12 and NSIS 3.13+ before compiling. From the
+repository root on any clean, committed Windows x64 branch/commit (including
+`main`):
 
     .\scripts\build_windows_unified_preview.ps1
 
@@ -27,9 +39,9 @@ target\unified-preview\<12-char-commit> before rebuilding.
 
 Output files (inside target\unified-preview\<12-char-commit>):
 
-    webcodex-unified-LOCAL-PREVIEW-<sha12>-v0.5.0-win32-x64.exe
-    webcodex-unified-LOCAL-PREVIEW-<sha12>-v0.5.0-win32-x64.exe.sha256
-    webcodex-unified-LOCAL-PREVIEW-<sha12>-v0.5.0-win32-x64.exe.provenance.json
+    webcodex-unified-LOCAL-PREVIEW-<sha12>-v<version>-win32-x64.exe
+    webcodex-unified-LOCAL-PREVIEW-<sha12>-v<version>-win32-x64.exe.sha256
+    webcodex-unified-LOCAL-PREVIEW-<sha12>-v<version>-win32-x64.exe.provenance.json
     candidate-final\source-manifest.json
     candidate-final\SHA256SUMS
 
@@ -40,12 +52,11 @@ component probe. These values do **not** pretend to be CI provenance.
 ## GitHub Actions CI Preview (no Release or tag)
 
 The opt-in workflow [Windows Unified LOCAL PREVIEW](../.github/workflows/windows-unified-preview.yml)
-can build an unsigned Windows x64 acceptance candidate on GitHub-hosted Windows.
-Before this workflow is merged into the default branch, it is triggered only
-by same-repository updates to `fix/1394-windows-v043-upgrade` / PR #1405.
-After merging, a maintainer can use **Actions -> Windows Unified LOCAL PREVIEW ->
-Run workflow** to build the default branch manually. No tag, GitHub Release,
-installer signing or deployment is performed.
+is bound to the upstream repository `yyjeqhc/webcodex` and its dedicated
+workflow identity. It deliberately rejects dispatches from forks, including
+`aaronley/local-agent-runtime`; use the local Windows build above for this
+repository. No tag, GitHub Release, installer signing or deployment is part of
+this local-preview flow.
 
 Open the successful workflow run under **Actions**, find **Artifacts**, and
 select the `windows-unified-LOCAL-PREVIEW-<run-id>-<attempt>` ZIP. The ZIP
@@ -76,13 +87,30 @@ These self-asserted local SHA-256 hashes provide **integrity**, not
 **publisher authentication**. Only use binaries you compiled yourself on a
 trusted machine. Do not distribute Preview builds as official releases.
 
+## Supported installation scope
+
+- Fresh installation on a disposable Windows VM or a dedicated test Windows
+  user is the preferred trial path.
+- The only in-place legacy bridge covered by this local-preview contract is the
+  official, clean Windows v0.4.3 installation at Git SHA `b96a59a712ca`; an
+  unconfigured installation with no saved Environment or setup journal is also
+  eligible for the package-only transaction.
+- Do **not** use this unsigned preview to upgrade an existing Environment-backed
+  v0.5.1 installation. The package transaction explicitly requires the original
+  Environment owner's published-provenance upgrade path and rejects this
+  local-preview candidate.
+
 ## Before running the installer
 
 1. Confirm that the old CLI, Server and Runner are official Windows v0.4.3
    (Git SHA b96a59a712ca) and the target belongs to the current user.
 2. Make a **consistent** Server SQLite backup (stop writers or use SQLite's
    backup API); preserve the installed program directory, Desktop state, Runner
-   config/registries, Project IDs and Tunnel credentials. Verify recovery.
+   config/registries, Project IDs, Tunnel credentials and any external data or
+   project directories. Use the operator checklist in
+   [Windows trial backup and rollback](windows-unified-trial-operations.zh-CN.md).
+   The CLI `environment backup-manifest` is metadata-only: it contains no files
+   and cannot restore an installation.
 3. Record Runner client_id, registered Project IDs, Tunnel profile IDs, Server
    history row counts, and installed binary hashes. Save a sanitized baseline
    outside the installation directory before beginning the upgrade.
@@ -97,9 +125,12 @@ trusted machine. Do not distribute Preview builds as official releases.
    Reconnect the original Runner and, if offered, complete the Environment import.
    Compare Client/Project/Tunnel IDs, credentials and history before and after a
    restart, and confirm that the Server reports the original Runner as online.
-7. On failure, retain windows-package-upgrade.json,
-   windows-package-prepared.json and upgrade-backups/ intact. Binary rollback
-   does not automatically reverse Desktop data imports or recover live Jobs.
+7. On failure, retain `windows-package-upgrade.json`,
+   `windows-package-prepared.json` and `upgrade-backups/` intact. The sealed
+   package transaction backs up the four managed program executables only; it
+   does not back up or restore user data, reverse Desktop data imports, or
+   recover live Jobs. Manual rollback boundaries and commands are documented in
+   [Windows trial backup and rollback](windows-unified-trial-operations.zh-CN.md).
 
 A passing local build, unit test or installer-classify result is **not** native
 end-to-end upgrade acceptance. The full path remains to be tested on Windows.

@@ -109,3 +109,5 @@ protocol field、兼容名称和实现 invariant；普通用户不需要为了�
 - [手动多窗口协作](agent/manual-window-collaboration.md)
 - [Runtime API 指南](agent/runtime-api-guidelines.md)
 - [发布流程](agent/release-process.md)
+- [Windows Unified Local Preview](windows-unified-local-preview.md) —— unsigned Windows x64 试用构建、源码清单与安装适用范围
+- [Windows 试用安装：安装前备份与回滚](windows-unified-trial-operations.zh-CN.md) —— 安装前恢复材料、程序级事务备份及回滚边界

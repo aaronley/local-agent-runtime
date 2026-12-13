@@ -111,3 +111,5 @@ and implementation invariants that ordinary users should not need to learn.
 - [Manual multi-window collaboration](agent/manual-window-collaboration.md)
 - [Runtime API guidelines](agent/runtime-api-guidelines.md)
 - [Release process](agent/release-process.md)
+- [Windows Unified Local Preview](windows-unified-local-preview.md) — unsigned Windows x64 trial build, exact-source manifest, and supported installation scope
+- [Windows trial backup and rollback (简体中文)](windows-unified-trial-operations.zh-CN.md) — pre-install recovery materials and package rollback boundaries
