@@ -2471,9 +2471,34 @@ fn unbound_oauth_issuance_rejects_disabled_user_and_revoked_client_atomically() 
         .unwrap();
     assert_eq!(access_count, 0);
 
-    // Re-enable user, then revoke the client row directly (simulating a TOCTOU
-    // race where client authentication preceded revocation): both refresh paths fail closed.
+    // Re-enable user, verify `disabled = 0` with `disabled_at IS NOT NULL` still
+    // fails closed (matching `UserRecord::is_disabled()`), then clear `disabled_at`
+    // and revoke the client row directly (TOCTOU defense).
     db.set_user_disabled(&user.id, false, now + 10).unwrap();
+    db.conn_for_tests()
+        .execute(
+            "UPDATE users SET disabled_at = ?2 WHERE id = ?1",
+            rusqlite::params![user.id, now + 10],
+        )
+        .unwrap();
+    assert!(matches!(
+        db.reuse_oauth_refresh_token(
+            None,
+            &refresh.token_hash,
+            &client.client_id,
+            now + 12,
+            86_400,
+            &make_access("disabled-at-only-reuse"),
+        )
+        .unwrap(),
+        ReusableRefreshResult::Revoked
+    ));
+    db.conn_for_tests()
+        .execute(
+            "UPDATE users SET disabled_at = NULL WHERE id = ?1",
+            rusqlite::params![user.id],
+        )
+        .unwrap();
     db.conn_for_tests()
         .execute(
             "UPDATE oauth_clients SET revoked_at = ?2 WHERE client_id = ?1",

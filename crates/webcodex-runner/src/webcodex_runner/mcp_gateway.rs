@@ -131,8 +131,11 @@ enum ProviderBackend {
 struct ProviderConnection {
     // The RMCP service is dropped before its runtime and backend. ManagedChild
     // remains the sole owner of STDIO process-tree termination and reaping.
-    client: RunningService<RoleClient, ClientConfig>,
-    runtime: tokio::runtime::Runtime,
+    // Both `client` and `runtime` are wrapped in `Option` so `terminate()` /
+    // `Drop` can shut down the owned Tokio runtime safely even when called from
+    // inside an outer Tokio `block_on` context.
+    client: Option<RunningService<RoleClient, ClientConfig>>,
+    runtime: Option<tokio::runtime::Runtime>,
     backend: ProviderBackend,
     reader_fault: Arc<Mutex<TerminalObservation>>,
     diagnostics: Arc<Mutex<ProviderObservation>>,
@@ -1008,21 +1011,46 @@ impl ProviderConnection {
                     "provider_runtime_unavailable",
                 )
             })?;
-        let (endpoint, extra_root_cert_der) = runtime
-            .block_on(resolve_and_pin_endpoint(url, timeout))
-            .map_err(|code| setup_failure(&diagnostics, ProviderFailureStage::Spawn, code))?;
-        let remaining = timeout
+        let (endpoint, extra_root_cert_der) =
+            match runtime.block_on(resolve_and_pin_endpoint(url, timeout)) {
+                Ok(resolved) => resolved,
+                Err(code) => {
+                    // Do not block in `Runtime::drop` waiting on a hung OS DNS
+                    // `getaddrinfo` worker after `DNS_RESOLUTION_TIMEOUT_CAP`.
+                    runtime.shutdown_background();
+                    return Err(setup_failure(
+                        &diagnostics,
+                        ProviderFailureStage::Spawn,
+                        code,
+                    ));
+                }
+            };
+        let remaining = match timeout
             .checked_sub(started.elapsed())
             .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| {
-                setup_failure(
+        {
+            Some(remaining) => remaining,
+            None => {
+                runtime.shutdown_background();
+                return Err(setup_failure(
                     &diagnostics,
                     ProviderFailureStage::Spawn,
                     "provider_timeout",
-                )
-            })?;
-        let client = build_pinned_http_client(&endpoint, remaining, extra_root_cert_der.as_deref())
-            .map_err(|code| setup_failure(&diagnostics, ProviderFailureStage::Spawn, code))?;
+                ));
+            }
+        };
+        let client =
+            match build_pinned_http_client(&endpoint, remaining, extra_root_cert_der.as_deref()) {
+                Ok(client) => client,
+                Err(code) => {
+                    runtime.shutdown_background();
+                    return Err(setup_failure(
+                        &diagnostics,
+                        ProviderFailureStage::Spawn,
+                        code,
+                    ));
+                }
+            };
         let reader_fault = Arc::new(Mutex::new(TerminalObservation {
             stage: ProviderFailureStage::Initialize,
             first: None,
@@ -1155,15 +1183,15 @@ impl ProviderConnection {
         })();
         match setup {
             Ok(client) => Ok(Self {
-                client,
-                runtime,
+                client: Some(client),
+                runtime: Some(runtime),
                 backend: ProviderBackend::StreamableHttp(handle),
                 reader_fault,
                 diagnostics,
                 terminated: false,
             }),
             Err(error) => {
-                handle.close_best_effort(&runtime);
+                handle.close_best_effort_and_shutdown(Some(runtime));
                 Err(error)
             }
         }
@@ -1461,8 +1489,8 @@ impl ProviderConnection {
         })();
         match setup {
             Ok((client, runtime, reader_fault)) => Ok(Self {
-                client,
-                runtime,
+                client: Some(client),
+                runtime: Some(runtime),
                 backend: ProviderBackend::Stdio(child),
                 reader_fault,
                 diagnostics,
@@ -1514,10 +1542,18 @@ impl ProviderConnection {
         timeout: Duration,
         max_description_bytes: usize,
     ) -> Result<Vec<McpGatewayTool>, ProviderFailure> {
-        let response = self.runtime.block_on(async {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| ProviderFailure::before_send("provider_unavailable"))?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| ProviderFailure::before_send("provider_unavailable"))?;
+        let response = runtime.block_on(async {
             tokio::time::timeout(
                 timeout,
-                self.client
+                client
                     .peer()
                     .list_all_tools_with_max_pages(MCP_GATEWAY_MAX_TOOLS_LIST_PAGES),
             )
@@ -1594,8 +1630,16 @@ impl ProviderConnection {
         allow_resource_links: bool,
         allow_embedded_resources: bool,
     ) -> Result<McpGatewayToolResult, ProviderFailure> {
-        let response = self.runtime.block_on(async {
-            tokio::time::timeout(timeout, self.client.peer().call_tool(params)).await
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| ProviderFailure::before_send("provider_unavailable"))?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| ProviderFailure::before_send("provider_unavailable"))?;
+        let response = runtime.block_on(async {
+            tokio::time::timeout(timeout, client.peer().call_tool(params)).await
         });
         let provider_result = match response {
             Err(_) => {
@@ -1694,23 +1738,37 @@ impl ProviderConnection {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retiring = true;
+        self.client.take();
+        let runtime = self.runtime.take();
         match &mut self.backend {
             ProviderBackend::Stdio(child) => {
                 // ManagedChild remains the sole process-tree owner. Termination and
                 // reaping share one bounded deadline; the RMCP service/runtime are
-                // dropped immediately afterward and never outlive this child.
+                // shut down safely without panicking inside an outer Tokio runtime.
                 let exited = terminate_owned_provider_child(child);
+                shutdown_owned_runtime(runtime);
                 update_provider_diagnostics(&self.diagnostics, |snapshot| {
                     retire_provider_snapshot(snapshot, exited);
                 });
             }
             ProviderBackend::StreamableHttp(handle) => {
-                handle.close_best_effort(&self.runtime);
+                handle.close_best_effort_and_shutdown(runtime);
                 update_provider_diagnostics(&self.diagnostics, |snapshot| {
                     retire_provider_snapshot(snapshot, true);
                 });
             }
         }
+    }
+}
+
+fn shutdown_owned_runtime(runtime: Option<tokio::runtime::Runtime>) {
+    let Some(runtime) = runtime else {
+        return;
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        runtime.shutdown_background();
+    } else {
+        runtime.shutdown_timeout(Duration::from_secs(1));
     }
 }
 

@@ -478,7 +478,7 @@ Result 中的 recovery 字段只描述下一次**显式**调用的安全建议�
 
 ### 内建 local MCP gateway
 
-hosted Server 可以通过同一个 `/mcp` 暴露 Runner-owned 本地 stdio MCP provider。有权限的 caller 使用单一 `mcp_tool` 来 list、describe、call 已配置 provider；provider process/instance identity 与 schema-revision state 都留在内部。
+hosted Server 可以通过同一个 `/mcp` 暴露 Runner-owned MCP provider（本地 stdio 或远程 Streamable HTTP）。有权限的 caller 使用单一 `mcp_tool` 来 list、describe、call 已配置 provider；provider process/instance identity、远程 URL 与 schema-revision state 都留在内部。
 
 在 Runner 的 `[mcp]` 中配置 provider。访问需要显式 `mcp:local` permission；hosted OAuth client 通过 `webcodex connect ... --oauth-local-mcp` opt in。Provider compatibility 细节见 [Runner](RUNNER.zh-CN.md#provider-side-gateway-v1-compatibility)。
 Provider 是 Runner 级资源，不是由 Project 选定的工具。新的 Gateway 调用必须同时
@@ -897,10 +897,7 @@ Goal Plan 隐藏时目标轮询间隔为 30 秒，仍保留 75 秒观测租约�
 消费；Host 接受不等于新模型回合。假时钟本地测试不能证明 ChatGPT 后台调度或无人确认续接。
 ## Runner 管理的出站 MCP Provider
 
-Runner 可以通过 **stdio** 启动已配置的 MCP Provider，并由本地 MCP Gateway
-以受限形式提供其工具目录和工具结果。Gateway 使用官方 Rust rmcp SDK 处理
-协议消息，同时通过 WebCodex 自定义 Transport 保留 ManagedChild 对 Provider
-整个进程树的唯一所有权。
+Runner 可以通过 **stdio** 启动本地已配置的 MCP Provider，或通过原生 **Streamable HTTP**（`transport = "streamable_http"`）连接远程 HTTPS MCP Provider，并由 MCP Gateway 以受限形式提供其工具目录和工具结果。Gateway 使用官方 Rust rmcp SDK 处理协议消息，同时通过 WebCodex 自定义 Transport 保留 ManagedChild 对本地 Provider 整个进程树的唯一所有权，并对远程 HTTP 连接强制执行 HTTPS、TLS 校验、禁重定向、SSRF/DNS 固定与受控环境变量密钥注入。配置与安全边界见 [Runner MCP Provider 配置](RUNNER.zh-CN.md#本地与远程-mcp-provider)。
 
 当前出站能力有意保持为有限子集，而不是通用 MCP 客户端：
 
@@ -934,8 +931,9 @@ Runner 可以通过 **stdio** 启动已配置的 MCP Provider，并由本地 MCP
   可以重新连接，并且必须在分发前重新校验工具 Schema。
 
 Gateway 并不是通用 MCP 代理：当前不单独暴露 resources/* 或 prompts/* 操作。
-当前出站 Provider 实现也不包含原生 Streamable HTTP 传输；通过外部 stdio 适配器
-接入不等于原生 HTTP 支持。
+出站 Provider 已支持显式配置 `transport = "streamable_http"` 的原生 Streamable HTTP
+传输（强制 HTTPS/TLS、禁重定向、SSRF/DNS 固定与受控环境变量密钥注入）；外部 stdio
+适配器不等同于原生 HTTP 传输合同。
 
 Gateway 回归测试使用受控 Fake Provider，其中包括模拟 GitHub MCP 文件读取所用
 EmbeddedResource 行为的测试夹具。这些测试验证 WebCodex 对结果类型和故障恢复合同

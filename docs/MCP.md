@@ -580,7 +580,7 @@ Recovery fields in a result describe the next safe **explicit** call. They never
 
 ### Built-in local MCP gateway
 
-A hosted Server can expose Runner-owned local stdio MCP providers through the same `/mcp` endpoint. Authorized callers use the single `mcp_tool` entry to list, describe, and call configured providers; provider process/instance identities and schema-revision state stay internal.
+A hosted Server can expose Runner-owned MCP providers (local stdio or remote Streamable HTTP) through the same `/mcp` endpoint. Authorized callers use the single `mcp_tool` entry to list, describe, and call configured providers; provider process/instance identities, remote URLs, and schema-revision state stay internal.
 
 Calls sharing a provider connection wait up to two seconds within the original request deadline. If `provider_busy` reports `dispatchState=not_started`, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile `outcome_unknown` before repeating an effect.
 
@@ -1115,11 +1115,7 @@ acceptance alone does not prove a fresh model turn. Local fake-clock tests do no
 establish ChatGPT background scheduling or unattended continuation.
 ## Runner-owned outbound MCP providers
 
-The Runner can launch configured MCP providers over **stdio** and expose their
-bounded tool inventory and tool results through the local MCP Gateway. The
-Gateway uses the official Rust rmcp SDK for protocol messages and a WebCodex
-transport adapter so ManagedChild remains the sole owner of provider process
-trees.
+The Runner can launch configured MCP providers over **stdio** or connect to remote HTTPS providers over native **Streamable HTTP** (`transport = "streamable_http"`) and expose their bounded tool inventory and tool results through the MCP Gateway. The Gateway uses the official Rust rmcp SDK for protocol messages and WebCodex transport adapters so ManagedChild remains the sole owner of local provider process trees and remote HTTP connections enforce HTTPS, TLS, no-redirect, SSRF/DNS-pinning, and secret-only header injection. See [Runner MCP provider configuration](RUNNER.md#local-and-remote-mcp-providers) for configuration and security bounds.
 
 The current outbound surface is intentionally narrower than a general MCP
 client:
@@ -1171,8 +1167,10 @@ client:
 
 This is not a general-purpose MCP proxy: standalone resources/* and
 prompts/* operations are not exposed by the Gateway. Native Streamable HTTP
-transport is not part of the current outbound provider implementation; an
-external stdio adapter does not count as native HTTP support.
+outbound transport is supported with explicit `transport = "streamable_http"`
+configuration under fail-closed HTTPS/TLS/no-redirect/SSRF/DNS-pinning and
+secret-only header injection rules; an external stdio adapter does not replace
+those native transport contracts.
 
 Gateway regression tests use controlled fake providers, including fixtures
 matching the EmbeddedResource behavior used by GitHub MCP file reads. These

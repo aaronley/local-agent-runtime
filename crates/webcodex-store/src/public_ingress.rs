@@ -195,7 +195,7 @@ fn validate_spec(spec: &PublicIngressEntrySpec) -> anyhow::Result<()> {
 }
 pub(crate) fn owner_enabled(conn: &Connection, user_id: &str) -> anyhow::Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND disabled=0)",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND disabled=0 AND disabled_at IS NULL)",
         [user_id],
         |row| row.get(0),
     )?)
@@ -317,7 +317,7 @@ impl Database {
         let Some(entry) = active_entry_for_fence(&conn, fence)? else {
             return Ok(false);
         };
-        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_public_ingress_access b JOIN oauth_access_tokens a ON a.id=b.grant_id JOIN oauth_clients c ON c.client_id=a.client_id JOIN users u ON u.id=c.owner_user_id WHERE b.entry_id=?1 AND b.auth_epoch=?2 AND a.last_used_at IS NOT NULL AND a.revoked_at IS NULL AND a.expires_at>?3 AND c.revoked_at IS NULL AND u.disabled=0 AND u.id=?4)", params![entry.entry_id, entry.auth_epoch, chrono::Utc::now().timestamp(), entry.owner_user_id], |row| row.get(0))?)
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_public_ingress_access b JOIN oauth_access_tokens a ON a.id=b.grant_id JOIN oauth_clients c ON c.client_id=a.client_id JOIN users u ON u.id=c.owner_user_id WHERE b.entry_id=?1 AND b.auth_epoch=?2 AND a.last_used_at IS NOT NULL AND a.revoked_at IS NULL AND a.expires_at>?3 AND c.revoked_at IS NULL AND u.disabled=0 AND u.disabled_at IS NULL AND u.id=?4)", params![entry.entry_id, entry.auth_epoch, chrono::Utc::now().timestamp(), entry.owner_user_id], |row| row.get(0))?)
     }
 
     /// Prepare a new process attempt while closing admission. Only an exact
@@ -536,7 +536,7 @@ fn manual_client_owner_matches(
     client_id: &str,
     owner: &str,
 ) -> anyhow::Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_clients c JOIN users u ON u.id=c.owner_user_id WHERE c.client_id=?1 AND c.dynamic_registration IS NULL AND c.owner_user_id=?2 AND c.revoked_at IS NULL AND u.disabled=0)", params![client_id,owner], |row| row.get(0))?)
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM oauth_clients c JOIN users u ON u.id=c.owner_user_id WHERE c.client_id=?1 AND c.dynamic_registration IS NULL AND c.owner_user_id=?2 AND c.revoked_at IS NULL AND u.disabled=0 AND u.disabled_at IS NULL)", params![client_id,owner], |row| row.get(0))?)
 }
 /// Recheck the request listener under the same writer lock as the grant effect.
 pub(crate) fn client_allowed_on_listener(
@@ -561,7 +561,7 @@ fn bound_client_is_current(
     Ok(conn.query_row("SELECT EXISTS(
         SELECT 1 FROM oauth_public_ingress_clients b JOIN oauth_clients c USING(client_id)
         JOIN users u ON u.id=c.owner_user_id
-        WHERE b.client_id=?1 AND b.entry_id=?2 AND u.id=?3 AND u.disabled=0 AND c.revoked_at IS NULL
+        WHERE b.client_id=?1 AND b.entry_id=?2 AND u.id=?3 AND u.disabled=0 AND u.disabled_at IS NULL AND c.revoked_at IS NULL
         AND ((c.dynamic_registration IS NULL AND b.registration_epoch IS NULL)
           OR (?4 AND b.registration_epoch=?5 AND json_extract(c.dynamic_registration,'$.issuer')=?6)))",
         params![client_id,entry.entry_id,entry.owner_user_id,entry.oauth_dynamic_registration_enabled,entry.auth_epoch,entry.origin], |row| row.get(0))?)

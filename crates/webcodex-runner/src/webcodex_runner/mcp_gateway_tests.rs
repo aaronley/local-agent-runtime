@@ -3230,3 +3230,40 @@ fn protocol_version_compatibility_matrix_accepts_legacy_and_rejects_unknown() {
         assert!(!diagnostics.tools_discovered);
     }
 }
+
+#[test]
+fn stdio_provider_shutdown_and_reload_inside_tokio_runtime_do_not_panic() {
+    let fixture_reload = Fixture::new("normal", 5);
+    let reload_provider = fixture_reload.provider();
+    let listed = fixture_reload.list(&reload_provider);
+    assert!(listed.error.is_none(), "{listed:?}");
+
+    let fixture_shutdown = Fixture::new("normal", 5);
+    let shutdown_provider = fixture_shutdown.provider();
+    let listed = fixture_shutdown.list(&shutdown_provider);
+    assert!(listed.error.is_none(), "{listed:?}");
+
+    // Mirror Runner signal/SCM shutdown and Unix SIGHUP reload executing inside
+    // an outer Tokio `block_on` context with live STDIO provider sessions.
+    let outer_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    outer_rt.block_on(async {
+        fixture_reload
+            .manager
+            .apply_config_candidate(&McpGatewayConfig {
+                request_timeout_secs: 5,
+                max_tool_description_bytes: 64 * 1024,
+                providers: Vec::new(),
+            })
+            .expect("STDIO config reload inside Tokio runtime must succeed");
+        fixture_shutdown.manager.shutdown();
+    });
+    assert!(fixture_reload.manager.provider_inventory().is_empty());
+    let status = fixture_shutdown.status(&shutdown_provider);
+    assert!(
+        status.error.as_ref().map(|err| err.code.as_str()) == Some("runner_stopping"),
+        "post-shutdown status should report runner_stopping: {status:?}"
+    );
+}

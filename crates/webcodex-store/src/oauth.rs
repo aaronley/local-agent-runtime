@@ -941,7 +941,7 @@ impl Database {
             if access_token_record.admin_authority != old.admin_authority
                 || access_token_record.user_id != old.user_id
                 || access_token_record.scopes != old.scopes
-                || access_token_record.resource != old.resource
+                || (old.resource.is_some() && access_token_record.resource != old.resource)
                 || access_token_record.shared_key_hash != old.shared_key_hash
             {
                 anyhow::bail!("OAuth reusable refresh issuance mismatch");
@@ -1399,7 +1399,9 @@ fn unbound_grant_subject_is_active(
                   c.owner_user_id IS NULL
                   OR EXISTS(
                       SELECT 1 FROM users u
-                      WHERE u.id = c.owner_user_id AND u.disabled = 0
+                      WHERE u.id = c.owner_user_id
+                        AND u.disabled = 0
+                        AND u.disabled_at IS NULL
                   )
               )
         )",
@@ -1413,7 +1415,7 @@ fn unbound_grant_subject_is_active(
         return Ok(true);
     };
     let user_active: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND disabled = 0)",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND disabled = 0 AND disabled_at IS NULL)",
         [user_id],
         |row| row.get(0),
     )?;

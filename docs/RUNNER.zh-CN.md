@@ -347,7 +347,7 @@ Runner 对每个 Streamable HTTP provider 强制执行 fail-closed 网络与凭�
 - **强制 HTTPS 与 TLS 校验**：仅接受不含内嵌凭据和 fragment 的 `https://` URL，始终启用 `rustls` + WebPKI 根证书校验。
 - **默认拒绝重定向**：HTTP `3xx` 重定向直接拒绝（`provider_redirect_blocked`），绝不跟随。
 - **SSRF 与 DNS Rebinding 防护**：静态校验与 DNS 解析阶段均拦截 `localhost`、`.local`、`.internal`、`.arpa` 以及所有非公网 IPv4/IPv6 网段（回环、RFC 1918 私网、`169.254.0.0/16` 链路本地/云元数据、`100.64.0.0/10` CGNAT、`198.18.0.0/15` RFC 2544、IPv6 ULA 等）；验证通过的公网 IP 会绑定到会话级连接（`resolve_to_addrs` + `.no_proxy()`）。注意：若宿主机开启 TUN fake-IP DNS（`198.18.0.0/15`），端点会按安全策略主动拒绝并返回 `provider_endpoint_blocked`，需让该域名解析到真实公网 IP 后直连。
-- **仅通过受控环境变量注入密钥 Header**：`bearer_token_env` 自动格式化为 `Authorization: Bearer <value>`，`headers_from_env` 从 Runner 进程环境按名读取非保留 Header 值；屏蔽 WebCodex 敏感变量（`WEBCODEX_*`、`AUTHORIZATION`）与传输保留头，解析后的值绝不序列化、不广播、不记录日志、不进入诊断或模型上下文。
+- **仅通过受控环境变量注入密钥 Header**：`bearer_token_env` 自动格式化为 `Authorization: Bearer <value>`，`headers_from_env` 从 Runner 进程环境按名读取非保留 Header 值；屏蔽 WebCodex 敏感凭据变量（`WEBCODEX_TOKEN`、`WEBCODEX_PAT`、`WEBCODEX_AGENT_TOKEN`、`WEBCODEX_USER_TOKEN`、`AUTHORIZATION`）与传输保留头，解析后的值绝不序列化、不广播、不记录日志、不进入诊断或模型上下文。
 - **协议与禁重放语义**：支持 `application/json` 与有界 `text/event-stream`（SSE）响应、`202 Accepted` 通知、可选 `Mcp-Session-Id` 会话追踪及退休时 best-effort `DELETE`、`MCP-Protocol-Version` 请求头。单 provider 故障相互隔离；effectful `tools/call` 发送后遇到断线、超时或 HTTP 错误一律返回 `OutcomeUnknown` 并退休连接，绝不自动重放。
 - **诊断兼容性**：当 Server 协商 `mcp_gateway_remote_diagnostics` 能力时，远程 HTTP provider 如实上报 `transport = "streamable_http"` 与 `process_alive = false`（无本地子进程）；旧版 Server 下省略远程 provider 诊断详情，同时保持粗粒度状态、`tools/list` 与 `tools/call` 正常工作。
 
@@ -363,13 +363,13 @@ provider 不会整体继承 Runner 环境。`env_from_env` 只复制显式列出
 
 把 credential 映射给 provider，就等于把这份 credential 委托给该 provider process。provider 可以按自身实现使用它，也可以通过正常 tool result 返回派生值甚至原始值；WebCodex 不会尝试对任意 provider output 做 secret redaction。因此应把 configured provider 视为 credential recipient，使用 least-privilege provider credential，并注意任何拥有 `mcp:local` 权限的 caller 都能行使这些 credential 为 provider 提供的能力。
 
-provider connection 在第一次真实交互时启动，并在健康时复用。发生 fatal stdio/protocol failure 时只会退休当前 connection；WebCodex 绝不会重放刚才失败的 request。后续由 caller 明确发起的新 request 可以在同一逻辑 provider identity 下建立新 connection；effectful `tools/call` 在 dispatch 前仍会重新 `tools/list` 并核对已绑定 schema。Server 只看到逻辑 provider `id`/`name`，不会拿到 executable path、环境 value、PID、stderr 或 Runner credential。`mcp_tool(action=list)` 只表示 provider id 是否可路由。`mcp_tool(action=status, server=...)` 是纯 Runner-side lifecycle observation，不会启动、initialize 或 ping provider，只返回 `never_started`、`healthy`、`connection_retired` 或 `busy`。这里的 `healthy` 只表示当前保留 connection 的子进程仍在运行，不代表执行过端到端 MCP health probe。`list(server=...)` 与 `describe` 才会与 provider 交互。
+provider connection 在第一次真实交互时启动，并在健康时复用。发生 fatal stdio/HTTP/protocol failure 时只会退休当前 connection；WebCodex 绝不会重放刚才失败的 request。后续由 caller 明确发起的新 request 可以在同一逻辑 provider identity 下建立新 connection；effectful `tools/call` 在 dispatch 前仍会重新 `tools/list` 并核对已绑定 schema。Server 只看到逻辑 provider `id`/`name`，不会拿到 executable path、URL、环境 value、PID、stderr 或 Runner credential。`mcp_tool(action=list)` 只表示 provider id 是否可路由。`mcp_tool(action=status, server=...)` 是纯 Runner-side lifecycle observation，不会启动、initialize 或 ping provider，只返回 `never_started`、`healthy`、`connection_retired` 或 `busy`。这里的 `healthy` 只表示当前保留的 provider 连接（stdio 的子进程或 Streamable HTTP 的会话句柄）仍处于打开状态，不代表执行过端到端 MCP health probe。`list(server=...)` 与 `describe` 才会与 provider 交互。
 
 ### Provider-side gateway V1 compatibility
 
 Runner 到 configured provider 的内建 gateway 有意限制为 bounded tool subset（支持 stdio 或 Streamable HTTP），并不是所有 MCP feature 的透明 bridge：
 
-- provider 侧协议协商默认请求 MCP `2025-11-25`，兼容协商结果 `2025-11-25`、`2025-06-18` 与 `2025-03-26`；不支持或无 `initialize` 的协议版本会在 `notifications/initialized` 之前拒绝；
+- provider 侧协议协商默认请求 MCP `2025-11-25`，兼容协商结果 `2025-11-25`、`2025-06-18`、`2025-03-26` 与 `2024-11-05`；不支持或无 `initialize` 的协议版本会在 `notifications/initialized` 之前拒绝；
 - 支持 `tools/list`（含最多 8 页的有界 `nextCursor` 分页）与 `tools/call`；
 - Provider 主动发起的 ping（数字或字符串 ID）即使在空闲期间也会收到空 JSON-RPC result；Notification 不回复，并有洪泛限制；
 - 合法但未支持的 Provider callback 返回 JSON-RPC -32601，不授予 sampling、roots 或 elicitation 能力；畸形消息与未知响应 ID 仍属于致命协议错误；

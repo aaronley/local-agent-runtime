@@ -1160,6 +1160,7 @@ fn validate_provider_diagnostics(
                         !has_version
                             && !current_success
                             && (transport_failure
+                                || (is_remote_http && code == Some("provider_timeout"))
                                 || matches!(
                                     code,
                                     Some(
@@ -2365,5 +2366,62 @@ mod tests {
             error.contains(&MCP_GATEWAY_MAX_DESCRIPTION_BYTES.to_string()),
             "{error}"
         );
+    }
+
+    #[test]
+    fn remote_http_spawn_timeout_diagnostics_validate_while_stdio_spawn_timeout_stays_rejected() {
+        let req = McpGatewayRequest::ProviderStatus {
+            provider_id: "context7".to_string(),
+            provider_instance_id: "inst-1".to_string(),
+            include_diagnostics: true,
+            allow_remote_diagnostics: true,
+        };
+        let remote_timeout =
+            McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                state: McpGatewayProviderState::ConnectionRetired,
+                diagnostics: Some(McpGatewayProviderDiagnostics {
+                    transport: Some(McpGatewayTransportKind::StreamableHttp),
+                    phase: McpGatewayProviderPhase::Failed,
+                    process_alive: false,
+                    transport_connected: false,
+                    protocol_initialized: false,
+                    tools_discovered: false,
+                    connection_generation: Some(1),
+                    negotiated_protocol_version: None,
+                    last_successful_call_unix_ms: None,
+                    last_successful_call_generation: None,
+                    failure_stage: Some("spawn".to_string()),
+                    error_code: Some("provider_timeout".to_string()),
+                    stderr_tail: None,
+                }),
+            });
+        validate_response_for_request(&req, &remote_timeout)
+            .expect("Streamable HTTP DNS/spawn timeout diagnostics must validate");
+
+        for stdio_transport in [None, Some(McpGatewayTransportKind::Stdio)] {
+            let stdio_timeout =
+                McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                    state: McpGatewayProviderState::ConnectionRetired,
+                    diagnostics: Some(McpGatewayProviderDiagnostics {
+                        transport: stdio_transport,
+                        phase: McpGatewayProviderPhase::Failed,
+                        process_alive: false,
+                        transport_connected: false,
+                        protocol_initialized: false,
+                        tools_discovered: false,
+                        connection_generation: Some(1),
+                        negotiated_protocol_version: None,
+                        last_successful_call_unix_ms: None,
+                        last_successful_call_generation: None,
+                        failure_stage: Some("spawn".to_string()),
+                        error_code: Some("provider_timeout".to_string()),
+                        stderr_tail: None,
+                    }),
+                });
+            assert!(
+                validate_response_for_request(&req, &stdio_timeout).is_err(),
+                "STDIO spawn timeout must remain rejected for transport={stdio_transport:?}"
+            );
+        }
     }
 }

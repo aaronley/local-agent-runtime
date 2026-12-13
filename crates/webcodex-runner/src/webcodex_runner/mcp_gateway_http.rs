@@ -79,6 +79,7 @@ pub(crate) struct StreamableHttpTransport {
     reader_fault: Arc<Mutex<TerminalObservation>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct StreamableHttpHandle {
     client: reqwest::Client,
     endpoint_url: Url,
@@ -111,6 +112,49 @@ impl StreamableHttpHandle {
             )
             .await;
         });
+    }
+
+    /// Best-effort session `DELETE` plus owned Tokio runtime teardown safe to
+    /// call even from inside an outer Tokio `block_on` context (such as Runner
+    /// signal/SCM shutdown or Unix SIGHUP config reload).
+    pub(crate) fn close_best_effort_and_shutdown(&self, runtime: Option<tokio::runtime::Runtime>) {
+        let _ = self.cancel.send(true);
+        let Some(runtime) = runtime else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let handle = self.clone();
+            // Keep the owned Runtime in a shared slot so a thread-spawn failure
+            // (which drops the closure on the calling Tokio thread) cannot invoke
+            // `Runtime::drop` inside an active Tokio context.
+            let runtime_slot = Arc::new(Mutex::new(Some(runtime)));
+            let worker_slot = Arc::clone(&runtime_slot);
+            if let Ok(join) = std::thread::Builder::new()
+                .name("wc-mcp-http-close".to_string())
+                .spawn(move || {
+                    let runtime = worker_slot
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .take();
+                    if let Some(runtime) = runtime {
+                        handle.close_best_effort(&runtime);
+                        runtime.shutdown_timeout(Duration::from_secs(1));
+                    }
+                })
+            {
+                let _ = join.join();
+            }
+            let remaining = runtime_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            if let Some(runtime) = remaining {
+                runtime.shutdown_background();
+            }
+        } else {
+            self.close_best_effort(&runtime);
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        }
     }
 }
 
@@ -274,9 +318,9 @@ pub(crate) fn ipv4_is_public(ip: Ipv4Addr) -> bool {
         || a >= 224)
 }
 
-fn ipv6_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+fn ipv6_mapped_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let segments = ip.segments();
-    if segments[..5] == [0, 0, 0, 0, 0] && (segments[5] == 0xffff || segments[5] == 0) {
+    if segments[..6] == [0, 0, 0, 0, 0, 0xffff] {
         return Some(Ipv4Addr::new(
             (segments[6] >> 8) as u8,
             segments[6] as u8,
@@ -288,23 +332,22 @@ fn ipv6_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 }
 
 pub(crate) fn ipv6_is_public(ip: Ipv6Addr) -> bool {
-    if ip.is_unspecified() || ip.is_loopback() {
-        return false;
-    }
-    if let Some(ipv4) = ipv6_embedded_ipv4(ip) {
+    // Fail-closed allowlist: admit only IPv4-mapped public IPv4 (`::ffff:0:0/96`)
+    // or Global Unicast (`2000::/3`) excluding IETF special-purpose/documentation
+    // prefixes. This rejects loopback, ULA, link-local, multicast, NAT64,
+    // RFC 2765 SIIT (`::ffff:0:0:0/96`), deprecated IPv4-compatible (`::/96`),
+    // SRv6 (`5f00::/16`), and unallocated ranges.
+    if let Some(ipv4) = ipv6_mapped_ipv4(ip) {
         return ipv4_is_public(ipv4);
     }
     let segments = ip.segments();
     let first = segments[0];
-    !(first & 0xff00 == 0xff00 // multicast ff00::/8
-        || first & 0xfe00 == 0xfc00 // unique-local fc00::/7
-        || first & 0xffc0 == 0xfe80 // link-local fe80::/10
-        || first & 0xffc0 == 0xfec0 // deprecated site-local fec0::/10
-        || (first == 0x0100 && segments[1..4] == [0, 0, 0]) // discard-only 100::/64
-        || (first == 0x0064 && segments[1] == 0xff9b) // NAT64
-        || first == 0x2002 // 6to4
-        || (first == 0x2001 && segments[1] <= 0x01ff) // IETF protocol assignments
-        || (first == 0x2001 && segments[1] == 0x0db8) // documentation
+    if first & 0xe000 != 0x2000 {
+        return false;
+    }
+    !(first == 0x2002 // 6to4
+        || (first == 0x2001 && segments[1] <= 0x01ff) // IETF protocol assignments (Teredo/ORCHID/benchmarking)
+        || (first == 0x2001 && segments[1] == 0x0db8) // documentation 2001:db8::/32
         || (first == 0x3fff && segments[1] & 0xf000 == 0)) // documentation 3fff::/20
 }
 
@@ -550,6 +593,8 @@ pub(crate) fn build_pinned_http_client(
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .https_only(true)
         .use_rustls_tls()
         .connect_timeout(timeout.min(Duration::from_secs(15)))
         .pool_max_idle_per_host(1);

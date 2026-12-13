@@ -1238,3 +1238,98 @@ fn live_context7_stdio_and_streamable_http_acceptance() {
     }
     http_manager.shutdown();
 }
+
+#[test]
+fn ipv6_public_allowlist_blocks_siit_ipv4_compatible_srv6_and_unallocated_ranges() {
+    for blocked in [
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:10.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "::1.1.1.1",
+        "::127.0.0.1",
+        "5f00::1",
+        "fe00::1",
+        "1000::1",
+        "fc00::1",
+        "fe80::1",
+        "ff02::1",
+        "64:ff9b::1.1.1.1",
+        "2001:db8::1",
+        "2001:0::1",
+        "2002:c000:0201::1",
+        "3fff::1",
+        "::ffff:127.0.0.1",
+        "::ffff:198.18.0.237",
+    ] {
+        let ip: Ipv6Addr = blocked.parse().unwrap();
+        assert!(
+            !ipv6_is_public(ip),
+            "non-public IPv6 address must be blocked: {blocked}"
+        );
+    }
+    for allowed in [
+        "2606:4700:4700::1111",
+        "2001:4860:4860::8888",
+        "::ffff:1.1.1.1",
+    ] {
+        let ip: Ipv6Addr = allowed.parse().unwrap();
+        assert!(
+            ipv6_is_public(ip),
+            "public IPv6 address should be allowed: {allowed}"
+        );
+    }
+}
+
+#[test]
+fn streamable_http_shutdown_and_reload_inside_tokio_runtime_do_not_panic_and_send_delete() {
+    let domain = "tokio-teardown.context7.test";
+    let server = LocalTlsMcpServer::start(domain, HttpMockScenario::StatefulJsonPaginated);
+    let _guard = install_test_http_override(TestHttpOverride {
+        domain: domain.to_string(),
+        resolved_ips: None,
+        pinned_loopback: Some(server.addr),
+        extra_root_cert_der: Some(server.cert_der.clone()),
+    });
+
+    let url = format!("https://{domain}:{}/mcp", server.addr.port());
+    let manager = manager_for(vec![
+        http_provider_config("http-reload", &url, None, BTreeMap::new()),
+        http_provider_config("http-shutdown", &url, None, BTreeMap::new()),
+    ]);
+    let providers = manager.provider_inventory();
+    assert_eq!(providers.len(), 2);
+    for provider in &providers {
+        let listed = manager.handle(McpGatewayRequest::ToolsList {
+            provider_id: provider.provider_id.clone(),
+            provider_instance_id: provider.provider_instance_id.clone(),
+        });
+        assert!(listed.error.is_none(), "{listed:?}");
+    }
+
+    // Mirror `listeners.rs` (`rt.block_on`) and `websocket.rs` async shutdown/reload
+    // contexts where dropping an owned Tokio Runtime or calling nested `block_on`
+    // directly would panic.
+    let outer_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    outer_rt.block_on(async {
+        manager
+            .apply_config_candidate(&McpGatewayConfig {
+                request_timeout_secs: 10,
+                max_tool_description_bytes: 64 * 1024,
+                providers: vec![http_provider_config(
+                    "http-shutdown",
+                    &url,
+                    None,
+                    BTreeMap::new(),
+                )],
+            })
+            .expect("HTTP config reload inside Tokio runtime must succeed");
+        manager.shutdown();
+    });
+    assert!(
+        server.delete_count.load(Ordering::SeqCst) >= 2,
+        "both reloaded and shut-down HTTP sessions must deliver best-effort DELETE without panicking"
+    );
+}

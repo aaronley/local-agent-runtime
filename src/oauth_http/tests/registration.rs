@@ -1188,3 +1188,83 @@ async fn legacy_sqlite_dcr_row_migrates_to_rotating_and_response_loss_retry_fail
     .await;
     assert_eq!(next_with_successor.status_code, Some(StatusCode::OK));
 }
+
+#[tokio::test]
+async fn reusable_dcr_resource_less_grant_allows_valid_rfc8707_resource_narrowing() {
+    let _env = crate::auth::AuthEnvGuard::auth_required();
+    let (_tmp, db) = test_db();
+    let owner = seed_user(&db, "resource-narrowing-owner");
+    let config = dcr_config_with_policy(&owner, crate::models::RefreshTokenPolicy::Reusable);
+    let service = Service::new(build_router(config.clone(), db.clone()));
+
+    let reg = register(
+        &service,
+        json!({
+            "redirect_uris": [CALLBACK],
+            "client_name": "Gemini RFC 8707 Narrowing",
+            "grant_types": ["authorization_code", "refresh_token"]
+        }),
+    )
+    .await;
+    let client_id = reg["client_id"].as_str().unwrap();
+    let client_secret = reg["client_secret"].as_str().unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    let refresh_token = crate::auth::generate_oauth_refresh_token();
+    db.insert_oauth_refresh_token(&crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&refresh_token),
+        client_id: client_id.to_owned(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: None,
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    })
+    .unwrap();
+
+    // Valid RFC 8707 resource on a resource-less reusable grant must succeed (200 OK),
+    // not return HTTP 500 `server_error`.
+    let mut narrowed = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("resource", "https://webcodex.example/mcp"),
+        ]),
+    )
+    .basic_auth(client_id, Some(client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(narrowed.status_code, Some(StatusCode::OK));
+    let body: Value = narrowed.take_json().await.unwrap();
+    assert_eq!(body["refresh_token"], refresh_token);
+    let access_token = body["access_token"].as_str().unwrap();
+    assert!(crate::auth::OAuth2Verifier
+        .verify(&config, Some(&db), access_token)
+        .await
+        .is_ok());
+
+    // Foreign resource still fails cleanly with HTTP 400 `invalid_target`.
+    let mut foreign = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("resource", "https://other.example/mcp"),
+        ]),
+    )
+    .basic_auth(client_id, Some(client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(foreign.status_code, Some(StatusCode::BAD_REQUEST));
+    let foreign_body: Value = foreign.take_json().await.unwrap();
+    assert_eq!(foreign_body["error"], "invalid_target");
+}
