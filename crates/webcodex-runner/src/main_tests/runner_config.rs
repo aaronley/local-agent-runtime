@@ -1215,7 +1215,7 @@ fn mcp_test_toml_path(path: &std::path::Path) -> String {
 }
 
 #[test]
-fn runner_config_accepts_static_literal_mcp_gateway_provider() {
+fn runner_config_accepts_github_mcp_stdio_provider() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("agent.toml");
     let executable = mcp_test_toml_path(&std::env::current_exe().unwrap());
@@ -1237,12 +1237,12 @@ allowed_roots = ["."]
 request_timeout_secs = 7
 
 [[mcp.providers]]
-id = "local-tools"
-name = "Local tools"
+id = "github"
+name = "GitHub"
 executable = {executable}
-args = ["--stdio", "$HOME", "$(id)"]
+args = ["stdio", "--read-only"]
 cwd = {cwd}
-env_from_env = {{ GITHUB_TOKEN = "GITHUB_TOKEN", HOME = "HOME" }}
+env_from_env = {{ GITHUB_PERSONAL_ACCESS_TOKEN = "GITHUB_PERSONAL_ACCESS_TOKEN", HOME = "HOME" }}
 timeout_secs = 5
 "#
         ),
@@ -1255,7 +1255,7 @@ timeout_secs = 5
     assert_eq!(config.mcp_gateway.providers[0].timeout_secs, Some(5));
     assert_eq!(
         config.mcp_gateway.providers[0].args,
-        ["--stdio", "$HOME", "$(id)"]
+        ["stdio", "--read-only"]
     );
     assert_eq!(
         config.mcp_gateway.providers[0].cwd.as_deref(),
@@ -1264,9 +1264,9 @@ timeout_secs = 5
     assert_eq!(
         config.mcp_gateway.providers[0]
             .env_from_env
-            .get("GITHUB_TOKEN")
+            .get("GITHUB_PERSONAL_ACCESS_TOKEN")
             .map(String::as_str),
-        Some("GITHUB_TOKEN")
+        Some("GITHUB_PERSONAL_ACCESS_TOKEN")
     );
 }
 

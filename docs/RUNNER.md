@@ -381,11 +381,12 @@ max_tool_description_bytes = 65536 # Default: 64 KiB
 id = "github"
 name = "GitHub"
 executable = "/absolute/path/to/github-mcp-server"
-args = []
-cwd = "/absolute/provider/workdir"
-env_from_env = { GITHUB_TOKEN = "GITHUB_TOKEN", PATH = "PATH", HOME = "HOME" }
+args = ["stdio"]
+env_from_env = { GITHUB_PERSONAL_ACCESS_TOKEN = "GITHUB_PERSONAL_ACCESS_TOKEN" }
 timeout_secs = 30
 ```
+
+The official GitHub MCP Server native binary uses the `stdio` subcommand and reads a PAT from `GITHUB_PERSONAL_ACCESS_TOKEN`; `GITHUB_TOKEN` is not its documented PAT variable. `env_from_env` maps the child-process variable on the left to a source variable in the Runner process on the right. That source must exist in the Runner process environment or Provider startup fails before the child is launched. The example maps the same name on both sides and never places the token value in `runner.toml` or command-line arguments. Add `--read-only` to `args` for a read-only deployment; `--tools=get_me` is useful for a narrowly scoped identity smoke test.
 
 `max_tool_description_bytes` is a Runner-owned, operator-configurable per-tool `description` admission limit (default 65,536 bytes; accepted range 4,096–262,144 bytes). It applies to both `tools/list` and the schema preflight before `tools/call`. The Server still enforces the fixed 256 KiB per-description protocol hard cap, 1 MiB whole `tools/list` message cap, and the existing schema/tool-count bounds. Set this in the Runner's `[mcp]` section; a generation-fenced Runner config reload applies it without restarting unchanged providers. This does not truncate third-party descriptions or expand model-facing budgets.
 

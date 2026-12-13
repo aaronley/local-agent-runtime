@@ -10,8 +10,17 @@ use std::time::Duration;
 
 fn main() -> io::Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let scenario = args.first().map(String::as_str).unwrap_or("normal");
-    let marker = args.get(1).map(Path::new);
+    let github_stdio = args.first().map(String::as_str) == Some("stdio");
+    let scenario = if github_stdio {
+        "github_stdio"
+    } else {
+        args.first().map(String::as_str).unwrap_or("normal")
+    };
+    let marker = if github_stdio {
+        args.get(2).map(Path::new)
+    } else {
+        args.get(1).map(Path::new)
+    };
     append(marker, "start\n")?;
     if scenario == "r4_spawn_exit" {
         return Ok(());
@@ -22,10 +31,22 @@ fn main() -> io::Result<()> {
         eprintln!("provider diagnostic token={secret} cwd={cwd}");
         eprintln!("Authorization: Bearer r2-synthetic-header-canary");
     }
+    if scenario == "github_stdio" {
+        append(
+            marker,
+            if args.get(1).map(String::as_str) == Some("--read-only") {
+                "github-stdio-read-only-args-ok\n"
+            } else {
+                "github-stdio-read-only-args-bad\n"
+            },
+        )?;
+    }
     if scenario == "execution_context" {
         append(
             marker,
-            if env::var("GITHUB_TOKEN").as_deref() == Ok("github-provider-secret-value") {
+            if env::var("GITHUB_PERSONAL_ACCESS_TOKEN").as_deref()
+                == Ok("github-provider-secret-value")
+            {
                 "github-env-ok\n"
             } else {
                 "github-env-bad\n"

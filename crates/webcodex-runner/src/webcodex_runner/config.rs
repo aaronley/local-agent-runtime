@@ -2465,7 +2465,10 @@ mod mcp_gateway_config_tests {
                 .into_owned(),
         );
         provider.env_from_env = BTreeMap::from([
-            ("GITHUB_TOKEN".to_string(), "GITHUB_TOKEN".to_string()),
+            (
+                "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+            ),
             ("HOME".to_string(), "HOME".to_string()),
         ]);
         validate(provider).unwrap();

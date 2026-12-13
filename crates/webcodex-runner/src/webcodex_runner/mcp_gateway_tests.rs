@@ -101,7 +101,15 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join("marker.log");
         let fake = fake_binary();
-        let mut args = vec![scenario.to_string(), marker.to_string_lossy().to_string()];
+        let mut args = if scenario == "github_stdio" {
+            vec![
+                "stdio".to_string(),
+                "--read-only".to_string(),
+                marker.to_string_lossy().to_string(),
+            ]
+        } else {
+            vec![scenario.to_string(), marker.to_string_lossy().to_string()]
+        };
         if scenario == "oversized_message" {
             args.push((MCP_GATEWAY_MAX_PROVIDER_MESSAGE_BYTES + 1).to_string());
         }
@@ -930,9 +938,20 @@ fn tools_call_sends_only_gateway_owned_name_and_arguments() {
 }
 
 #[test]
+fn github_mcp_stdio_subcommand_and_read_only_flag_are_forwarded() {
+    let fixture = Fixture::new("github_stdio", TEST_PARALLEL_TIMEOUT_FLOOR_SECS);
+    let response = fixture.list(&fixture.provider());
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(fixture.marker_count("github-stdio-read-only-args-ok"), 1);
+}
+
+#[test]
 fn provider_execution_context_is_explicit_cleared_and_private() {
     crate::tests::IsolatedEnv::new()
-        .set("GITHUB_TOKEN", "github-provider-secret-value")
+        .set(
+            "GITHUB_PERSONAL_ACCESS_TOKEN",
+            "github-provider-secret-value",
+        )
         .set("WEBCODEX_MCP_MAPPED_SOURCE", "mapped-provider-secret-value")
         .set("WEBCODEX_MCP_UNLISTED", "must-not-reach-provider")
         .run("inherited", || {
@@ -943,7 +962,10 @@ fn provider_execution_context_is_explicit_cleared_and_private() {
                 None,
                 Some(cwd.path().to_string_lossy().into_owned()),
                 BTreeMap::from([
-                    ("GITHUB_TOKEN".to_string(), "GITHUB_TOKEN".to_string()),
+                    (
+                        "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                        "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                    ),
                     (
                         "WEBCODEX_MCP_MAPPED_CHILD".to_string(),
                         "WEBCODEX_MCP_MAPPED_SOURCE".to_string(),
@@ -979,7 +1001,7 @@ fn provider_execution_context_is_explicit_cleared_and_private() {
         });
 }
 #[test]
-fn missing_mapped_source_fails_before_provider_spawn() {
+fn missing_github_pat_source_fails_before_provider_spawn() {
     crate::tests::IsolatedEnv::new()
         .remove("WEBCODEX_MCP_TEST_MISSING_SOURCE")
         .run("inherited", || {
@@ -989,7 +1011,7 @@ fn missing_mapped_source_fails_before_provider_spawn() {
                 None,
                 None,
                 BTreeMap::from([(
-                    "PROVIDER_CREDENTIAL".to_string(),
+                    "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
                     "WEBCODEX_MCP_TEST_MISSING_SOURCE".to_string(),
                 )]),
             );

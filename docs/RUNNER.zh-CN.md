@@ -321,11 +321,12 @@ max_tool_description_bytes = 65536 # 默认 64 KiB
 id = "github"
 name = "GitHub"
 executable = "/absolute/path/to/github-mcp-server"
-args = []
-cwd = "/absolute/provider/workdir"
-env_from_env = { GITHUB_TOKEN = "GITHUB_TOKEN", PATH = "PATH", HOME = "HOME" }
+args = ["stdio"]
+env_from_env = { GITHUB_PERSONAL_ACCESS_TOKEN = "GITHUB_PERSONAL_ACCESS_TOKEN" }
 timeout_secs = 30
 ```
+
+GitHub 官方 MCP Server 原生二进制使用 `stdio` 子命令，并从 `GITHUB_PERSONAL_ACCESS_TOKEN` 读取 PAT；`GITHUB_TOKEN` 不是其文档规定的 PAT 环境变量。`env_from_env` 左侧是子进程接收的变量名，右侧是 Runner 进程中的源变量名。源变量必须真实存在于 Runner 进程环境中，否则 Provider 会在启动子进程前失败。示例在两侧使用相同变量名，PAT 明文不会写入 `runner.toml` 或命令行。只读部署可在 `args` 中追加 `--read-only`；`--tools=get_me` 可用于限制范围的身份验证冒烟测试。
 
 `max_tool_description_bytes` 是 Runner 侧可由用户配置的单工具 `description` 长度上限（默认 65,536 字节；有效范围 4,096–262,144 字节），同时用于 `tools/list` 与 `tools/call` 前的 schema 重新检查。Server 仍独立执行固定 256 KiB 单描述协议硬上限、完整 `tools/list` 1 MiB 消息上限，以及 Schema/工具数量限制。可在 Runner `[mcp]` 下设置，并通过 generation-fenced 配置重新加载生效，无需重启未变化的 provider；不会截断原始描述，也不会扩大模型展示预算。
 
