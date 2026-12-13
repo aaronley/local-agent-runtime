@@ -29,16 +29,45 @@ try {
     $BuiltAt = (& git.exe show -s --format=%ct HEAD).Trim()
     Assert-Success "source commit time"
     if ($BuiltAt -notmatch '^[0-9]+$') { throw "Invalid source timestamp" }
-    $Python = (& py.exe -3.12 -c "import sys; print(sys.executable)").Trim()
-    Assert-Success "Python 3.12"
-    if (!(Test-Path -LiteralPath $Python -PathType Leaf)) { throw "Python 3.12 missing" }
-    $Makensis = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'NSIS\makensis.exe'
-    if (!(Test-Path -LiteralPath $Makensis -PathType Leaf)) { throw "NSIS 3.13+ not installed" }
+    # Keep the default CI/developer locations, but permit user-local toolchains
+    # (for example uv-managed Python and a portable NSIS ZIP) without elevation.
+    $Python = $env:WEBCODEX_PYTHON312
+    if ([string]::IsNullOrWhiteSpace($Python)) {
+        $Python = (& py.exe -3.12 -c "import sys; print(sys.executable)").Trim()
+        Assert-Success "Python 3.12 launcher"
+    } else {
+        $Python = $Python.Trim()
+    }
+    if (!(Test-Path -LiteralPath $Python -PathType Leaf)) { throw "Python 3.12 executable missing: $Python" }
+    $Python = (Resolve-Path -LiteralPath $Python).Path
+    $PythonVersion = (& $Python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+    Assert-Success "Python version probe"
+    if ($PythonVersion -ne '3.12') { throw "Python 3.12 is required; got $PythonVersion" }
+
+    $Makensis = $env:WEBCODEX_NSIS
+    if ([string]::IsNullOrWhiteSpace($Makensis)) {
+        $Makensis = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'NSIS\makensis.exe'
+    } else {
+        $Makensis = $Makensis.Trim()
+    }
+    if (!(Test-Path -LiteralPath $Makensis -PathType Leaf)) { throw "NSIS 3.13+ compiler missing: $Makensis" }
+    $Makensis = (Resolve-Path -LiteralPath $Makensis).Path
+    $MakensisVersion = (& $Makensis /VERSION).Trim()
+    Assert-Success "NSIS version probe"
+    $NsisVersionMatch = [regex]::Match($MakensisVersion, '(?<!\d)3\.(\d+)(?!\d)')
+    if (!$NsisVersionMatch.Success -or [int]$NsisVersionMatch.Groups[1].Value -lt 13) {
+        throw "NSIS 3.13 or newer is required; got '$MakensisVersion'"
+    }
+
     # Tauri's NSIS bundle patches Desktop PE resources, changing its bytes
     # after the initial source collection. Inspect the actual inner package.
-    $SevenZip = $null
-    $SevenZipCommand = Get-Command '7z.exe' -ErrorAction SilentlyContinue
-    if ($SevenZipCommand) { $SevenZip = $SevenZipCommand.Source }
+    $SevenZip = $env:WEBCODEX_7ZIP
+    if ([string]::IsNullOrWhiteSpace($SevenZip)) {
+        $SevenZipCommand = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+        if ($SevenZipCommand) { $SevenZip = $SevenZipCommand.Source }
+    } else {
+        $SevenZip = $SevenZip.Trim()
+    }
     if (!$SevenZip) {
         foreach ($Path in @(
             (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) '7-Zip\7z.exe'),
@@ -49,6 +78,10 @@ try {
         }
     }
     if (!$SevenZip) { throw "7-Zip is required to verify actual inner NSIS package bytes. Install 7-Zip before building." }
+    if (!(Test-Path -LiteralPath $SevenZip -PathType Leaf)) { throw "7-Zip executable missing: $SevenZip" }
+    $SevenZip = (Resolve-Path -LiteralPath $SevenZip).Path
+    & $SevenZip i | Out-Null
+    Assert-Success "7-Zip version probe"
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw "Only native Windows x64 is supported" }
     $Platform = "win32-x64"
 
