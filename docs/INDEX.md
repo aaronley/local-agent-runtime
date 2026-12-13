@@ -47,6 +47,8 @@ Start with the goal that matches what you are trying to do.
 - [Native Tool Plugins](PLUGINS.md) — add Runner-local tools with any executable language and no MCP SDK
 - [Computer Use](COMPUTER_USE.md) — current desktop primitives, authority/platform boundaries, and explicitly unimplemented directions
 - [Browser/CDP runtime architecture](architecture/browser-cdp-runtime.md) — current Browser ownership, managed sessions, handoff, authority, and stale fencing
+- [Local Agent Runtime independent development baseline](INDEPENDENT_DEVELOPMENT_BASELINE.md) — verified fork baseline and inherited boundaries
+- [Local Agent Runtime target architecture](TARGET_ARCHITECTURE_AND_EVOLUTION.md) — fork-specific proposal, not a statement of current implementation or blanket approval
 
 ## Architecture reading path
 

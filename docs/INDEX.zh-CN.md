@@ -47,6 +47,8 @@
 - [Native Tool Plugins](PLUGINS.zh-CN.md) —— 用任意可执行语言为 Runner 增加本地工具，不需要 MCP SDK
 - [Computer Use](COMPUTER_USE.md) —— 当前桌面原语、权限与平台边界，以及明确尚未实现的方向
 - [Browser/CDP 运行时架构](architecture/browser-cdp-runtime.md) —— 当前 Browser 归属、托管会话、人工接管、权限与陈旧请求隔离
+- [Local Agent Runtime 独立开发技术基线](INDEPENDENT_DEVELOPMENT_BASELINE.md) —— Fork 已核验的开发起点与继承边界
+- [Local Agent Runtime 目标架构与演进设计](TARGET_ARCHITECTURE_AND_EVOLUTION.md) —— Fork 专属目标提案，不代表当前实现或所有开发均已获批
 
 ## 架构阅读路径
 
