@@ -145,12 +145,42 @@ fn stopped(path: &Path) -> SetupResultValue<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(path)
-            .map_err(|_| error("package_program_busy", "Quit the old Desktop and stop its Server/Runner before upgrading; a program is running or cannot be replaced"))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(path)
+            {
+                Ok(handle) => {
+                    drop(handle);
+                    return Ok(());
+                }
+                Err(cause)
+                    if matches!(cause.raw_os_error(), Some(32) | Some(33))
+                        && std::time::Instant::now() < deadline =>
+                {
+                    // Windows may briefly retain an image/file handle after a
+                    // completed build-info probe or during file inspection.
+                    // Retry only sharing/lock
+                    // violations; a still-running process remains a hard stop.
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => {
+                    return Err(error(
+                        "package_program_busy",
+                        "Quit the old Desktop and stop its Server/Runner before upgrading; a program is running or cannot be replaced",
+                    ));
+                }
+            }
+        }
     }
     #[cfg(not(windows))]
-    let _ = path;
-    Ok(())
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 async fn probe_installed(path: &Path, name: &str) -> SetupResultValue<MachineBuildInfo> {
@@ -180,12 +210,11 @@ async fn probe_installed(path: &Path, name: &str) -> SetupResultValue<MachineBui
             let _ = child.kill().await;
             return Err(SetupDiagnostic::io());
         }
-        if !child
-            .wait()
-            .await
-            .map_err(|_| SetupDiagnostic::io())?
-            .success()
-        {
+        let status = child.wait().await.map_err(|_| SetupDiagnostic::io())?;
+        // Release the process handle before the caller attempts an exclusive
+        // open of the just-probed executable during package preflight.
+        drop(child);
+        if !status.success() {
             return Err(SetupDiagnostic::io());
         }
         let info: MachineBuildInfo =
