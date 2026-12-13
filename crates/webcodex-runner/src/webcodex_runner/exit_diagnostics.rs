@@ -439,8 +439,8 @@ fn reject_symlink_or_non_file(path: &Path) -> Result<(), String> {
 }
 
 fn publish_state_file(temp: &Path, state_path: &Path) -> Result<(), String> {
-    let from = windows_wide_path(temp);
-    let to = windows_wide_path(state_path);
+    let from = windows_wide_path(temp)?;
+    let to = windows_wide_path(state_path)?;
     let retry_deadline = Instant::now() + ATOMIC_REPLACE_RETRY;
     loop {
         if unsafe {
@@ -462,11 +462,40 @@ fn publish_state_file(temp: &Path, state_path: &Path) -> Result<(), String> {
     }
 }
 
-fn windows_wide_path(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+fn windows_wide_path(path: &Path) -> Result<Vec<u16>, String> {
+    use std::path::{Component, Prefix};
+
+    // The standard filesystem calls support extended-length paths, but the
+    // raw MoveFileExW call must use the same path syntax when MAX_PATH applies.
+    // Normalize lexically as Win32 would, without resolving links or changing
+    // the existing parent/destination checks.
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err("Runner exit diagnostic path contains NUL".to_string());
+    }
+    if wide.len() >= 260 {
+        let absolute = std::path::absolute(path)
+            .map_err(|error| format!("failed to normalize Runner exit diagnostic path: {error}"))?;
+        let absolute_wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        wide = match absolute.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(_) if absolute.is_absolute() => {
+                    r"\\?\".encode_utf16().chain(absolute_wide).collect()
+                }
+                Prefix::UNC(..) => r"\\?\UNC\"
+                    .encode_utf16()
+                    .chain(absolute_wide.into_iter().skip(2))
+                    .collect(),
+                Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..) | Prefix::Verbatim(_) => {
+                    absolute_wide
+                }
+                _ => return Err("unsupported Runner exit diagnostic path prefix".to_string()),
+            },
+            _ => return Err("Runner exit diagnostic path is not absolute".to_string()),
+        };
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 #[cfg(test)]
@@ -514,6 +543,51 @@ mod tests {
         for forbidden in ["Authorization", "Bearer ", "token=", "command", "payload"] {
             assert!(!encoded.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn long_diagnostic_path_preserves_atomic_publish_and_destination_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut root = temp.path().to_path_buf();
+        while root.as_os_str().encode_wide().count() < 280 {
+            root.push("diagnostic-path-segment");
+        }
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("state.json");
+        let encoded = windows_wide_path(&path).unwrap();
+        assert!(encoded.starts_with(&r"\\?\".encode_utf16().collect::<Vec<_>>()));
+        assert_eq!(encoded.last(), Some(&0));
+
+        atomic_write_json(&path, &1u32).unwrap();
+        atomic_write_json(&path, &2u32).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<u32>(&fs::read(&path).unwrap()).unwrap(),
+            2
+        );
+        assert!(!root.join(".state.json.tmp").exists());
+
+        let directory_target = root.join("not-a-file.json");
+        fs::create_dir(&directory_target).unwrap();
+        assert!(atomic_write_json(&directory_target, &3u32).is_err());
+        assert!(directory_target.is_dir());
+        assert!(!root.join(".not-a-file.json.tmp").exists());
+    }
+
+    #[test]
+    fn diagnostic_extended_path_preserves_unc_and_verbatim_prefixes() {
+        // Lexical encoding only: no network share access.
+        let unc = PathBuf::from(format!(r"\\server\share\{}\state.json", "x".repeat(240)));
+        let expected = format!(r"\\?\UNC\server\share\{}\state.json", "x".repeat(240));
+        let wide = windows_wide_path(&unc).unwrap();
+        assert_eq!(
+            wide,
+            expected
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>()
+        );
+        let verbatim = PathBuf::from(expected);
+        assert_eq!(windows_wide_path(&verbatim).unwrap(), wide);
     }
 
     #[test]
