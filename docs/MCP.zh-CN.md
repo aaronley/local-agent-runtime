@@ -294,7 +294,7 @@ Quick 每次重建都要重新注册并授权，主机名变化时还需更新 M
 
 注册请求上限为 16 KiB，每个入口在**当前授权 epoch** 内最多有 16 个动态客户端，全库跨 epoch 最多保留 128 个。Quick 重连会轮换 epoch，释放新连接的入口配额，但旧注册和 Token 不会重新生效；历史注册仍占用全库配额。满额时可回收已撤销或已满 24 小时、且相关授权记录已清理的注册，否则返回 HTTP 429 和 `temporarily_unavailable`。匿名调用方共享入口配额，单个调用方可能占满该入口的名额。转发 IP 请求头不影响配额。
 
-手动 Cloudflare OAuth 与临时 OAuth Project Share 仍可在 Gemini **Additional settings** 中填写已配置的客户端凭据。OpenAI Secure MCP Tunnel 客户端沿用专用连接上的受保护本地凭据注入。Cloudflare Tunnel Token 供 cloudflared 使用。在 WebCodex 登录页仅输入 Owner 的用户 PAT。WebCodex 会轮换刷新令牌，Google 的可选 Persistent Linking 模式要求复用同一刷新令牌。[Google OAuth 指南](https://developers.google.com/connected-apps/mcp/oauth)
+手动 Cloudflare OAuth 与临时 OAuth Project Share 仍在 Gemini **Additional settings** 中使用预先配置的客户端凭据。OpenAI Secure MCP Tunnel 客户端沿用专用连接上的受保护本地凭据注入；Cloudflare Tunnel Token 供 cloudflared 使用。在 WebCodex 登录页仅输入 Owner 的用户 PAT。WebCodex 默认轮换刷新令牌。要支持 Google Persistent Linking，请在所属 Server 启动前设置 `WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY=reusable`。该设置作用于该 Server 的所有新 DCR 注册，包括 Desktop Cloudflare 监听器，但不会改变已有注册或手动配置的 OAuth 客户端。已有 Gemini DCR 客户端需撤销并重新注册才能采用新策略。滑动闲置期限沿用 `WEBCODEX_OAUTH2_REFRESH_TOKEN_TTL_SECS`（默认 30 天），绝对有效期为首次签发后 365 天。[Google OAuth 指南](https://developers.google.com/connected-apps/mcp/oauth)
 
 ## Claude 与其他 MCP client
 

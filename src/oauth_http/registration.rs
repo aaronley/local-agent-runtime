@@ -117,6 +117,7 @@ pub(crate) async fn oauth_register(
             issuer: target.issuer.to_owned(),
             auth_method,
             refresh,
+            refresh_token_policy: config.oauth2.dcr_refresh_token_policy,
         }),
         name: name.to_owned(),
         owner_user_id: Some(target.owner.to_owned()),

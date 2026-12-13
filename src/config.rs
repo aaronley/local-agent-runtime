@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use webcodex_store::models::RefreshTokenPolicy;
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 
@@ -472,6 +473,8 @@ pub struct OAuth2Config {
     pub require_pkce: bool,
     /// Stable managed-user ID designated by the operator for open MCP client registration.
     pub dcr_owner_user_id: Option<String>,
+    /// Refresh-token policy persisted on new dynamic client registrations. Defaults to rotating.
+    pub dcr_refresh_token_policy: RefreshTokenPolicy,
     /// Whether the public shared-key OAuth bridge authorize flow is enabled.
     /// Default `false`.
     pub shared_key_bridge_enabled: bool,
@@ -513,6 +516,7 @@ impl fmt::Debug for OAuth2Config {
                 &self.authorization_code_ttl_secs,
             )
             .field("dcr_owner_configured", &self.dcr_owner_user_id.is_some())
+            .field("dcr_refresh_token_policy", &self.dcr_refresh_token_policy)
             .field("require_pkce", &self.require_pkce)
             .field("shared_key_bridge_enabled", &self.shared_key_bridge_enabled)
             .field(
@@ -546,6 +550,7 @@ impl Default for OAuth2Config {
             authorization_code_ttl_secs: 300,
             require_pkce: true,
             dcr_owner_user_id: None,
+            dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
             shared_key_bridge_enabled: false,
             trusted_mcp_file_client_ids: Vec::new(),
             trust_loopback_api_token_mcp_file_import: false,
@@ -672,6 +677,15 @@ impl OAuth2Config {
             .filter(|v| *v > 0)
             .unwrap_or(300);
         let require_pkce = env_flag("WEBCODEX_OAUTH2_REQUIRE_PKCE").unwrap_or(true);
+        let dcr_refresh_token_policy =
+            match std::env::var("WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+            {
+                Some("reusable") => RefreshTokenPolicy::Reusable,
+                _ => RefreshTokenPolicy::Rotating,
+            };
         let shared_key_bridge_enabled =
             env_flag("WEBCODEX_OAUTH2_SHARED_KEY_BRIDGE").unwrap_or(false);
         let trusted_mcp_file_client_ids =
@@ -719,6 +733,7 @@ impl OAuth2Config {
             dcr_owner_user_id: std::env::var("WEBCODEX_OAUTH2_DCR_OWNER_USER_ID")
                 .ok()
                 .filter(|id| !id.trim().is_empty()),
+            dcr_refresh_token_policy,
             shared_key_bridge_enabled,
             trusted_mcp_file_client_ids,
             trust_loopback_api_token_mcp_file_import,
@@ -958,6 +973,7 @@ mod tests {
         env.remove("WEBCODEX_OAUTH2_ACCESS_TOKEN_TTL_SECS");
         env.remove("WEBCODEX_OAUTH2_REFRESH_TOKEN_TTL_SECS");
         env.remove("WEBCODEX_OAUTH2_AUTH_CODE_TTL_SECS");
+        env.remove("WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY");
         env.remove("WEBCODEX_OAUTH2_REQUIRE_PKCE");
         env.remove("WEBCODEX_OAUTH2_SHARED_KEY_BRIDGE");
         env.remove("WEBCODEX_OAUTH2_TRUSTED_MCP_FILE_CLIENT_IDS");
@@ -969,6 +985,7 @@ mod tests {
         assert_eq!(cfg.access_token_ttl_secs, 3600);
         assert_eq!(cfg.refresh_token_ttl_secs, 2_592_000);
         assert_eq!(cfg.authorization_code_ttl_secs, 300);
+        assert_eq!(cfg.dcr_refresh_token_policy, RefreshTokenPolicy::Rotating);
         assert!(cfg.require_pkce);
         assert!(!cfg.shared_key_bridge_enabled);
         assert!(cfg.trusted_mcp_file_client_ids.is_empty());
@@ -1019,6 +1036,7 @@ mod tests {
         let mut env = crate::test_support::TestEnvGuard::new();
         env.set("WEBCODEX_OAUTH2_ENABLED", "true");
         env.set("WEBCODEX_OAUTH2_DCR_OWNER_USER_ID", "test-owner-id");
+        env.set("WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY", " reusable ");
         env.set("WEBCODEX_OAUTH2_ISSUER", "https://example.com");
         env.set("WEBCODEX_OAUTH2_ACCESS_TOKEN_TTL_SECS", "1800");
         env.set("WEBCODEX_OAUTH2_REFRESH_TOKEN_TTL_SECS", "86400");
@@ -1039,6 +1057,7 @@ mod tests {
         let cfg = OAuth2Config::from_env();
         assert!(cfg.enabled);
         assert_eq!(cfg.dcr_owner_user_id.as_deref(), Some("test-owner-id"));
+        assert_eq!(cfg.dcr_refresh_token_policy, RefreshTokenPolicy::Reusable);
         assert_eq!(cfg.issuer.as_deref(), Some("https://example.com"));
         assert_eq!(cfg.access_token_ttl_secs, 1800);
         assert_eq!(cfg.refresh_token_ttl_secs, 86400);
@@ -1048,7 +1067,13 @@ mod tests {
         assert_eq!(cfg.trusted_mcp_file_client_ids, vec![trusted_a, trusted_b]);
         assert!(cfg.trust_loopback_api_token_mcp_file_import);
 
+        env.set("WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY", "invalid");
+        assert_eq!(
+            OAuth2Config::from_env().dcr_refresh_token_policy,
+            RefreshTokenPolicy::Rotating
+        );
         env.remove("WEBCODEX_OAUTH2_DCR_OWNER_USER_ID");
+        env.remove("WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY");
         env.remove("WEBCODEX_OAUTH2_ENABLED");
         env.remove("WEBCODEX_OAUTH2_ISSUER");
         env.remove("WEBCODEX_OAUTH2_ACCESS_TOKEN_TTL_SECS");

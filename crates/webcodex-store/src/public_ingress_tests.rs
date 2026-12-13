@@ -3,7 +3,8 @@ use crate::models::{
     OAuthRefreshTokenRecord, UserRecord,
 };
 use crate::{
-    Database, PublicIngressEntry, PublicIngressEntrySpec, PublicIngressMode, RotateResult,
+    Database, PublicIngressEntry, PublicIngressEntrySpec, PublicIngressMode, ReusableRefreshResult,
+    RotateResult,
 };
 use std::sync::{Arc, Barrier};
 
@@ -245,6 +246,94 @@ fn public_ingress_named_restart_preserves_epoch_and_rotated_grant_binding_withou
         )
         .unwrap();
     assert_eq!(bindings, 2);
+}
+
+#[test]
+fn public_ingress_reusable_refresh_keeps_token_binding_and_respects_epoch_changes() {
+    for mode in [PublicIngressMode::Named, PublicIngressMode::Quick] {
+        let f = Fixture::new(mode);
+        let entry = f.activate();
+        let (_, refresh) = f.issue(&entry, "persistent");
+        let (access, _) = f.tokens("reused");
+        let result =
+            f.db.reuse_oauth_refresh_token(
+                Some(&entry.fence()),
+                &refresh.token_hash,
+                &f.client.client_id,
+                f.now,
+                2_592_000,
+                &access,
+            )
+            .unwrap();
+        assert!(matches!(
+            result,
+            ReusableRefreshResult::Reused(ref current)
+                if current.id == refresh.id && current.token_hash == refresh.token_hash
+        ));
+        assert!(f
+            .db
+            .oauth_access_token_matches_public_ingress(&access.token_hash, Some(&entry.fence()))
+            .unwrap());
+        let stored =
+            f.db.get_oauth_refresh_token_by_hash(&refresh.token_hash)
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.id, refresh.id);
+        assert_eq!(stored.token_hash, refresh.token_hash);
+        assert!(stored.last_used_at.is_some());
+        let conn = f.db.conn_for_tests();
+        let refresh_bindings: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_public_ingress_refresh",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(refresh_bindings, 1);
+        drop(conn);
+
+        assert!(f
+            .db
+            .set_public_ingress_admission(&entry.fence(), false)
+            .unwrap());
+        let mut next_spec = f.spec.clone();
+        next_spec.process_generation += 1;
+        let restarted =
+            f.db.prepare_public_ingress_entry(&next_spec, Some(entry.runtime_revision))
+                .unwrap()
+                .unwrap();
+        assert!(f
+            .db
+            .set_public_ingress_admission(&restarted.fence(), true)
+            .unwrap());
+        let restarted =
+            f.db.get_public_ingress_entry(&restarted.entry_id)
+                .unwrap()
+                .unwrap();
+        let (next_access, _) = f.tokens("after-restart");
+        let result =
+            f.db.reuse_oauth_refresh_token(
+                Some(&restarted.fence()),
+                &refresh.token_hash,
+                &f.client.client_id,
+                f.now,
+                2_592_000,
+                &next_access,
+            )
+            .unwrap();
+        if mode == PublicIngressMode::Named {
+            assert!(matches!(result, ReusableRefreshResult::Reused(_)));
+            assert!(f
+                .db
+                .oauth_access_token_matches_public_ingress(
+                    &next_access.token_hash,
+                    Some(&restarted.fence())
+                )
+                .unwrap());
+        } else {
+            assert!(matches!(result, ReusableRefreshResult::Revoked));
+        }
+    }
 }
 
 #[test]

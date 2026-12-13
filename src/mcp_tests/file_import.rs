@@ -725,6 +725,7 @@ fn mcp_file_import_trust_decision_reports_exact_failure_stage() {
             issuer: "https://issuer.example".into(),
             auth_method: crate::models::DynamicClientAuth::Post,
             refresh: true,
+            refresh_token_policy: crate::models::RefreshTokenPolicy::Rotating,
         }),
         ..client.clone()
     };

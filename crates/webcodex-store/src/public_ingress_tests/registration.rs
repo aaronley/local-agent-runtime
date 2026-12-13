@@ -1,5 +1,5 @@
 use super::*;
-use crate::models::{DynamicClientAuth, DynamicClientRegistration};
+use crate::models::{DynamicClientAuth, DynamicClientRegistration, RefreshTokenPolicy};
 use crate::DynamicRegistrationOutcome::{
     AtCapacity, Created, IngressUnavailable, OwnerUnavailable,
 };
@@ -14,6 +14,7 @@ impl Fixture {
                 issuer: self.spec.origin.clone(),
                 auth_method: DynamicClientAuth::Post,
                 refresh: true,
+                refresh_token_policy: RefreshTokenPolicy::Rotating,
             }),
             ..self.client.clone()
         }

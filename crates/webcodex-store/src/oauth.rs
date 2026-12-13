@@ -729,29 +729,7 @@ impl Database {
         let mut conn = self.lock_connection(crate::StoreDomain::OAuth);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         public_ingress::require_unbound_client(&tx, &record.client_id)?;
-        tx.execute(
-            "INSERT INTO oauth_access_tokens (
-                id, token_hash, client_id, subject_kind, subject_id, user_id,
-                scopes, resource, shared_key_hash, created_at, expires_at,
-                revoked_at, last_used_at, admin_authority
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                record.id,
-                record.token_hash,
-                record.client_id,
-                record.subject_kind,
-                record.subject_id,
-                record.user_id,
-                record.scopes,
-                record.resource,
-                record.shared_key_hash,
-                record.created_at,
-                record.expires_at,
-                record.revoked_at,
-                record.last_used_at,
-                record.admin_authority,
-            ],
-        )?;
+        insert_oauth_access_token_tx(&tx, record)?;
         tx.commit()?;
         Ok(())
     }
@@ -915,6 +893,114 @@ impl Database {
         }
     }
 
+    /// Refresh a reusable token in place while atomically issuing a new access token.
+    pub fn reuse_oauth_refresh_token(
+        &self,
+        ingress: Option<&PublicIngressFence>,
+        refresh_token_hash: &str,
+        client_id: &str,
+        now: i64,
+        idle_ttl_secs: i64,
+        access_token_record: &OAuthAccessTokenRecord,
+    ) -> anyhow::Result<ReusableRefreshResult> {
+        validate_oauth_access_token_subject(access_token_record)?;
+        if idle_ttl_secs <= 0 || access_token_record.client_id != client_id {
+            anyhow::bail!("invalid reusable OAuth refresh request");
+        }
+        {
+            let mut conn = self.lock_connection(crate::StoreDomain::OAuth);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !public_ingress::client_allowed_on_listener(&tx, client_id, ingress)? {
+                return Ok(ReusableRefreshResult::Revoked);
+            }
+            let old = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, token_hash, client_id, subject_kind, subject_id, user_id,
+                            scopes, resource, shared_key_hash, created_at, expires_at,
+                            revoked_at, last_used_at, rotated_from_id, admin_authority
+                     FROM oauth_refresh_tokens
+                     WHERE token_hash = ?1",
+                )?;
+                let mut rows =
+                    stmt.query_map(params![refresh_token_hash], row_to_oauth_refresh_token)?;
+                match rows.next() {
+                    Some(row) => row?,
+                    None => return Ok(ReusableRefreshResult::NotFound),
+                }
+            };
+            if old.revoked_at.is_some() {
+                return Ok(ReusableRefreshResult::Revoked);
+            }
+            if old.expires_at <= now {
+                return Ok(ReusableRefreshResult::Expired);
+            }
+            if old.client_id != client_id {
+                return Ok(ReusableRefreshResult::ClientMismatch);
+            }
+            validate_oauth_refresh_token_subject(&old)?;
+            if access_token_record.admin_authority != old.admin_authority
+                || access_token_record.user_id != old.user_id
+                || access_token_record.scopes != old.scopes
+                || access_token_record.resource != old.resource
+                || access_token_record.shared_key_hash != old.shared_key_hash
+            {
+                anyhow::bail!("OAuth reusable refresh issuance mismatch");
+            }
+            validate_oauth_subjects_match(
+                &old.subject_kind,
+                &old.subject_id,
+                &access_token_record.subject_kind,
+                &access_token_record.subject_id,
+            )?;
+            let binding =
+                public_ingress::grant_binding(&tx, "oauth_public_ingress_refresh", &old.id)?;
+            if !validate_issuance_binding(
+                &tx,
+                binding.as_ref(),
+                &old.client_id,
+                old.user_id.as_deref(),
+                old.resource.as_deref(),
+                access_token_record,
+                None,
+            )? {
+                return Ok(ReusableRefreshResult::Revoked);
+            }
+            let expires_at = crate::models::reusable_refresh_token_expires_at(
+                old.created_at,
+                now,
+                idle_ttl_secs,
+            );
+            if expires_at <= now {
+                return Ok(ReusableRefreshResult::Expired);
+            }
+            let changed = tx.execute(
+                "UPDATE oauth_refresh_tokens
+                 SET expires_at = ?2, last_used_at = ?3
+                 WHERE id = ?1 AND revoked_at IS NULL AND expires_at > ?3",
+                params![old.id, expires_at, now],
+            )?;
+            if changed == 0 {
+                tx.commit()?;
+                return Ok(ReusableRefreshResult::NotFound);
+            }
+            insert_oauth_access_token_tx(&tx, access_token_record)?;
+            if let Some(binding) = &binding {
+                public_ingress::insert_binding(
+                    &tx,
+                    "oauth_public_ingress_access",
+                    &access_token_record.id,
+                    binding,
+                )?;
+            }
+            tx.commit()?;
+            Ok(ReusableRefreshResult::Reused(OAuthRefreshTokenRecord {
+                expires_at,
+                last_used_at: Some(now),
+                ..old
+            }))
+        }
+    }
+
     /// Atomically rotate a refresh token: revoke the old token, insert a new
     /// access token, and insert a new refresh token linked to the old one.
     ///
@@ -1035,29 +1121,7 @@ impl Database {
             }
 
             // 6. Insert new access token.
-            tx.execute(
-                "INSERT INTO oauth_access_tokens (
-                    id, token_hash, client_id, subject_kind, subject_id, user_id,
-                    scopes, resource, shared_key_hash, created_at, expires_at,
-                    revoked_at, last_used_at, admin_authority
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    access_token_record.id,
-                    access_token_record.token_hash,
-                    access_token_record.client_id,
-                    access_token_record.subject_kind,
-                    access_token_record.subject_id,
-                    access_token_record.user_id,
-                    access_token_record.scopes,
-                    access_token_record.resource,
-                    access_token_record.shared_key_hash,
-                    access_token_record.created_at,
-                    access_token_record.expires_at,
-                    access_token_record.revoked_at,
-                    access_token_record.last_used_at,
-                    access_token_record.admin_authority,
-                ],
-            )?;
+            insert_oauth_access_token_tx(&tx, access_token_record)?;
 
             // 7. Insert new refresh token.
             tx.execute(
@@ -1113,7 +1177,7 @@ impl Database {
     }
 }
 
-/// Result of a refresh token rotation attempt.
+/// Result of a refresh-token rotation attempt.
 #[derive(Debug)]
 pub enum RotateResult {
     /// Rotation succeeded. Contains the old (now-revoked) refresh token.
@@ -1128,6 +1192,20 @@ pub enum RotateResult {
     ClientMismatch,
 }
 
+/// Result of refreshing a reusable token without rotating its identity.
+#[derive(Debug)]
+pub enum ReusableRefreshResult {
+    /// Refresh succeeded. Contains the same still-active refresh token.
+    Reused(OAuthRefreshTokenRecord),
+    /// Token hash not found in the database.
+    NotFound,
+    /// Token was revoked or its ingress binding is no longer current.
+    Revoked,
+    /// Token has expired, including its absolute lifetime.
+    Expired,
+    /// Token's client_id does not match the requesting client.
+    ClientMismatch,
+}
 fn insert_client(conn: &Connection, record: &OAuthClientRecord) -> anyhow::Result<()> {
     conn.execute(
             "INSERT INTO oauth_clients (
@@ -1241,6 +1319,36 @@ fn row_to_oauth_refresh_token(row: &rusqlite::Row) -> rusqlite::Result<OAuthRefr
         last_used_at: row.get(12)?,
         rotated_from_id: row.get(13)?,
     })
+}
+
+fn insert_oauth_access_token_tx(
+    conn: &Connection,
+    record: &OAuthAccessTokenRecord,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO oauth_access_tokens (
+            id, token_hash, client_id, subject_kind, subject_id, user_id,
+            scopes, resource, shared_key_hash, created_at, expires_at,
+            revoked_at, last_used_at, admin_authority
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            record.id,
+            record.token_hash,
+            record.client_id,
+            record.subject_kind,
+            record.subject_id,
+            record.user_id,
+            record.scopes,
+            record.resource,
+            record.shared_key_hash,
+            record.created_at,
+            record.expires_at,
+            record.revoked_at,
+            record.last_used_at,
+            record.admin_authority,
+        ],
+    )?;
+    Ok(())
 }
 
 fn insert_authorization_code(

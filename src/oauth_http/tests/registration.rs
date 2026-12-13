@@ -7,13 +7,20 @@ const REGISTER: &str = "http://localhost/oauth/register";
 const TOKEN: &str = "http://localhost/oauth/token";
 const REVOKE: &str = "http://localhost/oauth/revoke";
 
-fn dcr_config(owner: &UserRecord) -> Arc<crate::Config> {
+fn dcr_config_with_policy(
+    owner: &UserRecord,
+    refresh_token_policy: crate::models::RefreshTokenPolicy,
+) -> Arc<crate::Config> {
     test_config(OAuth2Config {
         dcr_owner_user_id: Some(owner.id.clone()),
+        dcr_refresh_token_policy: refresh_token_policy,
         ..oauth2_enabled_with_issuer(ISSUER)
     })
 }
 
+fn dcr_config(owner: &UserRecord) -> Arc<crate::Config> {
+    dcr_config_with_policy(owner, crate::models::RefreshTokenPolicy::Rotating)
+}
 async fn register(service: &Service, metadata: Value) -> Value {
     let mut response = TestClient::post(REGISTER)
         .json(&metadata)
@@ -156,6 +163,14 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
     let stored = db.get_oauth_client_by_client_id(id).unwrap().unwrap();
     assert_eq!(stored.client_secret_hash, hash_token(secret));
     assert_eq!(stored.owner_user_id, Some(owner.id.clone()));
+    assert_eq!(
+        stored
+            .dynamic_registration
+            .as_ref()
+            .unwrap()
+            .refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
+    );
     let verifier = "p".repeat(43);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let requested_scopes = oauth_discovery_scopes_supported().join(" ");
@@ -328,6 +343,349 @@ async fn registered_confidential_client_browser_consent_basic_exchange_refresh_a
 }
 
 #[tokio::test]
+async fn reusable_dcr_refresh_token_is_stable_across_sequential_and_concurrent_refreshes() {
+    let _env = crate::auth::AuthEnvGuard::auth_required();
+    let (tmp, db) = test_db();
+    let owner = seed_user(&db, "gemini-owner");
+    let config = dcr_config_with_policy(&owner, crate::models::RefreshTokenPolicy::Reusable);
+    let service = Service::new(build_router(config.clone(), db.clone()));
+    let registration = register(
+        &service,
+        json!({
+            "redirect_uris":[CALLBACK],
+            "client_name":"Gemini Persistent Linking fixture",
+            "grant_types":["authorization_code","refresh_token"]
+        }),
+    )
+    .await;
+    let client_id = registration["client_id"].as_str().unwrap();
+    let client_secret = registration["client_secret"].as_str().unwrap();
+    let client = db
+        .get_oauth_client_by_client_id(client_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client
+            .dynamic_registration
+            .as_ref()
+            .unwrap()
+            .refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Reusable
+    );
+
+    let now = chrono::Utc::now().timestamp();
+    let refresh_token = crate::auth::generate_oauth_refresh_token();
+    let created_at = now - (crate::DCR_REFRESH_TOKEN_ABSOLUTE_TTL_SECS - 10 * 86_400);
+    let original = crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&refresh_token),
+        client_id: client_id.to_owned(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: Some("https://webcodex.example/mcp".to_string()),
+        shared_key_hash: None,
+        created_at,
+        expires_at: now + 60,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    };
+    db.insert_oauth_refresh_token(&original).unwrap();
+    let counts_before = oauth_token_counts(&db);
+
+    let request_body = || {
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ])
+    };
+    let mismatched_resource = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("resource", "https://other.example/mcp"),
+        ]),
+    )
+    .basic_auth(client_id, Some(client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(
+        mismatched_resource.status_code,
+        Some(StatusCode::BAD_REQUEST)
+    );
+    assert_eq!(oauth_token_counts(&db), counts_before);
+
+    let denied = post_form(TOKEN, request_body())
+        .basic_auth(client_id, Some("wrong-secret"))
+        .send(&service)
+        .await;
+    assert_eq!(denied.status_code, Some(StatusCode::UNAUTHORIZED));
+    assert_eq!(oauth_token_counts(&db), counts_before);
+    let unchanged = db
+        .get_oauth_refresh_token_by_hash(&hash_token(&refresh_token))
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.expires_at, original.expires_at);
+    assert_eq!(unchanged.last_used_at, None);
+
+    let mut first = post_form(TOKEN, request_body())
+        .basic_auth(client_id, Some(client_secret))
+        .send(&service)
+        .await;
+    assert_eq!(first.status_code, Some(StatusCode::OK));
+    let first_tokens: Value = first.take_json().await.unwrap();
+    assert_eq!(first_tokens["refresh_token"], refresh_token);
+
+    let mut second = post_form(TOKEN, request_body())
+        .basic_auth(client_id, Some(client_secret))
+        .send(&service)
+        .await;
+    assert_eq!(second.status_code, Some(StatusCode::OK));
+    let second_tokens: Value = second.take_json().await.unwrap();
+    assert_eq!(second_tokens["refresh_token"], refresh_token);
+
+    // Exercise the same persisted client through two independent SQLite connections.
+    let independent_db = Arc::new(crate::Database::open(&tmp.path().join("oauth.db")).unwrap());
+    let independent_service = Service::new(build_router(config.clone(), independent_db.clone()));
+    let request_one = post_form(TOKEN, request_body()).basic_auth(client_id, Some(client_secret));
+    let request_two = post_form(TOKEN, request_body()).basic_auth(client_id, Some(client_secret));
+    let (mut concurrent_one, mut concurrent_two) = tokio::join!(
+        request_one.send(&service),
+        request_two.send(&independent_service)
+    );
+    assert_eq!(concurrent_one.status_code, Some(StatusCode::OK));
+    assert_eq!(concurrent_two.status_code, Some(StatusCode::OK));
+    let concurrent_one_tokens: Value = concurrent_one.take_json().await.unwrap();
+    let concurrent_two_tokens: Value = concurrent_two.take_json().await.unwrap();
+    assert_eq!(concurrent_one_tokens["refresh_token"], refresh_token);
+    assert_eq!(concurrent_two_tokens["refresh_token"], refresh_token);
+
+    let updated = db
+        .get_oauth_refresh_token_by_hash(&hash_token(&refresh_token))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.id, original.id);
+    assert_eq!(updated.token_hash, original.token_hash);
+    assert!(updated.last_used_at.is_some());
+    assert_eq!(
+        updated.expires_at,
+        created_at + crate::DCR_REFRESH_TOKEN_ABSOLUTE_TTL_SECS
+    );
+    let (access_after, refresh_after) = oauth_token_counts(&db);
+    assert_eq!(access_after, counts_before.0 + 4);
+    assert_eq!(refresh_after, counts_before.1);
+
+    let idle_now = chrono::Utc::now().timestamp();
+    let idle_plaintext = crate::auth::generate_oauth_refresh_token();
+    let idle_record = crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&idle_plaintext),
+        client_id: client_id.to_owned(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: Some("https://webcodex.example/mcp".to_string()),
+        shared_key_hash: None,
+        created_at: idle_now - 10 * 86_400,
+        expires_at: idle_now + 60,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    };
+    db.insert_oauth_refresh_token(&idle_record).unwrap();
+    let mut idle_response = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &idle_plaintext),
+        ]),
+    )
+    .basic_auth(client_id, Some(client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(idle_response.status_code, Some(StatusCode::OK));
+    let idle_tokens: Value = idle_response.take_json().await.unwrap();
+    assert_eq!(idle_tokens["refresh_token"], idle_plaintext);
+    let idle_updated = db
+        .get_oauth_refresh_token_by_hash(&hash_token(&idle_plaintext))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        idle_updated.expires_at,
+        idle_updated.last_used_at.unwrap() + 2_592_000
+    );
+
+    let expired_now = chrono::Utc::now().timestamp();
+    let expired_plaintext = crate::auth::generate_oauth_refresh_token();
+    let expired_created_at = expired_now - crate::DCR_REFRESH_TOKEN_ABSOLUTE_TTL_SECS - 1;
+    let expired_record = crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&expired_plaintext),
+        client_id: client_id.to_owned(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: None,
+        shared_key_hash: None,
+        created_at: expired_created_at,
+        expires_at: expired_now + 60,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    };
+    db.insert_oauth_refresh_token(&expired_record).unwrap();
+    let counts_before_expired = oauth_token_counts(&db);
+    let mut expired = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &expired_plaintext),
+        ]),
+    )
+    .basic_auth(client_id, Some(client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(expired.status_code, Some(StatusCode::BAD_REQUEST));
+    let expired_body: Value = expired.take_json().await.unwrap();
+    assert_eq!(expired_body["error"], "invalid_grant");
+    assert_eq!(oauth_token_counts(&db), counts_before_expired);
+
+    db.revoke_oauth_refresh_token(&updated.id, chrono::Utc::now().timestamp())
+        .unwrap();
+    let counts_before_revoked = oauth_token_counts(&db);
+    let mut revoked = post_form(TOKEN, request_body())
+        .basic_auth(client_id, Some(client_secret))
+        .send(&service)
+        .await;
+    assert_eq!(revoked.status_code, Some(StatusCode::BAD_REQUEST));
+    let revoked_body: Value = revoked.take_json().await.unwrap();
+    assert_eq!(revoked_body["error"], "invalid_grant");
+    assert_eq!(oauth_token_counts(&db), counts_before_revoked);
+}
+
+#[tokio::test]
+async fn rotating_dcr_refresh_token_is_consumed_once_across_independent_database_connections() {
+    let _env = crate::auth::AuthEnvGuard::auth_required();
+    let (_tmp, db) = test_db();
+    let owner = seed_user(&db, "rotating-owner");
+    let config = dcr_config(&owner);
+    let service = Service::new(build_router(config.clone(), db.clone()));
+    let registration = register(
+        &service,
+        json!({
+            "redirect_uris":[CALLBACK],
+            "client_name":"Rotating DCR concurrency fixture",
+            "grant_types":["authorization_code","refresh_token"]
+        }),
+    )
+    .await;
+    let client_id = registration["client_id"].as_str().unwrap();
+    let client_secret = registration["client_secret"].as_str().unwrap();
+    let client = db
+        .get_oauth_client_by_client_id(client_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client
+            .dynamic_registration
+            .as_ref()
+            .unwrap()
+            .refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
+    );
+
+    let now = chrono::Utc::now().timestamp();
+    let refresh_token = crate::auth::generate_oauth_refresh_token();
+    let original = crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&refresh_token),
+        client_id: client_id.to_owned(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: Some("https://webcodex.example/mcp".to_string()),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 60,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    };
+    db.insert_oauth_refresh_token(&original).unwrap();
+    let counts_before = oauth_token_counts(&db);
+
+    let independent_db = Arc::new(crate::Database::open(&_tmp.path().join("oauth.db")).unwrap());
+    let independent_service = Service::new(build_router(config, independent_db));
+    let request_body = || {
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ])
+    };
+    let request_one = post_form(TOKEN, request_body()).basic_auth(client_id, Some(client_secret));
+    let request_two = post_form(TOKEN, request_body()).basic_auth(client_id, Some(client_secret));
+    let (response_one, response_two) = tokio::join!(
+        request_one.send(&service),
+        request_two.send(&independent_service)
+    );
+    let statuses = [response_one.status_code, response_two.status_code];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == Some(StatusCode::OK))
+            .count(),
+        1
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == Some(StatusCode::BAD_REQUEST))
+            .count(),
+        1
+    );
+
+    let mut success = if response_one.status_code == Some(StatusCode::OK) {
+        response_one
+    } else {
+        response_two
+    };
+    let tokens: Value = success.take_json().await.unwrap();
+    assert_ne!(tokens["refresh_token"], refresh_token);
+    let revoked = db
+        .get_oauth_refresh_token_by_hash_for_rotate(&hash_token(&refresh_token))
+        .unwrap()
+        .unwrap();
+    assert!(revoked.revoked_at.is_some());
+    let (access_after, refresh_after) = oauth_token_counts(&db);
+    assert_eq!(access_after, counts_before.0 + 1);
+    assert_eq!(refresh_after, counts_before.1 + 1);
+}
+
+#[test]
+fn legacy_dynamic_registration_json_defaults_to_rotating() {
+    let registration: crate::models::DynamicClientRegistration = serde_json::from_value(json!({
+        "issuer": ISSUER,
+        "auth_method": "client_secret_basic",
+        "refresh": true
+    }))
+    .unwrap();
+    assert_eq!(
+        registration.refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
+    );
+}
+
+#[tokio::test]
 async fn code_only_registration_enforces_its_auth_method_pkce_and_exact_redirect() {
     let _env = crate::auth::AuthEnvGuard::auth_required();
     let (_tmp, db) = test_db();
@@ -410,6 +768,7 @@ fn dynamic_registration_capacity_is_atomic_and_reclaims_only_idle_clients() {
             auth_method: DynamicClientAuth::Post,
             refresh: true,
             issuer: ISSUER.into(),
+            refresh_token_policy: crate::models::RefreshTokenPolicy::Rotating,
         }),
         created_at,
         ..manual.clone()

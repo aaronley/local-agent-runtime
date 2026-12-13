@@ -2,14 +2,13 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use salvo::prelude::*;
 use sha2::{Digest, Sha256};
 
-use crate::auth::{generate_oauth_access_token, generate_oauth_refresh_token, hash_token};
-use crate::models::{OAuthAccessTokenRecord, OAuthRefreshTokenRecord};
-
 use super::responses::{
     authenticate_token_client, enabled_token_config, parse_token_form, required_token_parameter,
     OAuthTokenError,
 };
 use super::{apply_oauth_no_store_headers, validate_authorize_resource};
+use crate::auth::{generate_oauth_access_token, generate_oauth_refresh_token, hash_token};
+use crate::models::{OAuthAccessTokenRecord, OAuthRefreshTokenRecord, RefreshTokenPolicy};
 
 /// Verify a PKCE S256 code verifier against the stored code challenge.
 ///
@@ -32,6 +31,20 @@ struct TokenRequest {
     refresh_token: Option<String>,
     scope: Option<String>,
     resource: Option<String>,
+}
+
+fn refresh_token_expires_at(
+    policy: RefreshTokenPolicy,
+    created_at: i64,
+    now: i64,
+    idle_ttl_secs: i64,
+) -> i64 {
+    match policy {
+        RefreshTokenPolicy::Rotating => now.saturating_add(idle_ttl_secs),
+        RefreshTokenPolicy::Reusable => {
+            crate::models::reusable_refresh_token_expires_at(created_at, now, idle_ttl_secs)
+        }
+    }
 }
 
 /// Resolve the RFC 8707 resource indicator for a token grant while retaining
@@ -239,8 +252,17 @@ fn handle_authorization_code_grant(
         .then(generate_oauth_refresh_token);
     let at_hash = hash_token(&access_token);
     let at_expires_at = now + config.oauth2.access_token_ttl_secs;
-    let rt_expires_at = now + config.oauth2.refresh_token_ttl_secs;
-
+    let refresh_token_policy = client
+        .dynamic_registration
+        .as_ref()
+        .map(|registration| registration.refresh_token_policy)
+        .unwrap_or_default();
+    let rt_expires_at = refresh_token_expires_at(
+        refresh_token_policy,
+        now,
+        now,
+        config.oauth2.refresh_token_ttl_secs,
+    );
     let at_record = OAuthAccessTokenRecord {
         admin_authority: code_record.admin_authority,
         id: uuid::Uuid::new_v4().to_string(),
@@ -313,14 +335,8 @@ fn handle_refresh_token_grant(
 
     let rt_hash = hash_token(plaintext_rt);
     let at_expires_at = now + config.oauth2.access_token_ttl_secs;
-    let new_rt_expires_at = now + config.oauth2.refresh_token_ttl_secs;
-
-    // Generate tokens upfront — they'll be inserted inside the transaction.
     let new_access_token = generate_oauth_access_token();
-    let new_refresh_token = generate_oauth_refresh_token();
     let new_at_hash = hash_token(&new_access_token);
-    let new_rt_hash = hash_token(&new_refresh_token);
-
     // We need user_id/scopes/resource/shared_key_hash from the old refresh token
     // to construct the new records. The DB helper handles the lookup, but we
     // need to pass the records in. We'll do a preliminary read to get metadata,
@@ -397,6 +413,52 @@ fn handle_refresh_token_grant(
         last_used_at: None,
     };
 
+    if client
+        .dynamic_registration
+        .as_ref()
+        .is_some_and(|registration| {
+            registration.refresh_token_policy == RefreshTokenPolicy::Reusable
+        })
+    {
+        return match db.reuse_oauth_refresh_token(
+            ingress,
+            &rt_hash,
+            &client.client_id,
+            now,
+            config.oauth2.refresh_token_ttl_secs,
+            &at_record,
+        ) {
+            Ok(crate::ReusableRefreshResult::Reused(refresh_token)) => Ok(token_response(
+                config,
+                new_access_token,
+                Some(plaintext_rt.to_owned()),
+                &refresh_token.scopes,
+            )),
+            Ok(crate::ReusableRefreshResult::NotFound) => {
+                Err(OAuthTokenError::invalid_grant("refresh token is invalid"))
+            }
+            Ok(crate::ReusableRefreshResult::Revoked) => Err(OAuthTokenError::invalid_grant(
+                "refresh token has been revoked",
+            )),
+            Ok(crate::ReusableRefreshResult::Expired) => {
+                Err(OAuthTokenError::invalid_grant("refresh token has expired"))
+            }
+            Ok(crate::ReusableRefreshResult::ClientMismatch) => Err(
+                OAuthTokenError::invalid_grant("refresh token does not belong to this client"),
+            ),
+            Err(_) => Err(OAuthTokenError::server_error("internal error")),
+        };
+    }
+
+    let new_refresh_token = generate_oauth_refresh_token();
+    let new_rt_hash = hash_token(&new_refresh_token);
+    let new_rt_expires_at = refresh_token_expires_at(
+        RefreshTokenPolicy::Rotating,
+        now,
+        now,
+        config.oauth2.refresh_token_ttl_secs,
+    );
+
     let new_rt_record = OAuthRefreshTokenRecord {
         admin_authority: old_rt_metadata.admin_authority,
         id: uuid::Uuid::new_v4().to_string(),
@@ -469,4 +531,23 @@ fn token_response(
         body["scope"] = serde_json::Value::String(scopes.to_string());
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusable_refresh_token_expiry_is_capped_by_absolute_age() {
+        let now = 1_700_000_000;
+        let long_idle_ttl = 400 * 24 * 60 * 60;
+        assert_eq!(
+            refresh_token_expires_at(RefreshTokenPolicy::Reusable, now, now, long_idle_ttl,),
+            now + crate::DCR_REFRESH_TOKEN_ABSOLUTE_TTL_SECS
+        );
+        assert_eq!(
+            refresh_token_expires_at(RefreshTokenPolicy::Rotating, now, now, long_idle_ttl,),
+            now + long_idle_ttl
+        );
+    }
 }

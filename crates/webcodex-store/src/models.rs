@@ -367,11 +367,34 @@ pub enum DynamicClientAuth {
     Public,
 }
 
+/// Refresh-token behavior persisted for each dynamic OAuth client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshTokenPolicy {
+    /// Revoke and replace the presented token after each successful refresh.
+    #[default]
+    Rotating,
+    /// Keep the presented token active and extend its sliding idle expiry.
+    Reusable,
+}
+
+/// Maximum absolute lifetime of a reusable DCR refresh token, measured from issuance.
+pub const DCR_REFRESH_TOKEN_ABSOLUTE_TTL_SECS: i64 = 365 * 24 * 60 * 60;
+
+/// Calculate a reusable refresh token's sliding idle expiry, capped by its absolute lifetime.
+pub fn reusable_refresh_token_expires_at(created_at: i64, now: i64, idle_ttl_secs: i64) -> i64 {
+    now.saturating_add(idle_ttl_secs)
+        .min(created_at.saturating_add(DCR_REFRESH_TOKEN_ABSOLUTE_TTL_SECS))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicClientRegistration {
     pub issuer: String,
     pub auth_method: DynamicClientAuth,
     pub refresh: bool,
+    /// Defaults to rotating when loading registrations persisted before this field existed.
+    #[serde(default)]
+    pub refresh_token_policy: RefreshTokenPolicy,
 }
 
 /// OAuth2 registered client. The `client_secret` plaintext is returned only at

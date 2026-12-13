@@ -114,6 +114,7 @@ fn dynamically_registered_clients_narrow_global_discovery_scopes_without_widenin
         issuer: "https://example.test".to_string(),
         auth_method: crate::models::DynamicClientAuth::Post,
         refresh: true,
+        refresh_token_policy: crate::models::RefreshTokenPolicy::Rotating,
     });
     client.allowed_scopes = webcodex_core::authority::profiles::LOCAL_USER.join(" ");
     let narrowed = scope_registry::normalize_authorize_scopes(Some(&global), &client).unwrap();

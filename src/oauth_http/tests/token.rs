@@ -1724,7 +1724,10 @@ async fn refresh_token_new_tokens_stored_only_as_hashes() {
 
 #[tokio::test]
 async fn refresh_token_cannot_be_reused_after_rotation() {
-    let config = test_config(oauth2_enabled_no_pkce());
+    let config = test_config(OAuth2Config {
+        dcr_refresh_token_policy: crate::models::RefreshTokenPolicy::Reusable,
+        ..oauth2_enabled_no_pkce()
+    });
     let (_tmp, db) = test_db();
     let user = seed_user(&db, "alice");
     let (client, secret) = seed_client(&db, &user, "Test App");
