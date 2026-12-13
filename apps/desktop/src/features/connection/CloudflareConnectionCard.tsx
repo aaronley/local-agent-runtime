@@ -118,7 +118,8 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
   };
   const reason = status?.reason_code ?? failureCode;
   const safeReason = safeIdentifier(reason);
-  const identityRepair = reason === "cloudflare_identity_repair_required" || reason === "cloudflare_owner_repair_required" || reason === "cloudflare_runner_unavailable";
+  // Runner connectivity can recover independently; only identity/ownership faults need Runtime repair.
+  const identityRepair = reason === "cloudflare_identity_repair_required" || reason === "cloudflare_owner_repair_required";
   const routeMismatch = reason === "cloudflare_forwarding_mismatch" || reason === "cloudflare_forwarding_timeout";
   const discoveryRetry = reason === "cloudflare_discovery_unavailable";
   const verifying = reason === "cloudflare_discovery_pending";

@@ -85,6 +85,39 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     expect(repair).toHaveBeenCalledOnce();
     expect(api.cloudflareConnection.mock.calls.every(([request])=>request.action==="status")).toBe(true);
   });
+  it("offers a Gemini retry when the saved Runner is temporarily unavailable", async () => {
+    const retry = vi.fn();
+    const profile = connectionFixture({
+      id: "cf",
+      revision: 4,
+      provider: {kind: "cloudflare_quick"},
+      oauth_dynamic_registration_enabled: true,
+    });
+    api.cloudflareConnection.mockResolvedValue({
+      ...status,
+      lifecycle: "error",
+      public_origin: null,
+      reason_code: "cloudflare_runner_unavailable",
+    });
+    render(wrap(<CloudflareConnectionCard
+      profile={profile}
+      canStart
+      busy={false}
+      onEdit={vi.fn()}
+      onDelete={vi.fn()}
+      onRepair={vi.fn()}
+      onEnableRegistration={retry}
+    />));
+
+    expect(await screen.findByText("This computer is offline. Restore the local service and reconnect.")).toBeInTheDocument();
+    const connect = screen.getByRole("button", {name: "Connect Gemini"});
+    expect(connect).toBeEnabled();
+    expect(screen.queryByRole("button", {name: "Open Runtime setup"})).toBeNull();
+
+    fireEvent.click(connect);
+    expect(retry).toHaveBeenCalledOnce();
+    expect(api.cloudflareConnection.mock.calls.every(([request]) => request.action === "status")).toBe(true);
+  });
   it("offers an explicit Server restart when the Server has not loaded its first Cloudflare connection",async()=>{
     const restart=vi.fn();
     api.cloudflareConnection.mockRejectedValue({code:"cloudflare_ingress_not_applied",message:"Cloudflare is not loaded",next_action:"Restart the Server"});
