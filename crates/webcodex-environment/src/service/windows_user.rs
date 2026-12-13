@@ -303,6 +303,46 @@ fn decode_running_pid(status: &ServiceStatus, value: &Value) -> Result<Option<u3
     }
 }
 
+// Preserve the native subprocess exit code without publishing script output,
+// command lines, task data, or exception messages.
+#[cfg(windows)]
+fn task_command_exit_error(status: std::process::ExitStatus, output: &[u8]) -> ServiceError {
+    let mut message = match status.code() {
+        Some(code) => format!(
+            "Task Scheduler request failed (exit 0x{:08X}); inspect before retrying",
+            code as u32
+        ),
+        None => {
+            "Task Scheduler request failed without an exit code; inspect before retrying".into()
+        }
+    };
+    // Only fixed stage labels and a numeric HRESULT may leave the child.
+    if let Ok(value) = serde_json::from_slice::<Value>(output) {
+        if value.get("error").and_then(Value::as_str) == Some("native_task_operation_unconfirmed") {
+            let stage = value.get("stage").and_then(Value::as_str);
+            let hr = value
+                .get("hresult")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            if let (
+                Some(
+                    stage @ ("request" | "owner" | "creation" | "connection" | "root" | "lookup"
+                    | "control" | "observation"),
+                ),
+                Some(hr),
+            ) = (stage, hr)
+            {
+                message.push_str(&format!("; {stage} HRESULT 0x{:08X}", hr as u32));
+                if stage == "root" {
+                    // This describes the Rust caller, not the child's token.
+                    native::append_caller_integrity(&mut message);
+                }
+            }
+        }
+    }
+    ServiceError::new(ServiceErrorCode::OutcomeUnknown, message)
+}
+
 #[cfg(windows)]
 fn call_value(spec: &ServiceSpec, operation: &str) -> Result<Value, ServiceError> {
     use crate::process::CommandOutputExt;
@@ -351,10 +391,7 @@ fn call_value(spec: &ServiceSpec, operation: &str) -> Result<Value, ServiceError
         )
     })?;
     if !output.status.success() {
-        return Err(ServiceError::new(
-            ServiceErrorCode::OutcomeUnknown,
-            "Task Scheduler request failed; inspect before retrying",
-        ));
+        return Err(task_command_exit_error(output.status, &output.stdout));
     }
     let value = serde_json::from_slice(&output.stdout).map_err(|_| {
         ServiceError::new(
@@ -470,6 +507,53 @@ mod tests {
             "fixed Task Scheduler script must parse in native Windows PowerShell"
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn native_control_readonly_absence_uses_the_fixed_command() {
+        let owner = super::super::current_account().unwrap();
+        let temp = crate::test_tempdir().unwrap();
+        let mut spec = super::super::tests::sample_spec();
+        spec.scope = ServiceScope::User;
+        spec.account = ServiceAccount::SystemUser {
+            name: owner.name,
+            group: None,
+            expected_identity: owner.identity,
+            home: Some(owner.home),
+        };
+        spec.config_identity = uuid::Uuid::new_v4().to_string();
+        spec.program = std::env::current_exe().unwrap();
+        spec.working_directory = temp.path().join("intentionally-missing");
+        // Only the read-only operation, against a fresh synthetic task identity.
+        let (status, pid) = inspect_for_control(&spec, false).unwrap();
+        assert_eq!(status.ownership, Ownership::Absent);
+        assert_eq!(pid, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_control_exit_diagnostics_preserve_abnormal_status() {
+        use std::os::windows::process::ExitStatusExt;
+        for raw in [1, 0x40000015, 0xC0000005] {
+            let error = task_command_exit_error(std::process::ExitStatus::from_raw(raw), b"");
+            assert_eq!(error.code, ServiceErrorCode::OutcomeUnknown);
+            assert!(error.message.contains(&format!("0x{raw:08X}")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_control_diagnostics_only_publish_fixed_stage_and_numeric_hresult() {
+        use std::os::windows::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(1);
+        let error = task_command_exit_error(status, br#"{"error":"native_task_operation_unconfirmed","stage":"root","hresult":-2147024893,"private":"not-for-output"}"#);
+        assert_eq!(error.code, ServiceErrorCode::OutcomeUnknown);
+        assert!(error.message.contains("root HRESULT 0x80070003"));
+        assert!(!error.message.contains("not-for-output"));
+        let error = task_command_exit_error(status, br#"{"error":"native_task_operation_unconfirmed","stage":"not-for-output","hresult":-2147024893}"#);
+        assert!(!error.message.contains("not-for-output"));
+        assert!(!error.message.contains("HRESULT"));
+    }
+
     #[test]
     fn user_task_identity_and_arguments_remain_data() {
         let mut spec = super::super::tests::sample_spec();

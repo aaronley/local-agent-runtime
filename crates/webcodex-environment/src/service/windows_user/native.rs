@@ -116,17 +116,46 @@ pub(super) fn inspect_many(probes: &[(&ServiceSpec, bool)]) -> Vec<Observation> 
             probes.len()
         ];
     }
-    let worker = DISPLAY.get_or_init(|| spawn_worker(observe_batch));
-    match worker {
-        Ok(worker) => worker.request(
-            probes
-                .iter()
-                .map(|(spec, pid)| make_probe(spec, *pid))
-                .collect(),
-            OBSERVATION_TIMEOUT,
-        ),
-        Err(_) => vec![Err(unknown()); probes.len()],
+    observe_prepared_probes(
+        probes
+            .iter()
+            .map(|(spec, pid)| make_probe(spec, *pid))
+            .collect(),
+        |valid| {
+            let count = valid.len();
+            match DISPLAY.get_or_init(|| spawn_worker(observe_batch)) {
+                Ok(worker) => worker.request(valid, OBSERVATION_TIMEOUT),
+                Err(_) => vec![Err(unknown()); count],
+            }
+        },
+    )
+}
+
+// Input errors are deterministic and independent of COM availability. Submit
+// only valid probes, preserving original positions even if the worker stalls.
+fn observe_prepared_probes(
+    prepared: Vec<Result<Probe, ServiceError>>,
+    observe: impl FnOnce(Vec<Result<Probe, ServiceError>>) -> Vec<Observation>,
+) -> Vec<Observation> {
+    let mut results = Vec::with_capacity(prepared.len());
+    let mut indices = Vec::new();
+    let mut valid = Vec::new();
+    for (index, probe) in prepared.into_iter().enumerate() {
+        match probe {
+            Ok(probe) => {
+                indices.push(index);
+                valid.push(Ok(probe));
+                results.push(Err(unknown()));
+            }
+            Err(error) => results.push(Err(error)),
+        }
     }
+    if !valid.is_empty() {
+        for (index, result) in indices.into_iter().zip(observe(valid)) {
+            results[index] = result;
+        }
+    }
+    results
 }
 
 impl Worker {
@@ -207,11 +236,31 @@ impl Request {
     }
 }
 
+// Report a fixed operation label and numeric HRESULT only; COM exception
+// strings may include environment-specific or sensitive information.
+fn native_error(stage: &'static str, error: windows::core::Error) -> ServiceError {
+    let mut message = format!(
+        "Native Task Scheduler {stage} failed (HRESULT 0x{:08X}); inspect again before control",
+        error.code().0 as u32,
+    );
+    if stage == "root folder observation" {
+        append_caller_integrity(&mut message);
+    }
+    ServiceError::new(ServiceErrorCode::OutcomeUnknown, message)
+}
+
+pub(super) fn append_caller_integrity(message: &mut String) {
+    if let Some(rid) = process::effective_integrity_rid() {
+        message.push_str(&format!("; caller effective integrity RID 0x{rid:04X}"));
+    }
+}
+
 struct Apartment;
 impl Apartment {
     fn new() -> Result<Self, ServiceError> {
         // This is our dedicated thread, never a borrowed UI/STA apartment.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|_| unknown())?;
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
+            .map_err(|error| native_error("COM initialization", error))?;
         Ok(Self)
     }
 }
@@ -235,10 +284,12 @@ fn context() -> Result<Context, ServiceError> {
     let computer = process::computer_name().ok_or_else(unknown)?;
     let scheduler: ITaskService =
         unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|_| unknown())?;
+            .map_err(|error| native_error("creation", error))?;
     let empty = VARIANT::default();
-    unsafe { scheduler.Connect(&empty, &empty, &empty, &empty) }.map_err(|_| unknown())?;
-    let folder = unsafe { scheduler.GetFolder(&BSTR::from("\\")) }.map_err(|_| unknown())?;
+    unsafe { scheduler.Connect(&empty, &empty, &empty, &empty) }
+        .map_err(|error| native_error("connection", error))?;
+    let folder = unsafe { scheduler.GetFolder(&BSTR::from("\\")) }
+        .map_err(|error| native_error("root folder observation", error))?;
     Ok(Context {
         _scheduler: scheduler,
         folder,

@@ -36,6 +36,8 @@ function Reset-Fixture {
     $script:failDuringStart=$false
     $script:replaceDuringStart=$false
     $script:reuseInstance=$false
+    $script:observationDelayUntil=$null
+    $script:lateObservationCompleted=$false
     $script:task=[pscustomobject]@{Owned=$true;Enabled=$true;State=4}
     $script:oldInstance=[pscustomobject]@{InstanceGuid='{723A491B-825B-4C30-BB2B-F86AA98F94AA}'}
     $script:newInstance=[pscustomobject]@{InstanceGuid='{D55260D3-00A1-43C6-894E-36A119A4430D}'}
@@ -70,7 +72,14 @@ function Reset-Fixture {
     }
 }
 function Owned-Task($value) { return $null -ne $value -and $value.Owned }
-function Read-Task { return $script:task }
+function Read-Task {
+    if ($null -ne $script:observationDelayUntil) {
+        if ([DateTime]::UtcNow -ge $script:observationDelayUntil) { throw 'fixture did not enter observation before deadline' }
+        while ([DateTime]::UtcNow -le $script:observationDelayUntil) { [Threading.Thread]::Sleep(1) }
+        $script:lateObservationCompleted=$true
+    }
+    return $script:task
+}
 function Use-ConsoleFreeAction($value) { return $value }
 function Read-ActionProcess($value) {
     if (!(Owned-Task $value) -or $value.State -ne 4) { return $null }
@@ -198,5 +207,24 @@ if ($result.State -ne 3 -or $script:stopCalls -ne 1 -or $script:runCalls -ne 0 -
 }
 Assert-HandlesClosed
 $cases+=1
+foreach ($mode in @('stop','start')) {
+    Reset-Fixture
+    if ($mode -eq 'stop') { $script:task.State=3; $script:instances.Count=0 }
+    $deadline=[DateTime]::UtcNow.AddSeconds(-1)
+    if ($mode -eq 'stop') { Expect-Rejected { Wait-Stopped @() $deadline } }
+    else { Expect-Rejected { Wait-Started $script:oldInstance.InstanceGuid $deadline } }
+    if ($script:stopCalls -ne 0 -or $script:runCalls -ne 0) { throw 'expired observation mutated task' }
+    $cases+=1
+
+    Reset-Fixture
+    if ($mode -eq 'stop') { $script:task.State=3; $script:instances.Count=0 }
+    $deadline=[DateTime]::UtcNow.AddMilliseconds(250)
+    $script:observationDelayUntil=$deadline
+    if ($mode -eq 'stop') { Expect-Rejected { Wait-Stopped @() $deadline } }
+    else { Expect-Rejected { Wait-Started $script:oldInstance.InstanceGuid $deadline } }
+    if (!$script:lateObservationCompleted) { throw 'late-success counterexample not exercised' }
+    if ($script:stopCalls -ne 0 -or $script:runCalls -ne 0) { throw 'late observation mutated task' }
+    $cases+=1
+}
 Write-Output ("Windows user-task lifecycle cases passed: " + $cases)
 exit 0

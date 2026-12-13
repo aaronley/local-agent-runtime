@@ -6,14 +6,14 @@ use std::mem::{size_of, size_of_val, transmute};
 use std::ptr::{null, null_mut};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME,
-    HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES,
+    ERROR_NO_TOKEN, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::CompareStringOrdinal;
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, GetWindowsAccountDomainSid, IsValidSid, LookupAccountNameW, TokenUser,
-    SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
+    GetTokenInformation, GetWindowsAccountDomainSid, IsValidSid, LookupAccountNameW,
+    TokenIntegrityLevel, TokenUser, SID_NAME_USE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -21,8 +21,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
+    OpenThreadToken, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
@@ -146,6 +147,61 @@ impl Process {
             argv,
         })
     }
+}
+
+// Query the actual effective token, never a linked/elevated token. This is
+// diagnostic context only: an integrity level neither grants access nor
+// proves which Scheduler access check failed.
+pub(super) fn effective_integrity_rid() -> Option<u32> {
+    let mut token = null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut token) } == 0 {
+        if unsafe { GetLastError() } != ERROR_NO_TOKEN {
+            return None;
+        }
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+    }
+    let token = Handle(token);
+    let mut needed = 0;
+    unsafe {
+        GetTokenInformation(token.0, TokenIntegrityLevel, null_mut(), 0, &mut needed);
+    }
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER
+        || needed < size_of::<TOKEN_MANDATORY_LABEL>() as u32
+        || needed > 4096
+    {
+        return None;
+    }
+    let capacity = needed;
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            buffer.as_mut_ptr().cast(),
+            capacity,
+            &mut needed,
+        )
+    } == 0
+        || needed < size_of::<TOKEN_MANDATORY_LABEL>() as u32
+        || needed > capacity
+    {
+        return None;
+    }
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid } as usize;
+    let start = buffer.as_ptr() as usize;
+    let offset = sid.checked_sub(start)?;
+    // A mandatory label SID is S-1-16-RID (one subauthority, 12 bytes).
+    // Validate the pointer and shape before reading; emit only the RID.
+    if offset < size_of::<TOKEN_MANDATORY_LABEL>() || offset.checked_add(12)? > needed as usize {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(offset), 12) };
+    if bytes[..8] != [1, 1, 0, 0, 0, 0, 0, 16] {
+        return None;
+    }
+    Some(u32::from_le_bytes(bytes[8..12].try_into().ok()?))
 }
 
 fn process_owner(process: HANDLE) -> Option<String> {

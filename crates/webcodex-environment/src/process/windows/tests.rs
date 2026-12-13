@@ -42,9 +42,31 @@ fn pipe_holder() {
             .unwrap();
             std::process::exit(0);
         }
+        Ok("abnormal-status") => {
+            // Synthetic exit status, not an actual unhandled exception.
+            println!("owned-child-exit-status");
+            std::process::exit(0x40000015);
+        }
         Ok("descendant") => std::thread::sleep(Duration::from_secs(30)),
         _ => panic!("fixture requires its exact role"),
     }
+}
+
+#[test]
+fn capture_preserves_abnormal_child_status_without_terminating_host() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process::windows::tests::pipe_holder",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("WEBCODEX_TEST_PIPE_HOLDER", "abnormal-status")
+        .output_with_limits(Duration::from_secs(5), 4096)
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0x40000015));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("owned-child-exit-status"));
 }
 
 #[test]

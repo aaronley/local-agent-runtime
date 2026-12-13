@@ -1,13 +1,18 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$failureStage = 'request'
 try {
     $inputData = $env:WEBCODEX_SERVICE_REQUEST | ConvertFrom-Json
     Remove-Item Env:WEBCODEX_SERVICE_REQUEST
+    $failureStage = 'owner'
     $actualSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if ($actualSid -cne $inputData.sid) { throw 'owner mismatch' }
+    $failureStage = 'creation'
     $scheduler = New-Object -ComObject 'Schedule.Service'
+    $failureStage = 'connection'
     $scheduler.Connect()
+    $failureStage = 'root'
     $folder = $scheduler.GetFolder('\')
     function Read-Task {
         try { return $folder.GetTask($inputData.name) }
@@ -273,6 +278,7 @@ public static class WebCodexTaskProcessWait {
         $phaseDeadline = [DateTime]::UtcNow.AddSeconds(20)
         if ($phaseDeadline -lt $deadline) { $deadline = $phaseDeadline }
         while ($true) {
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'stop outcome unknown' }
             $observed = Read-Task
             if (!(Owned-Task $observed)) { throw 'task replaced during stop' }
             $exited = $true
@@ -282,7 +288,11 @@ public static class WebCodexTaskProcessWait {
             # Scheduler Ready can precede termination of the GUI action and
             # its managed worker. Wait for their exact kernel objects and the
             # scheduler instance to retire before admitting a replacement.
-            if ($observed.State -in @(1,3) -and $exited -and $observed.GetInstances(0).Count -eq 0) { return $observed }
+            if ($observed.State -in @(1,3) -and $exited -and $observed.GetInstances(0).Count -eq 0) {
+                # COM/handle observations can finish after the phase deadline.
+                if ([DateTime]::UtcNow -ge $deadline) { throw 'stop outcome unknown' }
+                return $observed
+            }
             if ($observed.State -notin @(1,2,3,4) -or [DateTime]::UtcNow -ge $deadline) { throw 'stop outcome unknown' }
             Start-Sleep -Milliseconds 100
         }
@@ -292,6 +302,7 @@ public static class WebCodexTaskProcessWait {
         if ($phaseDeadline -lt $deadline) { $deadline = $phaseDeadline }
         $seenInstance = $false
         while ($true) {
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'start outcome unknown' }
             $observed = Read-Task
             if (!(Owned-Task $observed) -or !$observed.Enabled) { throw 'task replaced during start' }
             $instances = $observed.GetInstances(0)
@@ -306,6 +317,7 @@ public static class WebCodexTaskProcessWait {
                 $process = Read-ActionProcess $observed
                 if ($null -ne $process) {
                     if ($process.instance_guid -cne $instanceGuid) { throw 'task process changed during start' }
+                    if ([DateTime]::UtcNow -ge $deadline) { throw 'start outcome unknown' }
                     return $observed
                 }
             }
@@ -352,8 +364,10 @@ public static class WebCodexTaskProcessWait {
     }
     # Leave headroom inside the Rust adapter's 55-second command deadline.
     $operationDeadline = [DateTime]::UtcNow.AddSeconds(45)
+    $failureStage = 'lookup'
     $task = Read-Task
     if ($inputData.operation -notin @('inspect', 'running_pid')) {
+        $failureStage = 'control'
         if ($null -ne $task -and !(Owned-Task $task)) { throw 'foreign task' }
         switch ($inputData.operation) {
             'install' {
@@ -417,6 +431,7 @@ public static class WebCodexTaskProcessWait {
         }
         $task = Read-Task
     }
+    $failureStage = 'observation'
     if ($null -eq $task) { @{ exists=$false } | ConvertTo-Json -Compress }
     else {
         $observation = @{ exists=$true; owned=(Owned-Task $task); enabled=[bool]$task.Enabled; state=[int]$task.State }
@@ -434,6 +449,6 @@ public static class WebCodexTaskProcessWait {
     }
 } catch {
     # Do not return PowerShell's exception text, task data or local paths.
-    @{ error='native_task_operation_unconfirmed' } | ConvertTo-Json -Compress
+    @{ error='native_task_operation_unconfirmed'; stage=$failureStage; hresult=[int]$_.Exception.GetBaseException().HResult } | ConvertTo-Json -Compress
     exit 1
 }

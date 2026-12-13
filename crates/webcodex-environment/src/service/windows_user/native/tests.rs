@@ -269,7 +269,9 @@ fn native_task_definition_checks_every_existing_ownership_boundary() {
 fn native_scheduler_confirms_absence_by_reading_hidden_task_collection() {
     let _apartment = Apartment::new().unwrap();
     let scheduler = scheduler();
-    let folder = unsafe { scheduler.GetFolder(&BSTR::from("\\")) }.unwrap();
+    let folder = unsafe { scheduler.GetFolder(&BSTR::from("\\")) }
+        .map_err(|error| native_error("root folder observation", error))
+        .unwrap();
     let name = format!("WebCodex-unregistered-test-{}", uuid::Uuid::new_v4());
     assert!(
         read_task(&folder, &name, Instant::now() + Duration::from_secs(10))
@@ -495,6 +497,61 @@ fn stalled_display_worker_does_not_gate_service_control() {
 }
 
 #[test]
+fn invalid_native_probes_do_not_depend_on_observer_availability() {
+    let invalid = ServiceError::new(ServiceErrorCode::InvalidSpec, "invalid fixture");
+    let result = observe_prepared_probes(vec![Err(invalid.clone())], |_| {
+        panic!("invalid-only batch must not invoke observer")
+    });
+    assert!(matches!(&result[0], Err(error) if error.code == ServiceErrorCode::InvalidSpec));
+    let result = observe_prepared_probes(
+        vec![
+            Err(invalid.clone()),
+            probe("first"),
+            Err(invalid),
+            probe("second"),
+        ],
+        |valid| {
+            assert_eq!(valid.len(), 2);
+            // A partial response must not overwrite either input error.
+            vec![Ok((ServiceStatus::absent("first"), None))]
+        },
+    );
+    assert_eq!(result.len(), 4);
+    assert!(
+        matches!(&result[1], Ok((status, None)) if status.ownership == crate::service::Ownership::Absent)
+    );
+    for (index, expected) in [
+        (0, ServiceErrorCode::InvalidSpec),
+        (2, ServiceErrorCode::InvalidSpec),
+        (3, ServiceErrorCode::OutcomeUnknown),
+    ] {
+        assert!(matches!(&result[index], Err(error) if error.code == expected));
+    }
+}
+
+#[test]
+fn native_root_error_is_diagnostic_not_absence() {
+    let error = native_error(
+        "root folder observation",
+        windows::core::Error::from_hresult(windows::core::HRESULT(0x80070003u32 as i32)),
+    );
+    assert_eq!(error.code, ServiceErrorCode::OutcomeUnknown);
+    assert!(error.message.contains("HRESULT 0x80070003"));
+    if let Some(rid) = process::effective_integrity_rid() {
+        assert!(error
+            .message
+            .contains(&format!("caller effective integrity RID 0x{rid:04X}")));
+    }
+}
+
+#[test]
+fn native_effective_integrity_is_observed_without_token_mutation() {
+    let rid = process::effective_integrity_rid().expect("current effective token query");
+    println!("EFFECTIVE_INTEGRITY_RID=0x{rid:04X}");
+    assert_eq!(process::effective_integrity_rid(), Some(rid));
+}
+
+#[test]
 fn native_plan_rejects_environment_injection_and_oversized_batches_without_observation() {
     let mut spec = super::super::super::tests::sample_spec();
     spec.environment
@@ -506,6 +563,8 @@ fn native_plan_rejects_environment_injection_and_oversized_batches_without_obser
             ..
         })
     ));
+    let single = inspect_many(&[(&spec, true)]);
+    assert!(matches!(&single[0], Err(error) if error.code == ServiceErrorCode::InvalidSpec));
     let probes = vec![(&spec, true); MAX_BATCH_PROBES + 1];
     let errors = inspect_many(&probes);
     assert_eq!(errors.len(), probes.len());
