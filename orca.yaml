@@ -1,0 +1,9 @@
+# Orca worktree setup configuration for local-agent-runtime.
+# On native Windows, Orca executes scripts.setup with cmd.exe line by line;
+# `call npm` ensures cmd.exe returns control to the next line after npm.cmd finishes.
+scripts:
+  setup: |
+    cargo fetch --locked
+    cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+    call npm --prefix frontend ci --no-audit --no-fund
+    call npm --prefix apps/desktop ci --no-audit --no-fund
