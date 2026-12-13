@@ -94,20 +94,27 @@ try {
     $env:WEBCODEX_GIT_DIRTY = "false"
     $env:WEBCODEX_BUILT_AT = $BuiltAt
 
+    $RuntimeTarget = if (-not [string]::IsNullOrWhiteSpace($OriginalCargoTarget)) {
+        [IO.Path]::GetFullPath($OriginalCargoTarget.Trim())
+    } else {
+        Join-Path $Root 'target'
+    }
+
     Write-Host "Building LOCAL Windows Unified Preview for $Sha (NOT OFFICIAL)"
-    & "$PSScriptRoot\build_desktop_windows_local.ps1"
+    & "$PSScriptRoot\build_desktop_windows_local.ps1" -CargoTargetDir $RuntimeTarget
     Assert-Success "standard Desktop build"
 
     # Only the CLI gets the non-default, local-test-only Cargo feature.
+    $env:CARGO_TARGET_DIR = $RuntimeTarget
     & cargo.exe build --locked --profile dogfood -p webcodex-cli --features local-preview-installer
     Assert-Success "local-preview CLI build"
 
     $BinaryDir = Join-Path $OutRoot 'native\artifacts\bin'
     New-Item -Path $BinaryDir -ItemType Directory -Force | Out-Null
     foreach ($Name in @('webcodex', 'webcodex-server', 'webcodex-runner')) {
-        Copy-Item -LiteralPath (Join-Path $Root "target\dogfood\$Name.exe") -Destination (Join-Path $BinaryDir "$Name.exe")
+        Copy-Item -LiteralPath (Join-Path $RuntimeTarget "dogfood\$Name.exe") -Destination (Join-Path $BinaryDir "$Name.exe")
     }
-    Copy-Item -LiteralPath (Join-Path $Root 'target\desktop-local-tauri\release\WebCodex.exe') -Destination (Join-Path $BinaryDir 'webcodex-desktop.exe')
+    Copy-Item -LiteralPath (Join-Path $RuntimeTarget 'desktop-local-tauri\release\WebCodex.exe') -Destination (Join-Path $BinaryDir 'webcodex-desktop.exe')
     foreach ($Name in @('webcodex', 'webcodex-server', 'webcodex-runner', 'webcodex-desktop')) {
         $Info = & (Join-Path $BinaryDir "$Name.exe") --build-info-json | ConvertFrom-Json
         Assert-Success "$Name build-info"

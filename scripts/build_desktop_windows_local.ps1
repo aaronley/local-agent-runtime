@@ -7,7 +7,8 @@
 [CmdletBinding()]
 param(
     [switch]$Smoke,
-    [switch]$AllowDirty
+    [switch]$AllowDirty,
+    [string]$CargoTargetDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,12 +24,23 @@ function Require-Command([string]$Name) {
 }
 
 $Root = Split-Path -Parent $PSScriptRoot
-$TauriTarget = Join-Path $Root "target\desktop-local-tauri"
 $OutputDir = Join-Path $Root "target\desktop-local-dist"
 $StageDir = Join-Path $Root ("target\desktop-local-stage." + [guid]::NewGuid().ToString("N"))
 $PreviousLocation = Get-Location
 $PreviousBuiltAt = $env:WEBCODEX_BUILT_AT
 $PreviousCargoTarget = $env:CARGO_TARGET_DIR
+
+# Honor an explicit short target directory (via -CargoTargetDir or CARGO_TARGET_DIR)
+# so deep Windows worktree checkouts can avoid MSVC lib.exe command-line limits
+# (for example when archiving aws-lc-sys) without writing to non-writable drive roots.
+$EffectiveCargoTarget = if (-not [string]::IsNullOrWhiteSpace($CargoTargetDir)) {
+    [IO.Path]::GetFullPath($CargoTargetDir.Trim())
+} elseif (-not [string]::IsNullOrWhiteSpace($PreviousCargoTarget)) {
+    [IO.Path]::GetFullPath($PreviousCargoTarget.Trim())
+} else {
+    Join-Path $Root "target"
+}
+$TauriTarget = Join-Path $EffectiveCargoTarget "desktop-local-tauri"
 
 try {
     foreach ($command in @("git", "node", "npm", "cargo")) {
@@ -86,6 +98,7 @@ try {
     Write-Host "  version:  $Version"
     Write-Host "  platform: $Platform"
     Write-Host "  dirty:    $GitDirty"
+    Write-Host "  target:   $EffectiveCargoTarget"
     Write-Host "  smoke:    $Smoke"
 
     & npm ci --prefix frontend
@@ -95,11 +108,12 @@ try {
 
     $env:WEBCODEX_GIT_COMMIT = $SourceSha.ToLowerInvariant()
     $env:WEBCODEX_GIT_DIRTY = if ($GitDirty) { "true" } else { "false" }
+    $env:CARGO_TARGET_DIR = $EffectiveCargoTarget
     & cargo build --locked --profile dogfood -p webcodex -p webcodex-cli -p webcodex-runner
     if ($LASTEXITCODE -ne 0) { Fail "WebCodex dogfood runtime build failed" }
 
     & .\scripts\prepare_desktop_bundle.ps1 `
-        -BinDir "target\dogfood" `
+        -BinDir (Join-Path $EffectiveCargoTarget "dogfood") `
         -Version $Version `
         -SourceSha $SourceSha `
         -BuiltAt $BuiltAt `
