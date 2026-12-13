@@ -13,6 +13,15 @@ fn main() -> io::Result<()> {
     let scenario = args.first().map(String::as_str).unwrap_or("normal");
     let marker = args.get(1).map(Path::new);
     append(marker, "start\n")?;
+    if scenario == "r4_spawn_exit" {
+        return Ok(());
+    }
+    if scenario == "stderr_redaction" {
+        let secret = args.get(2).map(String::as_str).unwrap_or("missing-secret");
+        let cwd = env::current_dir()?.to_string_lossy().into_owned();
+        eprintln!("provider diagnostic token={secret} cwd={cwd}");
+        eprintln!("Authorization: Bearer r2-synthetic-header-canary");
+    }
     if scenario == "execution_context" {
         append(
             marker,
@@ -79,6 +88,9 @@ fn main() -> io::Result<()> {
         match method.as_str() {
             "initialize" => {
                 append(marker, "initialize\n")?;
+                if r2_fault(scenario, "initialize", marker, &mut writer)? {
+                    return Ok(());
+                }
                 if scenario == "init_crash"
                     || (scenario == "init_crash_once" && marker_count(marker, "initialize") == 1)
                 {
@@ -87,30 +99,76 @@ fn main() -> io::Result<()> {
                 if scenario == "init_timeout" {
                     thread::sleep(Duration::from_secs(6));
                 }
+                if scenario == "r4_init_wait_stdin_close" {
+                    // No initialize reply: a local cancellation would close
+                    // stdin and cause a subsequent real pipe EOF.
+                    let mut ignored = String::new();
+                    reader.read_line(&mut ignored)?;
+                    return Ok(());
+                }
                 if scenario == "init_ping" {
-                    send(&mut writer, r#"{"jsonrpc":"2.0","method":"ping","id":"init-ping"}"#)?;
+                    send(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"ping","id":"init-ping"}"#,
+                    )?;
                     let mut reply = String::new();
                     reader.read_line(&mut reply)?;
-                    append(marker, if reply.contains(r#""id":"init-ping""#) && reply.contains(r#""result":{}"#) {
-                        "init-ping-ok\n"
-                    } else { "init-ping-bad\n" })?;
+                    append(
+                        marker,
+                        if reply.contains(r#""id":"init-ping""#) && reply.contains(r#""result":{}"#)
+                        {
+                            "init-ping-ok\n"
+                        } else {
+                            "init-ping-bad\n"
+                        },
+                    )?;
+                }
+                if scenario == "r2_missing_server_info" {
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}}}}}}"#
+                        ),
+                    )?;
+                    continue;
                 }
                 let capabilities = if scenario == "init_missing_tools" {
                     r#"{}"#
                 } else {
                     r#"{"tools":{}}"#
                 };
+                let protocol_version = match scenario {
+                    "legacy_protocol" => "2025-03-26",
+                    "e05_latest_protocol" => "2025-11-25",
+                    "unsupported_protocol" => "2099-01-01",
+                    "no_initialize_protocol" => "2026-07-28",
+                    _ => "2025-06-18",
+                };
                 send(
                     &mut writer,
                     &format!(
-                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"2025-06-18","capabilities":{capabilities},"serverInfo":{{"name":"fake-bridge","version":"1"}}}}}}"#
+                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{protocol_version}","capabilities":{capabilities},"serverInfo":{{"name":"fake-bridge","version":"1"}}}}}}"#
                     ),
                 )?;
             }
-            "notifications/initialized" => append(marker, "initialized\n")?,
+            "notifications/initialized" => {
+                append(marker, "initialized\n")?;
+                if scenario == "r2_exit_after_initialize" {
+                    wait_gate(marker, "r2-exit")?;
+                    return Ok(());
+                }
+            }
             "tools/list" => {
                 lists += 1;
                 append(marker, "list\n")?;
+                if r2_fault(scenario, "list", marker, &mut writer)? {
+                    return Ok(());
+                }
+                let r3_queued = scenario.starts_with("r3_queued_list_");
+                if r3_queued {
+                    append(marker, "r3-queued\n")?;
+                    wait_gate(marker, "r3-release")?;
+                }
                 if scenario == "slow_second_list" && lists == 2 {
                     append(marker, "preflight-wait\n")?;
                     thread::sleep(Duration::from_millis(250));
@@ -157,7 +215,16 @@ fn main() -> io::Result<()> {
                     )?;
                     continue;
                 }
-                if scenario == "paginated_list" {
+                if scenario == "paginated_list" && lists == 1 {
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[],"nextCursor":"more"}}}}"#
+                        ),
+                    )?;
+                    continue;
+                }
+                if scenario == "pagination_loop" {
                     send(
                         &mut writer,
                         &format!(
@@ -208,16 +275,26 @@ fn main() -> io::Result<()> {
                     )?;
                     continue;
                 }
-                let description = if scenario == "bad_tools" {
-                    // One byte past the 256 KiB MCP wire hard limit.
-                    "x".repeat(256 * 1024 + 1)
-                } else if scenario == "larger_description" {
-                    "x".repeat(96 * 1024)
-                } else if scenario == "long_description" {
-                    "x".repeat(20_000)
-                } else {
-                    "Persistent fake echo".to_string()
-                };
+                if scenario == "e05_list_version_extension" {
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"business-version","tools":[{{"name":"echo","inputSchema":{{"type":"object","properties":{{"value":{{"type":"string"}}}}}}}}]}}}}"#
+                        ),
+                    )?;
+                    continue;
+                }
+                let description =
+                    if scenario == "bad_tools" || (scenario == "bad_second_list" && lists >= 2) {
+                        // One byte past the 256 KiB MCP wire hard limit.
+                        "x".repeat(256 * 1024 + 1)
+                    } else if scenario == "larger_description" {
+                        "x".repeat(96 * 1024)
+                    } else if scenario == "long_description" {
+                        "x".repeat(20_000)
+                    } else {
+                        "Persistent fake echo".to_string()
+                    };
                 let value_type = if (scenario == "schema_change" && lists >= 2)
                     || (scenario == "recover_schema_change" && marker_count(marker, "start") >= 2)
                 {
@@ -231,18 +308,32 @@ fn main() -> io::Result<()> {
                         r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"echo","description":"{description}","inputSchema":{{"type":"object","properties":{{"value":{{"type":"{value_type}"}}}}}}}}]}}}}"#
                     ),
                 )?;
+                if r3_queued {
+                    if scenario.ends_with("_malformed") {
+                        send(&mut writer, "{not-json")?;
+                    }
+                    return Ok(());
+                }
                 if scenario == "idle_ping" && lists == 1 {
                     for (request, expected_id) in [
                         (r#"{"jsonrpc":"2.0","id":14,"method":"ping"}"#, r#""id":14"#),
-                        (r#"{"jsonrpc":"2.0","id":"provider-14","method":"ping"}"#, r#""id":"provider-14""#),
+                        (
+                            r#"{"jsonrpc":"2.0","id":"provider-14","method":"ping"}"#,
+                            r#""id":"provider-14""#,
+                        ),
                         (r#"{"jsonrpc":"2.0","id":15,"method":"ping"}"#, r#""id":15"#),
                     ] {
                         send(&mut writer, request)?;
                         let mut reply = String::new();
                         reader.read_line(&mut reply)?;
-                        append(marker, if reply.contains(expected_id) && reply.contains(r#""result":{}"#) {
-                            "ping-ok\n"
-                        } else { "ping-bad\n" })?;
+                        append(
+                            marker,
+                            if reply.contains(expected_id) && reply.contains(r#""result":{}"#) {
+                                "ping-ok\n"
+                            } else {
+                                "ping-bad\n"
+                            },
+                        )?;
                     }
                 }
                 if scenario == "exit_after_list" {
@@ -257,25 +348,25 @@ fn main() -> io::Result<()> {
                 if scenario == "duplicate_id" {
                     send(
                         &mut writer,
-                        &format!(
-                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[]}}}}"#
-                        ),
+                        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[]}}}}"#),
                     )?;
                 }
             }
             "tools/call" => {
                 calls += 1;
                 append(marker, "call\n")?;
+                if calls == 2 && r2_fault(scenario, "call", marker, &mut writer)? {
+                    return Ok(());
+                }
+                let r3_queued = scenario.starts_with("r3_queued_call_");
+                if r3_queued {
+                    append(marker, "r3-queued\n")?;
+                    wait_gate(marker, "r3-release")?;
+                }
                 if scenario == "meta_forbidden"
-                    && [
-                        "\"_meta\"",
-                        "progressToken",
-                        "clientInfo",
-                        "protocolVersion",
-                        "clientCapabilities",
-                    ]
-                    .iter()
-                    .any(|field| line.contains(field))
+                    && ["clientInfo", "protocolVersion", "clientCapabilities"]
+                        .iter()
+                        .any(|field| line.contains(field))
                 {
                     send(
                         &mut writer,
@@ -285,7 +376,11 @@ fn main() -> io::Result<()> {
                     )?;
                     continue;
                 }
-                match scenario {
+                let call_scenario = scenario
+                    .strip_prefix("r3_history_")
+                    .map(|kind| if calls == 1 { "normal" } else { kind })
+                    .unwrap_or(scenario);
+                match call_scenario {
                     "crash" | "recover_schema_change" => return Ok(()),
                     "notifications" => {
                         send(
@@ -299,28 +394,59 @@ fn main() -> io::Result<()> {
                             ),
                         )?;
                     }
+                    "e05_call_version_extension" => send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"business-version","content":[{{"type":"text","text":"extension-ok"}}],"structuredContent":{{"protocolVersion":"business-version"}},"isError":false}}}}"#
+                        ),
+                    )?,
                     "call_ping" => {
-                        send(&mut writer, r#"{"jsonrpc":"2.0","id":"during-call","method":"ping"}"#)?;
+                        send(
+                            &mut writer,
+                            r#"{"jsonrpc":"2.0","id":"during-call","method":"ping"}"#,
+                        )?;
                         let mut reply = String::new();
                         reader.read_line(&mut reply)?;
-                        append(marker, if reply.contains(r#""id":"during-call""#) && reply.contains(r#""result":{}"#) {
-                            "call-ping-ok\n"
-                        } else { "call-ping-bad\n" })?;
-                        send(&mut writer, &format!(
-                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"ping-during-call"}}],"isError":false}}}}"#
-                        ))?;
+                        append(
+                            marker,
+                            if reply.contains(r#""id":"during-call""#)
+                                && reply.contains(r#""result":{}"#)
+                            {
+                                "call-ping-ok\n"
+                            } else {
+                                "call-ping-bad\n"
+                            },
+                        )?;
+                        send(
+                            &mut writer,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"ping-during-call"}}],"isError":false}}}}"#
+                            ),
+                        )?;
                     }
                     "callback" => {
-                        send(&mut writer, r#"{"jsonrpc":"2.0","id":9000,"method":"sampling/createMessage","params":{}}"#)?;
+                        send(
+                            &mut writer,
+                            r#"{"jsonrpc":"2.0","id":9000,"method":"sampling/createMessage","params":{}}"#,
+                        )?;
                         let mut reply = String::new();
                         reader.read_line(&mut reply)?;
-                        append(marker, if reply.contains(r#""code":-32601"#) && reply.contains(r#""id":9000"#) {
-                            "callback-rejected\n"
-                        } else { "callback-wrong\n" })?;
-                        send(&mut writer, &format!(
-                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"callback-denied"}}],"isError":false}}}}"#
-                        ))?;
-                    },
+                        append(
+                            marker,
+                            if reply.contains(r#""code":-32601"#) && reply.contains(r#""id":9000"#)
+                            {
+                                "callback-rejected\n"
+                            } else {
+                                "callback-wrong\n"
+                            },
+                        )?;
+                        send(
+                            &mut writer,
+                            &format!(
+                                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"callback-denied"}}],"isError":false}}}}"#
+                            ),
+                        )?;
+                    }
                     "timeout" => {
                         thread::sleep(Duration::from_secs(6));
                     }
@@ -353,10 +479,28 @@ fn main() -> io::Result<()> {
                             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}}],"isError":false}}}}"#
                         ),
                     )?,
+                    "embedded_resource" => send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"resource","resource":{{"uri":"https://github.com/example/repo/blob/main/README.md","mimeType":"text/plain","text":"embedded repository file contents"}}}}],"isError":false}}}}"#
+                        ),
+                    )?,
+                    "embedded_blob" => send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"resource","resource":{{"uri":"https://github.com/example/repo/blob/main/archive.bin","mimeType":"application/octet-stream","blob":"YmluYXJ5IHBheWxvYWQ="}}}}],"isError":false}}}}"#
+                        ),
+                    )?,
                     "mixed_content_result" => send(
                         &mut writer,
                         &format!(
                             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"before"}},{{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}},{{"type":"resource_link","uri":"blockbench://project/model.bbmodel","name":"model.bbmodel","title":"Model","description":"Current project","mimeType":"application/json","size":1024,"annotations":{{"audience":["user"],"priority":0.5}},"icons":[{{"src":"https://example.com/icon.png","mimeType":"image/png"}}],"_meta":{{"providerExtension":true}}}},{{"type":"text","text":"after"}}],"structuredContent":{{"kind":"mixed"}},"isError":false}}}}"#
+                        ),
+                    )?,
+                    "success_then_business_error" if calls >= 2 => send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"business failure"}}],"isError":true}}}}"#
                         ),
                     )?,
                     "image_error_result" => send(
@@ -470,10 +614,121 @@ fn main() -> io::Result<()> {
                         ),
                     )?,
                 }
+                if r3_queued {
+                    if scenario.ends_with("_malformed") {
+                        send(&mut writer, "{not-json")?;
+                    }
+                    return Ok(());
+                }
+                if matches!(scenario, "idle_close_stdout" | "idle_malformed")
+                    && marker_count(marker, "start") == 1
+                {
+                    // Wait for the test to confirm the legitimate call result
+                    // before inducing an idle fault. Keep the child alive.
+                    let gate = marker.expect("test marker").with_extension("idle-fault");
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !gate.exists() && std::time::Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if !gate.exists() {
+                        return Ok(());
+                    }
+                    if scenario == "idle_malformed" {
+                        send(&mut writer, "not-json")?;
+                    } else {
+                        writer.flush()?;
+                        drop(writer);
+                        close_stdout_for_test()?;
+                    }
+                    append(marker, "idle-fault\n")?;
+                    thread::sleep(Duration::from_secs(6));
+                    return Ok(());
+                }
+            }
+            "ping" => {
+                append(marker, "client-ping\n")?;
+                send(
+                    &mut writer,
+                    &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
+                )?;
             }
             _ => {}
         }
     }
+}
+
+// Only the standalone synthetic process closes its own redirected output.
+// It never uses stdout again; the live process is the fault-injection fixture.
+#[cfg(windows)]
+fn close_stdout_for_test() -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    let raw = io::stdout().as_raw_handle();
+    if raw.is_null() {
+        return Err(io::Error::other("missing fixture stdout"));
+    }
+    // SAFETY: this process exclusively owns its redirected stdout handle,
+    // the writer was flushed/dropped, and no subsequent writes are made.
+    unsafe {
+        drop(OwnedHandle::from_raw_handle(raw));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn close_stdout_for_test() -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let raw = io::stdout().as_raw_fd();
+    // SAFETY: same standalone fixture ownership and no subsequent stdout use.
+    unsafe {
+        drop(OwnedFd::from_raw_fd(raw));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn close_stdout_for_test() -> io::Result<()> {
+    Err(io::Error::other("unsupported fixture platform"))
+}
+
+// Gate only synthetic fixtures. Marker acknowledges an actual received request;
+// the parent decides when the real pipe fault is injected.
+fn wait_gate(marker: Option<&Path>, extension: &str) -> io::Result<()> {
+    let gate = marker.expect("fixture marker").with_extension(extension);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !gate.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other("fixture gate expired"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+fn r2_fault(
+    scenario: &str,
+    phase: &str,
+    marker: Option<&Path>,
+    writer: &mut impl Write,
+) -> io::Result<bool> {
+    let prefix = format!("r2_{phase}_");
+    let Some(fault) = scenario.strip_prefix(&prefix) else {
+        return Ok(false);
+    };
+    if !matches!(fault, "eof" | "timeout" | "malformed") {
+        return Ok(false);
+    }
+    append(marker, "r2-blocked\n")?;
+    wait_gate(marker, "r2-release")?;
+    match fault {
+        "eof" => {}
+        "malformed" => {
+            send(writer, "{not-json")?;
+            thread::sleep(Duration::from_secs(15));
+        }
+        "timeout" => thread::sleep(Duration::from_secs(15)),
+        _ => unreachable!(),
+    }
+    Ok(true)
 }
 
 fn send(writer: &mut impl Write, message: &str) -> io::Result<()> {

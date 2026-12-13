@@ -585,6 +585,19 @@ A hosted Server can expose Runner-owned local stdio MCP providers through the sa
 Calls sharing a provider connection wait up to two seconds within the original request deadline. If `provider_busy` reports `dispatchState=not_started`, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile `outcome_unknown` before repeating an effect.
 
 Configure local providers on the Runner under `[mcp]`. Access requires the explicit `mcp:local` permission; hosted OAuth clients opt in with `webcodex connect ... --oauth-local-mcp`. See [Runner](RUNNER.md#provider-side-gateway-v1-compatibility) for provider compatibility details.
+The provider is a Runner-level resource, not a Project-selected tool. New
+gateway calls require both the applicable scope and the existing Runner
+owner/group authorization. Project-share OAuth scopes and Runner transport
+credentials do not grant `mcp:local`. The bounded schema observation cache is
+shared by exact Runner/provider-instance/tool identity; it records schema
+facts, not caller authority or consent. Each explicit call independently
+checks access and revalidates the provider schema before dispatch. The Registry
+rechecks the admitted Runner access against current registration under the
+same lock as dequeue; loss of that access before dispatch rejects the queued
+request. Credential scope/authentication is checked on each new ingress;
+the retained Runner access projection is not a live token-revocation monitor.
+Revocation must not be interpreted as proof that a previously dispatched
+effect was undone; reconcile uncertain outcomes rather than replaying them.
 
 ### Managed SSH resource onboarding
 
@@ -1100,3 +1113,78 @@ Server restart must preserve single-flight coordination and one logical Wake per
 meaningful activity epoch. Correlate that Wake's dispatch and exact consume; Host
 acceptance alone does not prove a fresh model turn. Local fake-clock tests do not
 establish ChatGPT background scheduling or unattended continuation.
+## Runner-owned outbound MCP providers
+
+The Runner can launch configured MCP providers over **stdio** and expose their
+bounded tool inventory and tool results through the local MCP Gateway. The
+Gateway uses the official Rust rmcp SDK for protocol messages and a WebCodex
+transport adapter so ManagedChild remains the sole owner of provider process
+trees.
+
+The current outbound surface is intentionally narrower than a general MCP
+client:
+
+- Provider startup negotiates a supported initialize-based MCP protocol
+  version (2024-11-05, 2025-03-26, 2025-06-18, or 2025-11-25). The version
+  guard applies only to the response matching the actual initialize request
+  ID, before notifications/initialized. Unknown versions and 2026-07-28's
+  non-initialize lifecycle are unsupported. A result extension named
+  protocolVersion on an unrelated response is not a negotiation. The Gateway
+  also validates server identity and tool capability.
+- tools/list follows pagination with a bounded page limit. tools/call
+  revalidates the current tool schema before dispatch.
+- Text, supported image content, embedded text/blob resources, and resource
+  links are represented in the bounded result contract. Embedded resources and
+  resource links are additive result variants and require the caller to opt in;
+  older callers remain on the closed result contract.
+- The SDK handles JSON-RPC correlation and protocol lifecycle. Provider-initiated
+  notifications and protocol requests are handled at the protocol layer; they
+  are not exposed as a generic model-facing progress stream. The Gateway
+  exposes no generic model-facing provider cancellation operation; operation
+  deadlines remain bounded, and a timeout/cancellation after possible dispatch
+  is not proof of non-execution.
+- Provider status is passive. Optional diagnostics report lifecycle phase,
+  negotiated supported protocol version and bounded error categories. A live
+  process alone is not a healthy transport: terminal pipe or service signals
+  invalidate the current connection without a status-triggered restart, ping,
+  list or call. A retired connection's process_alive is the last observed
+  direct-child fact; an unconfirmed exit does not prove the process is gone,
+  and a confirmed direct-child exit is not proof that its process tree is empty.
+  The coarse Healthy state means a reusable initialized connection;
+  only Ready with tools_discovered confirms successful current tool discovery.
+  The generation is local to the exact logical provider instance; the success
+  timestamp and last_successful_call_generation record only valid non-error
+  tool results, including historical success from an earlier connection.
+  Older diagnostics without generation metadata remain readable, but their
+  ambiguous success timestamp is not projected as a confirmed success. Provider
+  stderr is drained without retaining text; legacy stderr fields are discarded
+  on receipt and omitted from the model projection. The Runner emits only
+  numerical stderr stream-closure statistics to its existing diagnostic log.
+  Runner bridge error details are not forwarded verbatim: the Server projects
+  finite error categories and fixed descriptions. Full tool-request trace
+  records MCP Runner result acceptance metadata, not the raw bridge envelope.
+  Authorized, valid tool business results remain available to the caller.
+- A failed or timed-out effectful call is not replayed automatically. Fatal
+  transport/protocol failures retire the connection; a correlated rejected
+  result can leave it reusable without confirming the tool's effect. A later
+  explicit request may reconnect and must revalidate the tool schema before dispatch.
+
+This is not a general-purpose MCP proxy: standalone resources/* and
+prompts/* operations are not exposed by the Gateway. Native Streamable HTTP
+transport is not part of the current outbound provider implementation; an
+external stdio adapter does not count as native HTTP support.
+
+Gateway regression tests use controlled fake providers, including fixtures
+matching the EmbeddedResource behavior used by GitHub MCP file reads. These
+tests verify WebCodex result handling and recovery contracts; they do not
+constitute a claim of full MCP specification conformance or a live acceptance
+of every third-party provider.
+### Operational note for npx-launched providers
+
+For providers launched through npx, explicitly map npm_config_cache through
+env_from_env to a writable, isolated cache directory. The Runner intentionally
+clears the inherited process environment; relying on a host-default npm cache
+can fail on a cold start or under concurrent cache access. Stage D observed a
+Windows EPERM against the default cache and confirmed that a dedicated writable
+cache resolves the startup failure. Pin npm package versions for long-lived
+providers instead of relying on moving @latest tags.

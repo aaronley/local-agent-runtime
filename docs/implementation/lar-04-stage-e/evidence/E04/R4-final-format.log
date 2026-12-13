@@ -1,0 +1,4 @@
+cargo fmt --all -- --check
+FMT_EXIT=0
+git diff --check
+DIFF_EXIT=0

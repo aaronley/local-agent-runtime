@@ -347,7 +347,7 @@ fn relative_runner_registry_requires_the_known_saved_service_directory() {
     );
     assert_eq!(
         entry(&inventory, "runner.registry").canonical_path.as_ref(),
-        Some(&root.join("relative-registry"))
+        Some(&root.join("relative-registry").canonicalize().unwrap())
     );
     let legacy =
         inspect_runner_locations(&root.join("runner.toml"), &root.join("project-registry"));
@@ -590,5 +590,8 @@ fn unknown_server_working_directory_preserves_relative_keys_without_inventing_lo
     );
     let known = inspect_server_locations(&config, None);
     assert_eq!(known.data.status, PathStatus::Present);
-    assert_eq!(known.data.canonical_path.as_ref(), Some(&absolute));
+    assert_eq!(
+        known.data.canonical_path.as_ref(),
+        Some(&absolute.canonicalize().unwrap())
+    );
 }

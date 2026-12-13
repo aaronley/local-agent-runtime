@@ -16,8 +16,8 @@ use webcodex_core::coding_agent::{
     CodingAgentResponse,
 };
 use webcodex_core::mcp_gateway::{
-    validate_response as validate_mcp_gateway_response, McpGatewayDispatchState, McpGatewayRequest,
-    McpGatewayResponse, McpGatewayResponsePayload,
+    validate_response_for_request as validate_mcp_gateway_response, McpGatewayDispatchState,
+    McpGatewayRequest, McpGatewayResponse, McpGatewayResponsePayload,
 };
 use webcodex_core::plugin::{
     validate_response_for_request as validate_plugin_gateway_response, PluginDispatchState,
@@ -203,69 +203,81 @@ impl RunnerRegistry {
                 inner.persistent_waiters.remove(&request_id);
                 continue;
             }
-            let stale_bridge_error =
-                inner.pending_by_id.get(&request_id).and_then(|pending| {
-                    match (&pending.operation, &pending.dispatch_fence) {
-                        (
-                            RunnerOperation::McpGateway(operation),
-                            PendingDispatchFence::McpGateway(fence),
-                        ) => {
-                            let expected_runner = fence.runner_instance_id.as_str();
-                            let expected_provider = fence.provider_id.as_str();
-                            let expected_provider_instance = fence.provider_instance_id.as_str();
-                            if operation.provider_id() != expected_provider
-                                || operation.provider_instance_id() != expected_provider_instance
-                            {
-                                return Some((
+            let stale_bridge_error = inner.pending_by_id.get(&request_id).and_then(|pending| {
+                match (&pending.operation, &pending.dispatch_fence) {
+                    (
+                        RunnerOperation::McpGateway(operation),
+                        PendingDispatchFence::McpGateway(fence),
+                    ) => {
+                        let expected_runner = fence.runner_instance_id.as_str();
+                        let expected_provider = fence.provider_id.as_str();
+                        let expected_provider_instance = fence.provider_instance_id.as_str();
+                        if operation.provider_id() != expected_provider
+                            || operation.provider_instance_id() != expected_provider_instance
+                        {
+                            return Some((
                                 "stale_provider",
                                 "stale_mcp_gateway: pending exact-provider fence is inconsistent"
                                     .to_string(),
                             ));
-                            }
-                            let Some(runner) = inner.runners.get(&body.client_id) else {
-                                return Some((
-                                    "stale_runner",
-                                    "stale_mcp_gateway: target Runner disappeared before dispatch"
-                                        .to_string(),
-                                ));
-                            };
-                            if runner.runner_instance_id != expected_runner {
-                                return Some((
-                                    "stale_runner",
-                                    "stale_mcp_gateway: target Runner changed before dispatch"
-                                        .to_string(),
-                                ));
-                            }
-                            let provider_is_current = runner
-                                .policy
-                                .as_ref()
-                                .and_then(|policy| policy.mcp_gateway_providers.as_ref())
-                                .is_some_and(|providers| {
-                                    providers.iter().any(|provider| {
-                                        provider.provider_id == expected_provider
-                                            && provider.provider_instance_id
-                                                == expected_provider_instance
-                                    })
-                                });
-                            (!provider_is_current).then_some((
-                                "stale_provider",
-                                "stale_mcp_gateway: target provider changed before dispatch"
+                        }
+                        let Some(runner) = inner.runners.get(&body.client_id) else {
+                            return Some((
+                                "stale_runner",
+                                "stale_mcp_gateway: target Runner disappeared before dispatch"
                                     .to_string(),
-                            ))
+                            ));
+                        };
+                        if runner.runner_instance_id != expected_runner {
+                            return Some((
+                                "stale_runner",
+                                "stale_mcp_gateway: target Runner changed before dispatch"
+                                    .to_string(),
+                            ));
                         }
-                        (operation, fence)
-                            if !matches!(operation, RunnerOperation::McpGateway(_))
-                                && !matches!(fence, PendingDispatchFence::McpGateway(_)) =>
+                        if super::access_control::assert_runner_access(
+                            fence.access.as_ref(),
+                            runner,
+                        )
+                        .is_err()
                         {
-                            None
+                            // Conceal the target exactly as at admission.
+                            // No dispatch has happened under this lock.
+                            return Some((
+                                "stale_runner",
+                                "stale_mcp_gateway: target Runner access changed before dispatch"
+                                    .to_string(),
+                            ));
                         }
-                        _ => Some((
+                        let provider_is_current = runner
+                            .policy
+                            .as_ref()
+                            .and_then(|policy| policy.mcp_gateway_providers.as_ref())
+                            .is_some_and(|providers| {
+                                providers.iter().any(|provider| {
+                                    provider.provider_id == expected_provider
+                                        && provider.provider_instance_id
+                                            == expected_provider_instance
+                                })
+                            });
+                        (!provider_is_current).then_some((
                             "stale_provider",
-                            "stale_mcp_gateway: pending exact bridge fence is incomplete"
+                            "stale_mcp_gateway: target provider changed before dispatch"
                                 .to_string(),
-                        )),
+                        ))
                     }
-                });
+                    (operation, fence)
+                        if !matches!(operation, RunnerOperation::McpGateway(_))
+                            && !matches!(fence, PendingDispatchFence::McpGateway(_)) =>
+                    {
+                        None
+                    }
+                    _ => Some((
+                        "stale_provider",
+                        "stale_mcp_gateway: pending exact bridge fence is incomplete".to_string(),
+                    )),
+                }
+            });
             if let Some((bridge_code, error)) = stale_bridge_error {
                 let Some(mut pending) = inner.pending_by_id.remove(&request_id) else {
                     continue;
@@ -539,8 +551,12 @@ impl RunnerRegistry {
         if pending.request.client_id != body.client_id {
             return Err("request_id does not belong to client_id".to_string());
         }
-        if !matches!(&pending.operation, RunnerOperation::CodingAgent(_))
-            && payload.coding_agent.is_some()
+        // MCP requests own a canonical invalid-response completion path.
+        // Let that path consume mixed envelopes instead of stranding a waiter.
+        if !matches!(
+            &pending.operation,
+            RunnerOperation::CodingAgent(_) | RunnerOperation::McpGateway(_)
+        ) && payload.coding_agent.is_some()
         {
             return Err("unexpected CodingAgentRun result for non-coding request".to_string());
         }
@@ -549,8 +565,10 @@ impl RunnerRegistry {
         {
             return Err("unexpected MCP gateway result for non-bridge request".to_string());
         }
-        if !matches!(&pending.operation, RunnerOperation::PluginGateway(_))
-            && payload.plugin_gateway.is_some()
+        if !matches!(
+            &pending.operation,
+            RunnerOperation::PluginGateway(_) | RunnerOperation::McpGateway(_)
+        ) && payload.plugin_gateway.is_some()
         {
             return Err("unexpected Plugin gateway result for non-Plugin request".to_string());
         }
@@ -579,16 +597,28 @@ impl RunnerRegistry {
                 body.request_id
             ));
         };
-        if matches!(&pending.operation, RunnerOperation::McpGateway(_)) {
-            let response = match mcp_gateway {
+        if let RunnerOperation::McpGateway(request) = &pending.operation {
+            let mut response = match mcp_gateway {
                 Some(response)
-                    if command_execution_state.is_none()
+                    if pending.dispatched
+                        && matches!(
+                            &pending.dispatch_fence,
+                            PendingDispatchFence::McpGateway(fence)
+                                if fence.runner_instance_id == body.runner_instance_id
+                                    && fence.provider_id == request.provider_id()
+                                    && fence.provider_instance_id == request.provider_instance_id()
+                        )
+                        && command_execution_state.is_none()
+                        && plugin_gateway.is_none()
+                        && coding_agent.is_none()
+                        && !body.stdout_truncated
+                        && !body.stderr_truncated
                         && body.exit_code.is_none()
                         && body.stdout.is_none()
                         && body.stderr.is_none()
                         && body.duration_ms.is_none()
                         && body.error.is_none()
-                        && validate_mcp_gateway_response(&response).is_ok() =>
+                        && validate_mcp_gateway_response(request, &response).is_ok() =>
                 {
                     response
                 }
@@ -606,6 +636,18 @@ impl RunnerRegistry {
                     },
                 ),
             };
+            // A legacy Runner may label a correlated rejected tool result
+            // Completed. An error has no trustworthy effect result. Preserve
+            // explicit preflight NotStarted and valid business ToolResult.
+            if matches!(request, McpGatewayRequest::ToolsCall { .. })
+                && response.error.is_some()
+                && response.dispatch_state == McpGatewayDispatchState::Completed
+            {
+                response.dispatch_state = McpGatewayDispatchState::OutcomeUnknown;
+                if let Some(error) = response.error.as_mut() {
+                    error.message = "Provider exchange returned an error; effect outcome is unknown and must not be retried automatically".to_string();
+                }
+            }
             if pending.dispatched {
                 if let (
                     RunnerOperation::McpGateway(McpGatewayRequest::ToolsCall {

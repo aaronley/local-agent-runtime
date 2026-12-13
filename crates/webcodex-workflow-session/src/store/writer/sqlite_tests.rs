@@ -460,7 +460,9 @@ fn abrupt_exit_child() {
     append_read_fixture(&store, &id, 1);
     store.flush_persistence();
     assert!(store.status().last_persist_error.is_none());
-    println!("committed-session:{id}");
+    // libtest may leave its test-name prefix on the current stdout line.
+    // Keep the exact commit marker on a separate line for the parent.
+    println!("\ncommitted-session:{id}");
     append_read_fixture(&store, &id, 2);
     // Intentionally skip all Rust destructors and the final Session writer drain.
     // This exercises process death, not a claim about hardware power-loss safety.

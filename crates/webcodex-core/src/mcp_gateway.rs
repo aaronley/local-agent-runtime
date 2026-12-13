@@ -24,14 +24,24 @@ pub const MCP_GATEWAY_MAX_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MCP_GATEWAY_MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 pub const MCP_GATEWAY_MAX_STRUCTURED_CONTENT_BYTES: usize = 512 * 1024;
 pub const MCP_GATEWAY_MAX_TEXT_CONTENT_BYTES: usize = 512 * 1024;
-/// Existing non-image aggregate result budget. Image base64 is accounted separately.
+/// Existing non-image aggregate result budget. Image and embedded-resource payloads are accounted separately.
 pub const MCP_GATEWAY_MAX_RESULT_BYTES: usize = 512 * 1024;
 pub const MCP_GATEWAY_MAX_IMAGE_BYTES: usize = crate::artifact_policy::MAX_MCP_IMAGE_BYTES;
 pub const MCP_GATEWAY_MAX_IMAGE_BASE64_BYTES: usize = ((MCP_GATEWAY_MAX_IMAGE_BYTES + 2) / 3) * 4;
 pub const MCP_GATEWAY_MAX_IMAGE_MIME_BYTES: usize = 64;
-/// Maximum serialized typed tool result: existing result budget plus one aggregate image budget.
-pub const MCP_GATEWAY_MAX_RESULT_WIRE_BYTES: usize =
-    MCP_GATEWAY_MAX_RESULT_BYTES + MCP_GATEWAY_MAX_IMAGE_BASE64_BYTES;
+/// Embedded binary resources have an independent decoded and Base64 budget.
+pub const MCP_GATEWAY_MAX_RESOURCE_BYTES: usize = 512 * 1024;
+pub const MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES: usize =
+    ((MCP_GATEWAY_MAX_RESOURCE_BYTES + 2) / 3) * 4;
+pub const MCP_GATEWAY_MAX_RESOURCE_URI_BYTES: usize = 2 * 1024;
+pub const MCP_GATEWAY_MAX_RESOURCE_MIME_BYTES: usize = 128;
+pub const MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
+pub const MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES: usize = 32;
+pub const MCP_GATEWAY_MAX_PROVIDER_DIAGNOSTICS_BYTES: usize = 12 * 1024;
+/// Maximum serialized typed tool result: non-image metadata plus separately bounded image/resource payloads.
+pub const MCP_GATEWAY_MAX_RESULT_WIRE_BYTES: usize = MCP_GATEWAY_MAX_RESULT_BYTES
+    + MCP_GATEWAY_MAX_IMAGE_BASE64_BYTES
+    + MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES;
 /// Small fixed allowance for the typed Runner<->Server response envelope around a tool result.
 pub const MCP_GATEWAY_MAX_TOOL_RESULT_MESSAGE_BYTES: usize =
     MCP_GATEWAY_MAX_RESULT_WIRE_BYTES + 4 * 1024;
@@ -54,6 +64,9 @@ pub enum McpGatewayRequest {
     ProviderStatus {
         provider_id: String,
         provider_instance_id: String,
+        /// An older Server does not request the additive diagnostics response field.
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_diagnostics: bool,
     },
     ToolsList {
         provider_id: String,
@@ -68,6 +81,9 @@ pub enum McpGatewayRequest {
         /// An older Server never opts in to resource_link on this closed result wire.
         #[serde(default, skip_serializing_if = "is_false")]
         allow_resource_links: bool,
+        /// Embedded resources are an independent additive result variant.
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_embedded_resources: bool,
     },
 }
 
@@ -113,6 +129,88 @@ pub enum McpGatewayProviderState {
     Healthy,
     ConnectionRetired,
     Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpGatewayProviderPhase {
+    Configured,
+    Spawning,
+    Spawned,
+    Initializing,
+    Initialized,
+    Listing,
+    Ready,
+    Calling,
+    Failed,
+    Retired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpGatewayProviderDiagnostics {
+    pub phase: McpGatewayProviderPhase,
+    pub process_alive: bool,
+    pub transport_connected: bool,
+    pub protocol_initialized: bool,
+    pub tools_discovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_successful_call_unix_ms: Option<u64>,
+    /// Logical connection attempt within this provider instance; absent on legacy Runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_generation: Option<u64>,
+    /// Generation of the last valid, non-error tool result (may be historical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_successful_call_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Legacy inbound-only field; accept its old bounded wire shape, but
+    /// never retain or serialize its untrusted text.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "discard_legacy_stderr_tail"
+    )]
+    pub stderr_tail: Option<String>,
+}
+
+fn discard_legacy_stderr_tail<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let legacy = Option::<String>::deserialize(deserializer)?;
+    if let Some(text) = legacy.as_deref() {
+        if text.len() > MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES
+            || text.lines().count() > MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES
+            || validate_text_controls(text, "legacy provider stderr").is_err()
+        {
+            return Err(serde::de::Error::custom("invalid legacy provider stderr"));
+        }
+    }
+    Ok(None)
+}
+
+impl Default for McpGatewayProviderDiagnostics {
+    fn default() -> Self {
+        Self {
+            phase: McpGatewayProviderPhase::Configured,
+            process_alive: false,
+            transport_connected: false,
+            protocol_initialized: false,
+            tools_discovered: false,
+            negotiated_protocol_version: None,
+            last_successful_call_unix_ms: None,
+            connection_generation: None,
+            last_successful_call_generation: None,
+            failure_stage: None,
+            error_code: None,
+            stderr_tail: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +269,35 @@ impl McpGatewayTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGatewayTextResourceContents {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub text: String,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGatewayBlobResourceContents {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub blob: String,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpGatewayResourceContents {
+    Text(McpGatewayTextResourceContents),
+    Blob(McpGatewayBlobResourceContents),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum McpGatewayContent {
     Text {
@@ -180,6 +307,14 @@ pub enum McpGatewayContent {
         data: String,
         #[serde(rename = "mimeType")]
         mime_type: String,
+    },
+    #[serde(rename = "resource")]
+    EmbeddedResource {
+        resource: McpGatewayResourceContents,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annotations: Option<serde_json::Map<String, Value>>,
+        #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Map<String, Value>>,
     },
     #[serde(rename = "resource_link")]
     ResourceLink {
@@ -219,9 +354,17 @@ pub struct McpGatewayToolResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpGatewayResponsePayload {
-    ProviderStatus { state: McpGatewayProviderState },
-    Tools { tools: Vec<McpGatewayTool> },
-    ToolResult { result: McpGatewayToolResult },
+    ProviderStatus {
+        state: McpGatewayProviderState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<McpGatewayProviderDiagnostics>,
+    },
+    Tools {
+        tools: Vec<McpGatewayTool>,
+    },
+    ToolResult {
+        result: McpGatewayToolResult,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +479,7 @@ pub fn validate_request(request: &McpGatewayRequest) -> Result<(), String> {
         McpGatewayRequest::ProviderStatus {
             provider_id,
             provider_instance_id,
+            ..
         }
         | McpGatewayRequest::ToolsList {
             provider_id,
@@ -392,10 +536,83 @@ pub fn validate_response(response: &McpGatewayResponse) -> Result<(), String> {
         _ => {}
     }
     match response.payload.as_ref() {
-        Some(McpGatewayResponsePayload::ProviderStatus { .. }) => Ok(()),
+        Some(McpGatewayResponsePayload::ProviderStatus { state, diagnostics }) => {
+            if let Some(diagnostics) = diagnostics.as_ref() {
+                validate_provider_diagnostics(diagnostics)?;
+                if diagnostics.connection_generation.is_some() {
+                    use McpGatewayProviderPhase as Phase;
+                    let coherent = match state {
+                        McpGatewayProviderState::NeverStarted => {
+                            diagnostics.phase == Phase::Configured
+                        }
+                        McpGatewayProviderState::Healthy => {
+                            matches!(diagnostics.phase, Phase::Initialized | Phase::Ready)
+                        }
+                        McpGatewayProviderState::ConnectionRetired => {
+                            matches!(diagnostics.phase, Phase::Failed | Phase::Retired)
+                        }
+                        // The owner can hold the lock between phase transitions.
+                        McpGatewayProviderState::Busy => true,
+                    };
+                    if !coherent {
+                        return Err("provider status contradicts diagnostic phase".to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
         Some(McpGatewayResponsePayload::Tools { tools }) => validate_tools(tools),
         Some(McpGatewayResponsePayload::ToolResult { result }) => validate_tool_result(result),
         None => Ok(()),
+    }
+}
+
+/// Validate a response against the exact request and its negotiated result
+/// contract. A structurally valid response is not necessarily correlated.
+pub fn validate_response_for_request(
+    request: &McpGatewayRequest,
+    response: &McpGatewayResponse,
+) -> Result<(), String> {
+    validate_response(response)?;
+    match (request, response.payload.as_ref()) {
+        (_, None) => Ok(()),
+        (
+            McpGatewayRequest::ProviderStatus {
+                include_diagnostics,
+                ..
+            },
+            Some(McpGatewayResponsePayload::ProviderStatus { diagnostics, .. }),
+        ) => {
+            if diagnostics.is_some() && !include_diagnostics {
+                return Err("provider diagnostics were not negotiated".to_string());
+            }
+            Ok(())
+        }
+        (McpGatewayRequest::ToolsList { .. }, Some(McpGatewayResponsePayload::Tools { .. })) => {
+            Ok(())
+        }
+        (
+            McpGatewayRequest::ToolsCall {
+                allow_resource_links,
+                allow_embedded_resources,
+                ..
+            },
+            Some(McpGatewayResponsePayload::ToolResult { result }),
+        ) => {
+            for content in &result.content {
+                match content {
+                    McpGatewayContent::ResourceLink { .. } if !allow_resource_links => {
+                        return Err("resource link was not negotiated".to_string());
+                    }
+                    McpGatewayContent::EmbeddedResource { .. } if !allow_embedded_resources => {
+                        return Err("embedded resource was not negotiated".to_string());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Err("bridge response variant does not match the request".to_string()),
     }
 }
 
@@ -524,6 +741,8 @@ pub fn validate_tool_result(result: &McpGatewayToolResult) -> Result<(), String>
     let mut text_bytes = 0usize;
     let mut image_bytes = 0usize;
     let mut image_base64_bytes = 0usize;
+    let mut resource_bytes = 0usize;
+    let mut resource_base64_bytes = 0usize;
     for content in &result.content {
         match content {
             McpGatewayContent::Text { text } => {
@@ -587,6 +806,122 @@ pub fn validate_tool_result(result: &McpGatewayToolResult) -> Result<(), String>
                     ));
                 }
             }
+            McpGatewayContent::EmbeddedResource {
+                resource,
+                annotations,
+                meta,
+            } => {
+                if let Some(annotations) = annotations.as_ref() {
+                    validate_json_value(
+                        &Value::Object(annotations.clone()),
+                        MCP_GATEWAY_MAX_RESULT_BYTES,
+                        "tool result embedded resource annotations",
+                    )?;
+                }
+                if let Some(meta) = meta.as_ref() {
+                    validate_json_value(
+                        &Value::Object(meta.clone()),
+                        MCP_GATEWAY_MAX_RESULT_BYTES,
+                        "tool result embedded resource _meta",
+                    )?;
+                }
+                let resource_value = serde_json::to_value(content).map_err(|_| {
+                    "tool result embedded resource could not be serialized".to_string()
+                })?;
+                let mut bounded_resource_value = resource_value;
+                if let Some(resource_object) = bounded_resource_value
+                    .get_mut("resource")
+                    .and_then(Value::as_object_mut)
+                {
+                    if resource_object.contains_key("blob") {
+                        resource_object.insert("blob".to_string(), Value::String(String::new()));
+                    }
+                }
+                validate_json_value(
+                    &bounded_resource_value,
+                    MCP_GATEWAY_MAX_RESULT_BYTES,
+                    "tool result embedded resource",
+                )?;
+                let (uri, mime_type, resource_meta) = match resource {
+                    McpGatewayResourceContents::Text(contents) => {
+                        if contents.text.len() > MCP_GATEWAY_MAX_RESOURCE_BYTES {
+                            return Err(format!(
+                                "tool result embedded resource text exceeds maximum {} bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            ));
+                        }
+                        validate_text_controls(
+                            &contents.text,
+                            "tool result embedded resource text",
+                        )?;
+                        text_bytes = text_bytes.saturating_add(contents.text.len());
+                        (
+                            contents.uri.as_str(),
+                            contents.mime_type.as_deref(),
+                            contents.meta.as_ref(),
+                        )
+                    }
+                    McpGatewayResourceContents::Blob(contents) => {
+                        if contents.blob.is_empty()
+                            || contents.blob.len() > MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES
+                        {
+                            return Err(format!(
+                                "tool result embedded resource Base64 must contain 1..={} bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES
+                            ));
+                        }
+                        let decoded = general_purpose::STANDARD
+                            .decode(contents.blob.as_bytes())
+                            .map_err(|_| {
+                                "tool result embedded resource blob is not valid standard Base64"
+                                    .to_string()
+                            })?;
+                        if decoded.is_empty() || decoded.len() > MCP_GATEWAY_MAX_RESOURCE_BYTES {
+                            return Err(format!(
+                                "tool result embedded resource exceeds maximum {} decoded bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            ));
+                        }
+                        resource_bytes = resource_bytes.saturating_add(decoded.len());
+                        resource_base64_bytes =
+                            resource_base64_bytes.saturating_add(contents.blob.len());
+                        if resource_bytes > MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            || resource_base64_bytes > MCP_GATEWAY_MAX_RESOURCE_BASE64_BYTES
+                        {
+                            return Err(format!(
+                                "tool result embedded resources exceed aggregate maximum {} decoded bytes",
+                                MCP_GATEWAY_MAX_RESOURCE_BYTES
+                            ));
+                        }
+                        (
+                            contents.uri.as_str(),
+                            contents.mime_type.as_deref(),
+                            contents.meta.as_ref(),
+                        )
+                    }
+                };
+                if uri.is_empty() || uri.len() > MCP_GATEWAY_MAX_RESOURCE_URI_BYTES {
+                    return Err(
+                        "tool result embedded resource URI is empty or too long".to_string()
+                    );
+                }
+                validate_text_controls(uri, "tool result embedded resource URI")?;
+                if let Some(mime_type) = mime_type {
+                    if mime_type.is_empty()
+                        || mime_type.len() > MCP_GATEWAY_MAX_RESOURCE_MIME_BYTES
+                        || mime_type.chars().any(char::is_control)
+                    {
+                        return Err("tool result embedded resource mimeType is invalid".to_string());
+                    }
+                }
+                if let Some(meta) = resource_meta {
+                    validate_json_value(
+                        &Value::Object(meta.clone()),
+                        MCP_GATEWAY_MAX_RESULT_BYTES,
+                        "tool result embedded resource contents _meta",
+                    )?;
+                }
+            }
             McpGatewayContent::ResourceLink {
                 uri,
                 name,
@@ -631,15 +966,243 @@ pub fn validate_tool_result(result: &McpGatewayToolResult) -> Result<(), String>
     }
     let encoded = serde_json::to_vec(result)
         .map_err(|_| "tool result could not be serialized".to_string())?;
-    let non_image_wire_bytes = encoded.len().saturating_sub(image_base64_bytes);
+    let separately_bounded_base64_bytes = image_base64_bytes.saturating_add(resource_base64_bytes);
+    let non_image_wire_bytes = encoded
+        .len()
+        .saturating_sub(separately_bounded_base64_bytes);
     if encoded.len() > MCP_GATEWAY_MAX_RESULT_WIRE_BYTES
         || non_image_wire_bytes > MCP_GATEWAY_MAX_RESULT_BYTES
         || text_bytes > MCP_GATEWAY_MAX_RESULT_BYTES
     {
         return Err(format!(
-            "tool result exceeds maximum {} non-image bytes plus bounded image data",
+            "tool result exceeds maximum {} non-image bytes plus separately bounded image and resource data",
             MCP_GATEWAY_MAX_RESULT_BYTES
         ));
+    }
+    Ok(())
+}
+
+/// Finite negotiated-version vocabulary for current gateway diagnostics.
+/// Shared with the Server projection; legacy inbound diagnostics remain bounded.
+pub fn is_supported_diagnostic_protocol_version(version: &str) -> bool {
+    matches!(
+        version,
+        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+    )
+}
+
+fn validate_provider_diagnostics(
+    diagnostics: &McpGatewayProviderDiagnostics,
+) -> Result<(), String> {
+    if diagnostics.transport_connected && !diagnostics.process_alive {
+        return Err(
+            "provider diagnostics report a connected transport without a live process".to_string(),
+        );
+    }
+    if diagnostics.protocol_initialized && !diagnostics.transport_connected {
+        return Err(
+            "provider diagnostics report initialization without a connected transport".to_string(),
+        );
+    }
+    if diagnostics.tools_discovered && !diagnostics.protocol_initialized {
+        return Err("provider diagnostics report tools before protocol initialization".to_string());
+    }
+    // Keep the bounded legacy shape readable; the generation field marks
+    // the stronger lifecycle and business-success contract of new Runners.
+    if let Some(generation) = diagnostics.connection_generation {
+        use McpGatewayProviderPhase::*;
+        let p = diagnostics.process_alive;
+        let t = diagnostics.transport_connected;
+        let i = diagnostics.protocol_initialized;
+        let d = diagnostics.tools_discovered;
+        let valid = match diagnostics.phase {
+            Configured | Spawning => !p && !t && !i && !d,
+            Spawned => p && !t && !i && !d,
+            Initializing => p && t && !i && !d,
+            Initialized | Listing => p && t && i && !d,
+            Ready | Calling => p && t && i && d,
+            Failed | Retired => !t && !i && !d,
+        };
+        let generation_valid = if generation == 0 {
+            matches!(diagnostics.phase, Configured | Retired)
+                && !p
+                && diagnostics.negotiated_protocol_version.is_none()
+                && match (
+                    diagnostics.phase,
+                    diagnostics.failure_stage.as_deref(),
+                    diagnostics.error_code.as_deref(),
+                ) {
+                    (Configured | Retired, None, None) => true,
+                    // A poisoned local admission/session lock can retire an
+                    // unstarted instance; it is not a dispatched MCP failure.
+                    (Retired, Some("idle"), Some("provider_unavailable")) => true,
+                    _ => false,
+                }
+        } else {
+            diagnostics.phase != Configured
+        };
+        if !valid || !generation_valid {
+            return Err("provider diagnostics phase contradicts current facts".to_string());
+        }
+        match (
+            diagnostics.last_successful_call_unix_ms,
+            diagnostics.last_successful_call_generation,
+        ) {
+            (None, None) => {}
+            (Some(_), Some(success_generation))
+                if success_generation > 0 && success_generation <= generation => {}
+            _ => return Err("provider diagnostics success generation is invalid".to_string()),
+        }
+        // Generation-bearing snapshots describe one current connection plus
+        // an optional historical successful call, not independent field flags.
+        // A Busy response is subject to exactly the same lifecycle facts.
+        let stage = diagnostics.failure_stage.as_deref();
+        let code = diagnostics.error_code.as_deref();
+        let has_version = diagnostics.negotiated_protocol_version.is_some();
+        let current_success = diagnostics.last_successful_call_generation == Some(generation);
+        let no_failure = stage.is_none() && code.is_none();
+        let transport_failure = matches!(
+            code,
+            Some(
+                "provider_eof"
+                    | "provider_malformed_json"
+                    | "provider_message_too_large"
+                    | "provider_stdout_failed"
+                    | "provider_stdin_failed"
+                    | "provider_notification_flood"
+                    | "provider_protocol_version_unsupported"
+            )
+        );
+        let list_rejection = stage == Some("tools_list")
+            && matches!(
+                code,
+                Some("invalid_provider_tools" | "provider_pagination_limit" | "provider_rpc_error")
+            );
+        let call_rejection = stage == Some("tools_call")
+            && matches!(
+                code,
+                Some(
+                    "invalid_provider_result"
+                        | "unsupported_provider_content"
+                        | "provider_business_error"
+                        | "provider_rpc_error"
+                        | "provider_pagination_limit"
+                )
+            );
+        let joint_valid = match diagnostics.phase {
+            Configured | Spawning | Spawned | Initializing => {
+                !has_version && !current_success && no_failure
+            }
+            Initialized => has_version && (no_failure || list_rejection),
+            Listing => has_version && (no_failure || list_rejection || call_rejection),
+            Ready => has_version && (no_failure || call_rejection),
+            Calling => has_version && no_failure,
+            Failed | Retired => {
+                // A terminal event can precede projection of a valid initialize
+                // or call response. Preserve real negotiated/history facts.
+                let terminal_failure = match stage {
+                    Some("spawn") => {
+                        !has_version
+                            && !current_success
+                            && (transport_failure
+                                || matches!(
+                                    code,
+                                    Some(
+                                        "provider_stdio_unavailable"
+                                            | "provider_reader_unavailable"
+                                            | "provider_writer_unavailable"
+                                            | "provider_runtime_unavailable"
+                                    )
+                                )
+                                || (!p
+                                    && matches!(
+                                        code,
+                                        Some(
+                                            "provider_env_forbidden"
+                                                | "provider_env_missing"
+                                                | "provider_cwd_invalid"
+                                                | "provider_cwd_unavailable"
+                                                | "provider_spawn_failed"
+                                        )
+                                    )))
+                    }
+                    Some("initialize") => {
+                        !current_success
+                            && (transport_failure
+                                || (!has_version
+                                    && matches!(
+                                        code,
+                                        Some("provider_initialize_invalid" | "provider_timeout")
+                                    )))
+                    }
+                    Some("tools_list" | "tools_call") => {
+                        has_version
+                            && (transport_failure
+                                || matches!(
+                                    code,
+                                    Some(
+                                        "provider_timeout"
+                                            | "provider_cancelled"
+                                            | "provider_protocol_error"
+                                    )
+                                ))
+                    }
+                    Some("idle") => {
+                        // Local lock poison can occur before negotiation. Idle
+                        // timeout here denotes an explicit operation budget,
+                        // never expiration caused by passive silence.
+                        code == Some("provider_unavailable")
+                            || (has_version
+                                && (transport_failure || code == Some("provider_timeout")))
+                    }
+                    _ => false,
+                };
+                (!current_success || has_version)
+                    && (terminal_failure
+                        || (diagnostics.phase == Retired
+                            && (no_failure || (has_version && (list_rejection || call_rejection)))))
+            }
+        };
+        if !joint_valid {
+            return Err("provider diagnostics lifecycle facts are inconsistent".to_string());
+        }
+    } else if diagnostics.last_successful_call_generation.is_some() {
+        return Err(
+            "provider diagnostics success generation requires connection generation".to_string(),
+        );
+    }
+    if let Some(version) = diagnostics.negotiated_protocol_version.as_deref() {
+        let valid = if diagnostics.connection_generation.is_some() {
+            is_supported_diagnostic_protocol_version(version)
+        } else {
+            !version.is_empty()
+                && version.len() <= 32
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        };
+        if !valid {
+            return Err("provider diagnostics protocol version is invalid".to_string());
+        }
+    }
+    if let Some(stage) = diagnostics.failure_stage.as_deref() {
+        validate_identifier(stage, "provider diagnostics failure stage", 32, true)?;
+    }
+    if let Some(code) = diagnostics.error_code.as_deref() {
+        validate_identifier(code, "provider diagnostics error code", 80, true)?;
+    }
+    if let Some(stderr) = diagnostics.stderr_tail.as_deref() {
+        if stderr.len() > MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES
+            || stderr.lines().count() > MCP_GATEWAY_MAX_PROVIDER_STDERR_LINES
+        {
+            return Err("provider diagnostics stderr tail exceeds its bounded size".to_string());
+        }
+        validate_text_controls(stderr, "provider diagnostics stderr tail")?;
+    }
+    let encoded = serde_json::to_vec(diagnostics)
+        .map_err(|_| "provider diagnostics could not be serialized".to_string())?;
+    if encoded.len() > MCP_GATEWAY_MAX_PROVIDER_DIAGNOSTICS_BYTES {
+        return Err("provider diagnostics exceed their bounded wire size".to_string());
     }
     Ok(())
 }
@@ -726,6 +1289,87 @@ fn validate_text_controls(value: &str, field: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn request_aware_response_matrix_and_independent_capabilities() {
+        let list = McpGatewayRequest::ToolsList {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+        };
+        let status = McpGatewayRequest::ProviderStatus {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+            include_diagnostics: false,
+        };
+        let call = |links, resources| McpGatewayRequest::ToolsCall {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+            name: "echo".into(),
+            arguments: json!({}),
+            expected_schema: McpGatewaySchemaObservation {
+                input_schema: json!({"type":"object"}),
+                output_schema: None,
+                annotations: None,
+            },
+            allow_resource_links: links,
+            allow_embedded_resources: resources,
+        };
+        let result = |raw: Value| {
+            McpGatewayResponse::success(McpGatewayResponsePayload::ToolResult {
+                result: serde_json::from_value(raw).unwrap(),
+            })
+        };
+        let responses = [
+            McpGatewayResponse::success(McpGatewayResponsePayload::Tools { tools: vec![] }),
+            McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                state: McpGatewayProviderState::NeverStarted,
+                diagnostics: None,
+            }),
+            result(json!({"content":[{"type":"text","text":"business error"}],"isError":true})),
+        ];
+        for (i, request) in [list, status.clone(), call(false, false)]
+            .iter()
+            .enumerate()
+        {
+            for (j, response) in responses.iter().enumerate() {
+                assert_eq!(
+                    validate_response_for_request(request, response).is_ok(),
+                    i == j
+                );
+            }
+        }
+        let diagnostics = McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+            state: McpGatewayProviderState::NeverStarted,
+            diagnostics: Some(McpGatewayProviderDiagnostics::default()),
+        });
+        assert!(validate_response_for_request(&status, &diagnostics).is_err());
+        let status_with = McpGatewayRequest::ProviderStatus {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+            include_diagnostics: true,
+        };
+        assert!(validate_response_for_request(&status_with, &diagnostics).is_ok());
+
+        let link = result(
+            json!({"content":[{"type":"resource_link","uri":"file:///synthetic.txt","name":"synthetic.txt"}],"isError":false}),
+        );
+        let resource = result(
+            json!({"content":[{"type":"resource","resource":{"uri":"file:///synthetic.txt","text":"synthetic","mimeType":"text/plain"}}],"isError":false}),
+        );
+        for links in [false, true] {
+            for resources in [false, true] {
+                let request = call(links, resources);
+                assert_eq!(
+                    validate_response_for_request(&request, &link).is_ok(),
+                    links
+                );
+                assert_eq!(
+                    validate_response_for_request(&request, &resource).is_ok(),
+                    resources
+                );
+            }
+        }
+    }
 
     #[test]
     fn rejects_recursive_and_excessive_values() {
@@ -1001,6 +1645,7 @@ mod tests {
         let request = McpGatewayRequest::ProviderStatus {
             provider_id: "provider".to_string(),
             provider_instance_id: "instance".to_string(),
+            include_diagnostics: false,
         };
         validate_request(&request).unwrap();
         let encoded = serde_json::to_value(&request).unwrap();
@@ -1010,6 +1655,7 @@ mod tests {
 
         let response = McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
             state: McpGatewayProviderState::NeverStarted,
+            diagnostics: None,
         });
         validate_response(&response).unwrap();
         let encoded = serde_json::to_value(response).unwrap();
@@ -1031,6 +1677,7 @@ mod tests {
             request,
             McpGatewayRequest::ToolsCall {
                 allow_resource_links: false,
+                allow_embedded_resources: false,
                 ..
             }
         ));
@@ -1050,6 +1697,487 @@ mod tests {
     }
 
     #[test]
+    fn embedded_resource_content_preserves_text_and_blob_shapes_with_separate_bounds() {
+        let text_content = McpGatewayContent::EmbeddedResource {
+            resource: McpGatewayResourceContents::Text(McpGatewayTextResourceContents {
+                uri: "https://github.com/example/repo/blob/main/README.md".to_string(),
+                mime_type: Some("text/plain".to_string()),
+                text: "repository read result".to_string(),
+                meta: Some(serde_json::Map::from_iter([(
+                    "provider".to_string(),
+                    json!("github"),
+                )])),
+            }),
+            annotations: None,
+            meta: None,
+        };
+        let blob_content = McpGatewayContent::EmbeddedResource {
+            resource: McpGatewayResourceContents::Blob(McpGatewayBlobResourceContents {
+                uri: "https://github.com/example/repo/blob/main/archive.bin".to_string(),
+                mime_type: Some("application/octet-stream".to_string()),
+                blob: general_purpose::STANDARD.encode(b"binary payload"),
+                meta: None,
+            }),
+            annotations: None,
+            meta: None,
+        };
+        let result = McpGatewayToolResult {
+            content: vec![text_content, blob_content],
+            structured_content: None,
+            is_error: false,
+        };
+        validate_tool_result(&result).unwrap();
+        let wire = serde_json::to_value(result).unwrap();
+        assert_eq!(wire["content"][0]["type"], "resource");
+        assert_eq!(
+            wire["content"][0]["resource"]["text"],
+            "repository read result"
+        );
+        assert_eq!(
+            wire["content"][1]["resource"]["blob"],
+            general_purpose::STANDARD.encode(b"binary payload")
+        );
+    }
+
+    #[test]
+    fn embedded_resource_blob_rejects_invalid_base64() {
+        let result = McpGatewayToolResult {
+            content: vec![McpGatewayContent::EmbeddedResource {
+                resource: McpGatewayResourceContents::Blob(McpGatewayBlobResourceContents {
+                    uri: "file:///tmp/data.bin".to_string(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                    blob: "not-base64!".to_string(),
+                    meta: None,
+                }),
+                annotations: None,
+                meta: None,
+            }],
+            structured_content: None,
+            is_error: false,
+        };
+        assert!(validate_tool_result(&result).is_err());
+    }
+
+    #[test]
+    fn provider_diagnostic_phase_generation_and_status_invariants() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        let phases = [
+            (Phase::Configured, [false, false, false, false]),
+            (Phase::Spawning, [false, false, false, false]),
+            (Phase::Spawned, [true, false, false, false]),
+            (Phase::Initializing, [true, true, false, false]),
+            (Phase::Initialized, [true, true, true, false]),
+            (Phase::Listing, [true, true, true, false]),
+            (Phase::Ready, [true, true, true, true]),
+            (Phase::Calling, [true, true, true, true]),
+            (Phase::Failed, [true, false, false, false]),
+            (Phase::Retired, [false, false, false, false]),
+        ];
+        for (phase, facts) in phases {
+            for bits in 0..16 {
+                let actual = [bits & 8 != 0, bits & 4 != 0, bits & 2 != 0, bits & 1 != 0];
+                let d = McpGatewayProviderDiagnostics {
+                    phase,
+                    process_alive: actual[0],
+                    transport_connected: actual[1],
+                    protocol_initialized: actual[2],
+                    tools_discovered: actual[3],
+                    connection_generation: Some(if phase == Phase::Configured { 0 } else { 1 }),
+                    negotiated_protocol_version: (actual[2] || phase == Phase::Failed)
+                        .then(|| "2025-11-25".into()),
+                    failure_stage: (phase == Phase::Failed).then(|| "idle".into()),
+                    error_code: (phase == Phase::Failed).then(|| "provider_eof".into()),
+                    ..Default::default()
+                };
+                let valid = actual == facts
+                    || (matches!(phase, Phase::Failed | Phase::Retired)
+                        && !actual[1]
+                        && !actual[2]
+                        && !actual[3]);
+                assert_eq!(
+                    validate_provider_diagnostics(&d).is_ok(),
+                    valid,
+                    "{phase:?}: {actual:?}"
+                );
+                if valid {
+                    for state in [
+                        State::NeverStarted,
+                        State::Healthy,
+                        State::Busy,
+                        State::ConnectionRetired,
+                    ] {
+                        let expected = state == State::Busy
+                            || (state == State::NeverStarted && phase == Phase::Configured)
+                            || (state == State::Healthy
+                                && matches!(phase, Phase::Initialized | Phase::Ready))
+                            || (state == State::ConnectionRetired
+                                && matches!(phase, Phase::Failed | Phase::Retired));
+                        let response = McpGatewayResponse::success(
+                            McpGatewayResponsePayload::ProviderStatus {
+                                state,
+                                diagnostics: Some(d.clone()),
+                            },
+                        );
+                        assert_eq!(
+                            validate_response(&response).is_ok(),
+                            expected,
+                            "{phase:?}: {state:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut d = McpGatewayProviderDiagnostics {
+            connection_generation: Some(2),
+            phase: Phase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            negotiated_protocol_version: Some("2025-11-25".into()),
+            last_successful_call_unix_ms: Some(123),
+            last_successful_call_generation: Some(1),
+            ..Default::default()
+        };
+        assert!(validate_provider_diagnostics(&d).is_ok());
+        d.last_successful_call_generation = Some(3);
+        assert!(validate_provider_diagnostics(&d).is_err());
+        d.last_successful_call_generation = None;
+        assert!(validate_provider_diagnostics(&d).is_err());
+        d.connection_generation = None; // bounded legacy data remains decodable
+        d.tools_discovered = false;
+        assert!(validate_provider_diagnostics(&d).is_ok());
+    }
+
+    #[test]
+    fn r4_zero_generation_failure_fact_matrix() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        for (phase, state) in [
+            (Phase::Configured, State::NeverStarted),
+            (Phase::Retired, State::ConnectionRetired),
+        ] {
+            for stage in [
+                None,
+                Some("spawn"),
+                Some("initialize"),
+                Some("tools_list"),
+                Some("tools_call"),
+                Some("idle"),
+            ] {
+                for code in [
+                    None,
+                    Some("provider_unavailable"),
+                    Some("provider_timeout"),
+                    Some("provider_eof"),
+                ] {
+                    let d = McpGatewayProviderDiagnostics {
+                        phase,
+                        connection_generation: Some(0),
+                        failure_stage: stage.map(str::to_owned),
+                        error_code: code.map(str::to_owned),
+                        ..Default::default()
+                    };
+                    let expected = (stage.is_none() && code.is_none())
+                        || (phase == Phase::Retired
+                            && stage == Some("idle")
+                            && code == Some("provider_unavailable"));
+                    assert_eq!(
+                        validate_response(&McpGatewayResponse::success(
+                            McpGatewayResponsePayload::ProviderStatus {
+                                state,
+                                diagnostics: Some(d)
+                            },
+                        ))
+                        .is_ok(),
+                        expected,
+                        "{phase:?} {stage:?} {code:?}"
+                    );
+                }
+            }
+        }
+        // No new restrictions on bounded legacy snapshots without a generation.
+        let legacy = McpGatewayProviderDiagnostics {
+            phase: Phase::Retired,
+            failure_stage: Some("tools_call".into()),
+            error_code: Some("provider_timeout".into()),
+            ..Default::default()
+        };
+        assert!(validate_provider_diagnostics(&legacy).is_ok());
+    }
+
+    #[test]
+    fn r6_generation_bearing_joint_fact_matrix() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        // Independent table oracle: columns are phase masks for
+        // (no version, no current success), (version, no current success),
+        // (version, current success). No version + current success is
+        // never reachable. Each row lists the observed failure class.
+        const CONFIG: u16 = 1 << 0;
+        const SPAWNING: u16 = 1 << 1;
+        const SPAWNED: u16 = 1 << 2;
+        const INITIALIZING: u16 = 1 << 3;
+        const INITIALIZED: u16 = 1 << 4;
+        const LISTING: u16 = 1 << 5;
+        const READY: u16 = 1 << 6;
+        const CALLING: u16 = 1 << 7;
+        const FAILED: u16 = 1 << 8;
+        const RETIRED: u16 = 1 << 9;
+        const START: u16 = SPAWNING | SPAWNED | INITIALIZING;
+        const ACTIVE: u16 = INITIALIZED | LISTING | READY | CALLING;
+        const TERMINAL: u16 = FAILED | RETIRED;
+        const LIST_HISTORY: u16 = INITIALIZED | LISTING | RETIRED;
+        const CALL_HISTORY: u16 = LISTING | READY | RETIRED;
+        let phases = [
+            (Phase::Configured, CONFIG, [false; 4]),
+            (Phase::Spawning, SPAWNING, [false; 4]),
+            (Phase::Spawned, SPAWNED, [true, false, false, false]),
+            (
+                Phase::Initializing,
+                INITIALIZING,
+                [true, true, false, false],
+            ),
+            (Phase::Initialized, INITIALIZED, [true, true, true, false]),
+            (Phase::Listing, LISTING, [true, true, true, false]),
+            (Phase::Ready, READY, [true; 4]),
+            (Phase::Calling, CALLING, [true; 4]),
+            (Phase::Failed, FAILED, [true, false, false, false]),
+            (Phase::Failed, FAILED, [false; 4]),
+            (Phase::Retired, RETIRED, [true, false, false, false]),
+            (Phase::Retired, RETIRED, [false; 4]),
+        ];
+        let mut rows = vec![
+            (
+                None,
+                None,
+                [START | RETIRED, ACTIVE | RETIRED, ACTIVE | RETIRED],
+                false,
+            ),
+            (
+                Some("idle"),
+                Some("provider_unavailable"),
+                [TERMINAL; 3],
+                false,
+            ),
+        ];
+        // Pre-child errors cannot have a process, even after retirement.
+        for code in [
+            "provider_env_forbidden",
+            "provider_env_missing",
+            "provider_cwd_invalid",
+            "provider_cwd_unavailable",
+            "provider_spawn_failed",
+        ] {
+            rows.push((Some("spawn"), Some(code), [TERMINAL, 0, 0], true));
+        }
+        for code in [
+            "provider_stdio_unavailable",
+            "provider_reader_unavailable",
+            "provider_writer_unavailable",
+            "provider_runtime_unavailable",
+        ] {
+            rows.push((Some("spawn"), Some(code), [TERMINAL, 0, 0], false));
+        }
+        for code in [
+            "provider_eof",
+            "provider_malformed_json",
+            "provider_message_too_large",
+            "provider_stdout_failed",
+            "provider_stdin_failed",
+            "provider_notification_flood",
+            "provider_protocol_version_unsupported",
+        ] {
+            rows.push((Some("spawn"), Some(code), [TERMINAL, 0, 0], false));
+            rows.push((
+                Some("initialize"),
+                Some(code),
+                [TERMINAL, TERMINAL, 0],
+                false,
+            ));
+            for stage in ["tools_list", "tools_call", "idle"] {
+                rows.push((Some(stage), Some(code), [0, TERMINAL, TERMINAL], false));
+            }
+        }
+        for code in ["provider_initialize_invalid", "provider_timeout"] {
+            rows.push((Some("initialize"), Some(code), [TERMINAL, 0, 0], false));
+        }
+        for code in [
+            "provider_timeout",
+            "provider_cancelled",
+            "provider_protocol_error",
+        ] {
+            for stage in ["tools_list", "tools_call"] {
+                rows.push((Some(stage), Some(code), [0, TERMINAL, TERMINAL], false));
+            }
+        }
+        rows.push((
+            Some("idle"),
+            Some("provider_timeout"),
+            [0, TERMINAL, TERMINAL],
+            false,
+        ));
+        for code in [
+            "invalid_provider_tools",
+            "provider_rpc_error",
+            "provider_pagination_limit",
+        ] {
+            rows.push((
+                Some("tools_list"),
+                Some(code),
+                [0, LIST_HISTORY, LIST_HISTORY],
+                false,
+            ));
+        }
+        for code in [
+            "invalid_provider_result",
+            "unsupported_provider_content",
+            "provider_business_error",
+            "provider_rpc_error",
+            "provider_pagination_limit",
+        ] {
+            rows.push((
+                Some("tools_call"),
+                Some(code),
+                [0, CALL_HISTORY, CALL_HISTORY],
+                false,
+            ));
+        }
+        let mut codes = vec![None, Some("unknown_reason")];
+        for (_, code, _, _) in &rows {
+            if !codes.contains(code) {
+                codes.push(*code);
+            }
+        }
+        let mut observations = 0;
+        let mut accepts = 0;
+        for (phase, phase_bit, facts) in phases {
+            for generation in [0, 1, 2] {
+                for version in [None, Some("2025-11-25")] {
+                    for (success_time, success_generation) in [
+                        (None, None),
+                        (Some(123), Some(1)),
+                        (Some(123), Some(2)),
+                        (Some(123), Some(3)),
+                        (Some(123), Some(0)),
+                        (Some(123), None),
+                        (None, Some(1)),
+                    ] {
+                        for stage in [
+                            None,
+                            Some("spawn"),
+                            Some("initialize"),
+                            Some("tools_list"),
+                            Some("tools_call"),
+                            Some("idle"),
+                            Some("unknown_stage"),
+                        ] {
+                            for code in codes.iter().copied() {
+                                let valid_history = match (success_time, success_generation) {
+                                    (None, None) => true,
+                                    (Some(_), Some(sg)) => (1..=generation).contains(&sg),
+                                    _ => false,
+                                };
+                                let current = success_generation == Some(generation);
+                                let expected = valid_history
+                                    && if generation == 0 {
+                                        !facts[0]
+                                            && version.is_none()
+                                            && ((phase == Phase::Configured
+                                                && stage.is_none()
+                                                && code.is_none())
+                                                || (phase == Phase::Retired
+                                                    && ((stage.is_none() && code.is_none())
+                                                        || (stage == Some("idle")
+                                                            && code
+                                                                == Some("provider_unavailable")))))
+                                    } else if version.is_none() && current {
+                                        false
+                                    } else {
+                                        let column = if version.is_none() {
+                                            0
+                                        } else if current {
+                                            2
+                                        } else {
+                                            1
+                                        };
+                                        rows.iter().any(
+                                            |(allowed_stage, allowed_code, masks, pre_child)| {
+                                                *allowed_stage == stage
+                                                    && *allowed_code == code
+                                                    && masks[column] & phase_bit != 0
+                                                    && (!pre_child || !facts[0])
+                                            },
+                                        )
+                                    };
+                                let diag = McpGatewayProviderDiagnostics {
+                                    phase,
+                                    process_alive: facts[0],
+                                    transport_connected: facts[1],
+                                    protocol_initialized: facts[2],
+                                    tools_discovered: facts[3],
+                                    connection_generation: Some(generation),
+                                    last_successful_call_unix_ms: success_time,
+                                    last_successful_call_generation: success_generation,
+                                    negotiated_protocol_version: version.map(str::to_owned),
+                                    failure_stage: stage.map(str::to_owned),
+                                    error_code: code.map(str::to_owned),
+                                    ..Default::default()
+                                };
+                                let response = McpGatewayResponse::success(
+                                    McpGatewayResponsePayload::ProviderStatus {
+                                        state: State::Busy,
+                                        diagnostics: Some(diag),
+                                    },
+                                );
+                                assert_eq!(
+                                    validate_response(&response).is_ok(), expected,
+                                    "{phase:?} {facts:?} g={generation} sg={success_generation:?} time={success_time:?} version={version:?} stage={stage:?} code={code:?}"
+                                );
+                                observations += 1;
+                                accepts += usize::from(expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("R6 joint matrix: {observations} observations; {accepts} accepts");
+        assert!(observations > 50_000 && accepts > 0);
+    }
+
+    #[test]
+    fn provider_diagnostics_discard_bounded_legacy_stderr() {
+        let diagnostics = McpGatewayProviderDiagnostics {
+            phase: McpGatewayProviderPhase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            negotiated_protocol_version: Some("2025-11-25".to_string()),
+            last_successful_call_unix_ms: Some(1_796_700_000_000),
+            connection_generation: Some(1),
+            last_successful_call_generation: Some(1),
+            failure_stage: None,
+            error_code: None,
+            stderr_tail: Some("provider started\nready".to_string()),
+        };
+        validate_provider_diagnostics(&diagnostics).unwrap();
+        let mut legacy = serde_json::to_value(&diagnostics).unwrap();
+        assert!(legacy.get("stderr_tail").is_none());
+        legacy["stderr_tail"] = serde_json::json!("synthetic unknown-format canary");
+        let decoded: McpGatewayProviderDiagnostics =
+            serde_json::from_value(legacy.clone()).unwrap();
+        assert!(decoded.stderr_tail.is_none());
+        assert!(!format!("{decoded:?}").contains("canary"));
+        assert!(!serde_json::to_string(&decoded).unwrap().contains("canary"));
+        legacy["stderr_tail"] =
+            serde_json::json!("x".repeat(MCP_GATEWAY_MAX_PROVIDER_STDERR_BYTES + 1));
+        assert!(serde_json::from_value::<McpGatewayProviderDiagnostics>(legacy).is_err());
+    }
+
+    #[test]
     fn tools_call_wire_has_no_caller_meta_but_tool_descriptor_meta_is_preserved() {
         let request = McpGatewayRequest::ToolsCall {
             provider_id: "provider".to_string(),
@@ -1062,6 +2190,7 @@ mod tests {
                 annotations: None,
             },
             allow_resource_links: false,
+            allow_embedded_resources: false,
         };
         let encoded = serde_json::to_value(&request).unwrap();
         assert!(encoded.get("allow_resource_links").is_none());

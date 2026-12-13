@@ -1,0 +1,7 @@
+HEAD=3d665f468969ecb9feff64c92bc6090d594a4bd9 CLEAN=true NEW_TARGET=true CARGO_BUILD_JOBS=1 (memory bound while trusted build uses 2)
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && cargo test --locked --offline --no-run -p webcodex-core -p webcodex-runner-registry -p webcodex-runner -p webcodex --message-format=json
+test_build_exit=0 elapsed_seconds=722.4979518
+server=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5\target\e04-integrated-tests\debug\deps\webcodex-84e88ed894cd47d8.exe sha256=3a3c10692310684033f52811e6368c1d62b84d4efa37a729777aea6f4b1842b7
+registry=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5\target\e04-integrated-tests\debug\deps\webcodex_runner_registry-ad7278107fb2c522.exe sha256=a3e86ddf0cc149bcc52fa47f2fb2cad56f5f835d03986e2af8569cbe34a161cb
+core=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5\target\e04-integrated-tests\debug\deps\webcodex_core-9107688c8493cc7c.exe sha256=207308ef0f98410393eaadd315aa981fce4636adb1bd3af7089bea85e595a4ac
+runner=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5\target\e04-integrated-tests\debug\deps\webcodex_runner-ea9bf1ccf512e0da.exe sha256=d5c8caae6e91e6da7f0903bc2d287b0561d2875997ef4af12966a60069af011f

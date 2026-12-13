@@ -133,6 +133,7 @@ pub(super) fn capture_profile_env_snapshot(
     for (key, value) in initial_env {
         cmd.env(key, value);
     }
+    super::environment::ensure_native_powershell_environment(&mut cmd, dialect, false)?;
     let (status, stdout, stderr) =
         run_prepare_command(cmd, timeout, stop_requested).map_err(|e| {
             format!(
@@ -237,6 +238,12 @@ impl PreparedShellProfileCache {
         // parent) explicitly configures one; the prepare script and every
         // later command in this profile use the same resolved dialect.
         let dialect = resolve_dialect(&program, profile.dialect.or(shell.dialect));
+        super::environment::validate_native_powershell_layers(
+            &program,
+            dialect,
+            shell,
+            Some(profile),
+        )?;
         let initial_env = base_shell_env(shell, profile)?;
         let env_snapshot = capture_profile_env_snapshot(
             profile_name,

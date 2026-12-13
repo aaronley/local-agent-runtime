@@ -1,0 +1,48 @@
+E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex-84e88ed894cd47d8.exe tool_request_trace::tests --test-threads=1 --nocapture
+
+running 41 tests
+test tool_request_trace::tests::agent_continuation_app_lifecycle_never_captures_host_binding_or_resume_secrets ... ok
+test tool_request_trace::tests::cancelled_and_timed_out_trace_scopes_never_claim_handler_finish ... ok
+test tool_request_trace::tests::completed_drop_records_distinct_handler_finish ... ok
+test tool_request_trace::tests::completion_timing_preserves_subsecond_monotonic_precision ... ok
+test tool_request_trace::tests::continuation_timing_ids_are_bounded_and_exclude_payloads ... ok
+test tool_request_trace::tests::estimate_json_bytes_is_none_when_trace_disabled ... ok
+test tool_request_trace::tests::full_mode_accounting_rebuilds_when_same_root_config_changes ... ok
+test tool_request_trace::tests::full_mode_accounting_rebuilds_when_trace_root_changes ... ok
+test tool_request_trace::tests::full_mode_accounting_tracks_writes_without_rescanning_hot_path ... ok
+test tool_request_trace::tests::full_mode_active_trace_is_not_evicted_for_its_own_write ... ok
+test tool_request_trace::tests::full_mode_budget_eviction_updates_cached_total_without_rescan ... ok
+test tool_request_trace::tests::full_mode_cached_trace_losing_owner_marker_is_never_evicted ... ok
+test tool_request_trace::tests::full_mode_capture_does_not_wait_for_trace_io_lock ... ok
+test tool_request_trace::tests::full_mode_disk_failure_is_fail_open ... ok
+test tool_request_trace::tests::full_mode_due_maintenance_reconciles_external_owned_drift ... ok
+test tool_request_trace::tests::full_mode_fresh_accounting_rebuild_counts_existing_owned_trace ... ok
+test tool_request_trace::tests::full_mode_invalidated_accounting_rebuilds_on_next_write ... ok
+test tool_request_trace::tests::full_mode_lifecycle_persists_only_hashed_client_window_metadata ... ok
+test tool_request_trace::tests::full_mode_omits_payload_that_cannot_fit_disk_budget ... ok
+test tool_request_trace::tests::full_mode_persists_complete_compressed_payload ... ok
+test tool_request_trace::tests::full_mode_pruning_never_deletes_unowned_sibling_directories ... ok
+test tool_request_trace::tests::full_mode_retention_prunes_owned_non_active_cached_trace ... ok
+test tool_request_trace::tests::full_mode_trace_reader_lists_then_reads_verified_payload_without_native_paths ... ok
+test tool_request_trace::tests::full_mode_trace_reader_rejects_unsafe_refs_and_never_returns_oversize_payload ... ok
+test tool_request_trace::tests::incomplete_drop_is_safe_when_disabled ... ok
+test tool_request_trace::tests::job_terminal_app_tools_suppress_full_payload_capture ... ok
+test tool_request_trace::tests::job_trace_correlation_requires_request_and_job_to_agree ... ok
+test tool_request_trace::tests::jsonrpc_id_safe_never_echoes_raw_string ... ok
+test tool_request_trace::tests::jsonrpc_id_safe_streaming_digest_matches_buffered_json ... ok
+test tool_request_trace::tests::lazy_payload_capture_only_materializes_unsuppressed_full_payloads ... ok
+test tool_request_trace::tests::mcp_gateway_full_trace_does_not_serialize_runner_result ... ok
+test tool_request_trace::tests::mcp_gateway_runner_result_trace_never_persists_mixed_or_diagnostic_bodies ... ok
+test tool_request_trace::tests::metadata_mode_never_creates_raw_payload_store ... ok
+test tool_request_trace::tests::metadata_runner_queue_stages_keep_exact_correlation_without_payloads ... ok
+test tool_request_trace::tests::read_tool_trace_lifecycle_never_recursively_captures_payloads ... ok
+test tool_request_trace::tests::runner_cancellation::registry_cancellation_paths_record_terminal_state_and_finalize_exact_trace ... ok
+test tool_request_trace::tests::runner_cancellation::runner_disconnect_returns_failure_and_finishes_the_original_handler_trace ... ok
+test tool_request_trace::tests::runner_correlation_survives_original_dispatch_scope ... ok
+test tool_request_trace::tests::runner_payload_serialization_is_full_trace_only ... ok
+test tool_request_trace::tests::ssh_resource_runner_result_trace_never_persists_result_bodies ... ok
+test tool_request_trace::tests::window_correlation_without_tracing_does_not_retain_runner_requests ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 3845 filtered out; finished in 0.41s
+
+exit=0

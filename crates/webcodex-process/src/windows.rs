@@ -161,6 +161,9 @@ impl ManagedChild {
 
     /// Like [`ManagedChild::spawn`], but with extra [`SpawnOptions`].
     pub fn spawn_with_options(command: &mut Command, options: SpawnOptions) -> io::Result<Self> {
+        // AppExecLink activation can return a proxy inside the job while the
+        // actual program and descendants run outside it. Reject before spawn.
+        crate::program::reject_command_app_execution_alias(command)?;
         let job = JobObject::create()?;
         job.set_limits(options.windows_silent_child_breakaway)?;
 
@@ -257,8 +260,11 @@ impl ManagedChild {
     /// Wait until the job contains no live processes.
     ///
     /// Returns `Ok(true)` once `ActiveProcesses` reaches zero, `Ok(false)` if
-    /// `timeout` elapses first. Polls with a short bounded interval; never
-    /// blocks indefinitely on its own.
+    /// `timeout` elapses first. Accounting is not a synchronous proof that
+    /// retained native process handles are signaled or that pipes reached EOF.
+    /// Observe the direct child separately via `wait` / `try_wait`. Callers
+    /// needing native descendant-exit confirmation must retain their own
+    /// process handles. Polls with a short bounded interval.
     pub fn wait_tree_exit(&self, timeout: Duration) -> io::Result<bool> {
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             io::Error::new(

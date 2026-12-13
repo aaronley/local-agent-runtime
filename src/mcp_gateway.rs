@@ -83,6 +83,8 @@ struct ResolvedProvider {
     provider_instance_id: String,
     name: String,
     allow_resource_links: bool,
+    allow_embedded_resources: bool,
+    include_diagnostics: bool,
 }
 
 #[derive(Debug)]
@@ -100,6 +102,17 @@ impl GatewayError {
             message: message.into(),
             recovery: None,
             dispatch_state: Some(McpGatewayDispatchState::NotStarted),
+        }
+    }
+
+    /// The request may already have executed. Do not turn a malformed
+    /// response or serialization failure into a retryable pre-dispatch error.
+    fn uncertain(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            recovery: Some("Do not automatically retry. Inspect target state first; the prior outcome is unknown."),
+            dispatch_state: Some(McpGatewayDispatchState::OutcomeUnknown),
         }
     }
 
@@ -134,7 +147,7 @@ pub(crate) fn authorized(auth: Option<&AuthContext>) -> bool {
 pub(crate) fn tool_spec() -> Value {
     json!({
         "name": MCP_TOOL_NAME,
-        "description": "Access explicitly authorized Runner-owned local MCP servers through WebCodex's built-in gateway. No-argument action=list reports registration routing resolvability. action=status with server passively reports bounded provider lifecycle state without starting, initializing, or pinging the provider; healthy means the retained connection's child is still running, not an end-to-end protocol probe. action=list with server and action=describe interact with the provider. Use action=describe before action=call, and re-describe when WebCodex reports a schema change. For provider_busy with dispatchState=not_started, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile outcome_unknown before repeating an effect. Provider process identities, paths, stderr, environment, and schema revision tokens are intentionally hidden.",
+        "description": "Access explicitly authorized Runner-owned local MCP servers through WebCodex's built-in gateway. No-argument action=list reports registration routing resolvability. action=status with server passively reports bounded provider lifecycle state and, when negotiated, a structured diagnostic snapshot without stderr text, without starting, initializing, pinging, or reconnecting the provider; healthy means the retained connection's child is still running, not an end-to-end protocol probe. action=list with server and action=describe interact with the provider. Use action=describe before action=call, and re-describe when WebCodex reports a schema change. For provider_busy with dispatchState=not_started, wait briefly and retry serially with the original arguments and any idempotency key, using bounded retries. Reconcile outcome_unknown before repeating an effect. Provider process identities, paths, raw stderr, environment, and schema revision tokens are intentionally hidden.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -291,16 +304,128 @@ async fn status(
         McpGatewayRequest::ProviderStatus {
             provider_id: provider.provider_id.clone(),
             provider_instance_id: provider.provider_instance_id.clone(),
+            include_diagnostics: provider.include_diagnostics,
         },
         auth,
     )
     .await?;
-    let state = response_provider_status(response)?;
-    Ok(json!({
+    let (state, diagnostics) = response_provider_status(response)?;
+    let mut result = json!({
         "server": provider.provider_id,
         "name": provider.name,
         "state": state,
-    }))
+    });
+    if let Some(diagnostics) = diagnostics {
+        result["diagnostics"] = model_provider_diagnostics(diagnostics);
+    }
+    Ok(result)
+}
+
+/// Only the finite diagnostic vocabulary is model-visible. Do not reflect
+/// arbitrary identifiers received from an older or incompatible Runner.
+fn model_provider_diagnostics(mut diagnostics: McpGatewayProviderDiagnostics) -> Value {
+    diagnostics.stderr_tail = None;
+    // Legacy success timestamps may include business errors; never present
+    // them as confirmed successes. Legacy Ready without discovery is not Ready.
+    if diagnostics.connection_generation.is_none() {
+        diagnostics.last_successful_call_unix_ms = None;
+        diagnostics.last_successful_call_generation = None;
+        if matches!(
+            diagnostics.phase,
+            webcodex_core::mcp_gateway::McpGatewayProviderPhase::Ready
+        ) && !diagnostics.tools_discovered
+        {
+            use webcodex_core::mcp_gateway::McpGatewayProviderPhase as Phase;
+            diagnostics.phase = if diagnostics.protocol_initialized {
+                Phase::Initialized
+            } else if diagnostics.transport_connected {
+                Phase::Initializing
+            } else if diagnostics.process_alive {
+                Phase::Spawned
+            } else {
+                Phase::Retired
+            };
+        }
+    }
+    diagnostics.negotiated_protocol_version = diagnostics
+        .negotiated_protocol_version
+        .filter(|version| is_supported_diagnostic_protocol_version(version));
+    diagnostics.failure_stage = diagnostics.failure_stage.map(|stage| match stage.as_str() {
+        "initialize" | "spawn" | "transport" | "tools_list" | "tools_call" | "idle" => stage,
+        _ => "unknown".to_string(),
+    });
+    diagnostics.error_code = diagnostics
+        .error_code
+        .map(|code| safe_bridge_error_code(&code).to_string());
+    serde_json::to_value(diagnostics).unwrap_or(Value::Null)
+}
+
+/// Runner-supplied error identifiers and details are untrusted diagnostic
+/// input. Preserve only the finite code vocabulary; never forward free text.
+fn safe_bridge_error_code(code: &str) -> &str {
+    match code {
+        "invalid_provider_result"
+        | "invalid_provider_tools"
+        | "provider_busy"
+        | "provider_business_error"
+        | "provider_cancelled"
+        | "provider_cwd_invalid"
+        | "provider_cwd_unavailable"
+        | "provider_env_forbidden"
+        | "provider_env_missing"
+        | "provider_eof"
+        | "provider_initialize_invalid"
+        | "provider_malformed_json"
+        | "provider_message_too_large"
+        | "provider_notification_flood"
+        | "provider_pagination_limit"
+        | "provider_protocol_error"
+        | "provider_protocol_version_unsupported"
+        | "provider_reader_unavailable"
+        | "provider_rpc_error"
+        | "provider_runtime_unavailable"
+        | "provider_schema_changed"
+        | "provider_spawn_failed"
+        | "provider_stdin_failed"
+        | "provider_stdio_unavailable"
+        | "provider_stdout_failed"
+        | "provider_timeout"
+        | "provider_tool_missing"
+        | "provider_unavailable"
+        | "provider_writer_unavailable"
+        | "unsupported_provider_content"
+        | "stale_provider"
+        | "stale_runner"
+        | "runner_unavailable"
+        | "runner_stopping"
+        | "runner_disconnected"
+        | "invalid_bridge_request"
+        | "invalid_runner_response"
+        | "provider_failed"
+        | "runner_replaced"
+        | "gateway_timeout"
+        | "gateway_unavailable" => code,
+        _ => "unknown",
+    }
+}
+
+fn sanitize_bridge_error(mut response: McpGatewayResponse) -> McpGatewayResponse {
+    if let Some(error) = response.error.as_mut() {
+        error.code = safe_bridge_error_code(&error.code).to_string();
+        error.message = match response.dispatch_state {
+            McpGatewayDispatchState::NotStarted => {
+                "Local MCP request was not started; inspect the error category."
+            }
+            McpGatewayDispatchState::OutcomeUnknown => {
+                "Local MCP request outcome is unknown; inspect target state before any repeat."
+            }
+            McpGatewayDispatchState::Completed => {
+                "Local MCP exchange returned an error; do not infer business success."
+            }
+        }
+        .to_string();
+    }
+    response
 }
 
 async fn describe(
@@ -402,6 +527,7 @@ async fn call_upstream(
             arguments,
             expected_schema,
             allow_resource_links: provider.allow_resource_links,
+            allow_embedded_resources: provider.allow_embedded_resources,
         },
         auth,
     )
@@ -435,7 +561,7 @@ async fn call_upstream(
             && gateway_error.recovery.is_none()
         {
             gateway_error.recovery = Some(
-                "Do not automatically retry the uncertain call. Inspect target state first. The failed provider connection was retired; a later explicit request may establish a fresh connection under the same provider identity, and effectful calls revalidate tool schema before dispatch.",
+                "Do not automatically retry the uncertain call. Inspect target state first; a later explicit request must revalidate the tool schema before dispatch. Connection retirement is not implied by an invalid bridge response.",
             );
         }
         if error.code == "stale_provider" {
@@ -448,7 +574,7 @@ async fn call_upstream(
     }
     match response.payload {
         Some(McpGatewayResponsePayload::ToolResult { result }) => Ok(result),
-        _ => Err(GatewayError::local(
+        _ => Err(GatewayError::uncertain(
             "invalid_provider_result",
             "provider returned an unexpected response shape",
         )),
@@ -498,6 +624,12 @@ async fn visible_provider_candidates(
                     allow_resource_links: client
                         .capabilities
                         .supports(RunnerCapabilityId::McpGatewayResourceLinks),
+                    allow_embedded_resources: client
+                        .capabilities
+                        .supports(RunnerCapabilityId::McpGatewayEmbeddedResources),
+                    include_diagnostics: client
+                        .capabilities
+                        .supports(RunnerCapabilityId::McpGatewayProviderDiagnostics),
                 });
         }
     }
@@ -560,7 +692,7 @@ async fn execute_exact(
         })?;
 
     match tokio::time::timeout(GATEWAY_WAIT_TIMEOUT, receiver).await {
-        Ok(Ok(response)) => Ok(response),
+        Ok(Ok(response)) => Ok(sanitize_bridge_error(response)),
         Ok(Err(_)) | Err(_) => {
             let dispatched = runtime
                 .runner_registry
@@ -588,7 +720,13 @@ async fn execute_exact(
 
 fn response_provider_status(
     response: McpGatewayResponse,
-) -> Result<McpGatewayProviderState, GatewayError> {
+) -> Result<
+    (
+        McpGatewayProviderState,
+        Option<McpGatewayProviderDiagnostics>,
+    ),
+    GatewayError,
+> {
     if let Some(error) = response.error {
         let stale_provider = error.code == "stale_provider";
         let code = if stale_provider {
@@ -606,8 +744,10 @@ fn response_provider_status(
         });
     }
     match response.payload {
-        Some(McpGatewayResponsePayload::ProviderStatus { state }) => Ok(state),
-        _ => Err(GatewayError::local(
+        Some(McpGatewayResponsePayload::ProviderStatus { state, diagnostics }) => {
+            Ok((state, diagnostics))
+        }
+        _ => Err(GatewayError::uncertain(
             "invalid_provider_status",
             "Runner returned an unexpected provider status response",
         )),
@@ -642,7 +782,7 @@ fn response_tools(response: McpGatewayResponse) -> Result<Vec<McpGatewayTool>, G
     }
     match response.payload {
         Some(McpGatewayResponsePayload::Tools { tools }) => Ok(tools),
-        _ => Err(GatewayError::local(
+        _ => Err(GatewayError::uncertain(
             "invalid_provider_tools",
             "provider returned an unexpected tools/list response",
         )),
@@ -675,7 +815,7 @@ fn render_gateway_result(result: Result<GatewaySuccess, GatewayError>) -> Value 
         Ok(GatewaySuccess::Metadata(value)) => gateway_success_result(value),
         Ok(GatewaySuccess::UpstreamToolResult(result)) => serde_json::to_value(result)
             .unwrap_or_else(|_| {
-                gateway_error_result(GatewayError::local(
+                gateway_error_result(GatewayError::uncertain(
                     "invalid_provider_result",
                     "provider result could not be encoded",
                 ))
@@ -716,7 +856,17 @@ fn gateway_error_result(mut error: GatewayError) -> Value {
     }
     // Some hosts expose only content text. Keep recovery canonical in the
     // structured result while projecting the same instruction into its fallback.
-    let fallback = if error.code == "provider_busy"
+    if error.dispatch_state == Some(McpGatewayDispatchState::OutcomeUnknown) {
+        error.recovery = Some(
+            "Do not automatically retry. Inspect target state first; the prior outcome is unknown.",
+        );
+    }
+    let fallback = if error.dispatch_state == Some(McpGatewayDispatchState::OutcomeUnknown) {
+        Some(format!(
+            "outcome_unknown: Do not automatically retry. Inspect target state first. {}",
+            error.message
+        ))
+    } else if error.code == "provider_busy"
         && error.dispatch_state == Some(McpGatewayDispatchState::NotStarted)
     {
         error
@@ -780,11 +930,13 @@ mod tests {
                     .unwrap()
                     .contains("original arguments and any idempotency key"));
             } else {
-                assert!(result["structuredContent"].get("recovery").is_none());
-                assert!(!result["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("retry"));
+                let recovery = result["structuredContent"]["recovery"].as_str().unwrap();
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert!(recovery.contains("Do not automatically retry"));
+                assert!(recovery.contains("Inspect target state"));
+                assert!(text.starts_with("outcome_unknown: Do not automatically retry."));
+                assert!(!recovery.contains("Wait briefly"));
+                assert!(!text.contains("original arguments and any idempotency key"));
             }
         }
     }
@@ -826,10 +978,13 @@ mod tests {
         );
         assert_eq!(
             rendered["structuredContent"]["recovery"],
-            "Describe the provider tool again before retrying."
+            "Do not automatically retry. Inspect target state first; the prior outcome is unknown."
         );
         let fallback = rendered["content"][0]["text"].as_str().unwrap();
         assert!(fallback.len() <= GATEWAY_ERROR_FALLBACK_BYTES);
+        assert!(fallback.starts_with(
+            "outcome_unknown: Do not automatically retry. Inspect target state first."
+        ));
         assert!(!fallback.contains("provider_schema_changed"));
         assert!(!fallback.contains("Describe the provider tool"));
     }
@@ -888,6 +1043,194 @@ mod tests {
     }
 
     #[test]
+    fn bridge_errors_never_project_untrusted_diagnostic_text() {
+        for state in [
+            McpGatewayDispatchState::NotStarted,
+            McpGatewayDispatchState::OutcomeUnknown,
+            McpGatewayDispatchState::Completed,
+        ] {
+            let raw = McpGatewayResponse::error(
+                state,
+                "synthetic_canary_code",
+                "synthetic_canary_message",
+            );
+            let clean = sanitize_bridge_error(raw);
+            assert_eq!(clean.dispatch_state, state);
+            let error = clean.error.unwrap();
+            assert_eq!(error.code, "unknown");
+            let public = gateway_error_result(GatewayError {
+                code: error.code,
+                message: error.message,
+                recovery: None,
+                dispatch_state: Some(state),
+            });
+            assert!(!public.to_string().contains("synthetic_canary"));
+        }
+        let clean = sanitize_bridge_error(McpGatewayResponse::error(
+            McpGatewayDispatchState::NotStarted,
+            "provider_busy",
+            "synthetic_canary",
+        ));
+        assert_eq!(clean.error.unwrap().code, "provider_busy");
+        let business = McpGatewayResponse::success(McpGatewayResponsePayload::ToolResult {
+            result: McpGatewayToolResult {
+                content: vec![McpGatewayContent::Text {
+                    text: "authorized business content".into(),
+                }],
+                structured_content: None,
+                is_error: true,
+            },
+        });
+        assert_eq!(
+            serde_json::to_value(sanitize_bridge_error(business.clone())).unwrap(),
+            serde_json::to_value(business).unwrap()
+        );
+    }
+
+    #[test]
+    fn provider_diagnostics_keep_current_and_historical_generations_distinct() {
+        use webcodex_core::mcp_gateway::McpGatewayProviderPhase as Phase;
+        let mut diagnostic = McpGatewayProviderDiagnostics {
+            phase: Phase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            connection_generation: Some(2),
+            last_successful_call_unix_ms: Some(123),
+            last_successful_call_generation: Some(1),
+            failure_stage: Some("tools_call".into()),
+            error_code: Some("provider_business_error".into()),
+            ..Default::default()
+        };
+        let current = model_provider_diagnostics(diagnostic.clone());
+        assert_eq!(current["connection_generation"], 2);
+        assert_eq!(current["last_successful_call_generation"], 1);
+        assert_eq!(current["error_code"], "provider_business_error");
+        diagnostic.connection_generation = None;
+        diagnostic.tools_discovered = false;
+        let legacy = model_provider_diagnostics(diagnostic);
+        assert_eq!(legacy["phase"], "initialized");
+        assert!(legacy.get("last_successful_call_unix_ms").is_none());
+        assert!(legacy.get("last_successful_call_generation").is_none());
+    }
+
+    #[test]
+    fn negotiated_diagnostic_version_survives_validation_and_projection() {
+        use McpGatewayProviderPhase as Phase;
+        use McpGatewayProviderState as State;
+        let request = McpGatewayRequest::ProviderStatus {
+            provider_id: "fake".into(),
+            provider_instance_id: "synthetic".into(),
+            include_diagnostics: true,
+        };
+        let mut diagnostic = McpGatewayProviderDiagnostics {
+            phase: Phase::Ready,
+            process_alive: true,
+            transport_connected: true,
+            protocol_initialized: true,
+            tools_discovered: true,
+            connection_generation: Some(1),
+            last_successful_call_generation: Some(1),
+            last_successful_call_unix_ms: Some(123),
+            ..Default::default()
+        };
+        let response = |state, diagnostic: &McpGatewayProviderDiagnostics| {
+            McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                state,
+                diagnostics: Some(diagnostic.clone()),
+            })
+        };
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            diagnostic.negotiated_protocol_version = Some(version.into());
+            let accepted = response(State::Healthy, &diagnostic);
+            validate_response_for_request(&request, &accepted).unwrap();
+            let (state, diagnostics) = response_provider_status(accepted).unwrap();
+            assert_eq!(state, State::Healthy);
+            let public = model_provider_diagnostics(diagnostics.unwrap());
+            assert_eq!(public["phase"], "ready");
+            assert_eq!(public["negotiated_protocol_version"], version);
+        }
+        for version in ["9999-11-11", "---", "2026-07-28"] {
+            diagnostic.negotiated_protocol_version = Some(version.into());
+            assert!(validate_response_for_request(
+                &request,
+                &response(State::Healthy, &diagnostic)
+            )
+            .is_err());
+            let mut listing = diagnostic.clone();
+            listing.phase = Phase::Listing;
+            listing.tools_discovered = false;
+            assert!(
+                validate_response_for_request(&request, &response(State::Busy, &listing)).is_err()
+            );
+            let mut retired = diagnostic.clone();
+            retired.phase = Phase::Retired;
+            retired.process_alive = false;
+            retired.transport_connected = false;
+            retired.protocol_initialized = false;
+            retired.tools_discovered = false;
+            assert!(validate_response_for_request(
+                &request,
+                &response(State::ConnectionRetired, &retired)
+            )
+            .is_err());
+        }
+        // Preserve the old bounded wire contract and filter unknown legacy values.
+        diagnostic.connection_generation = None;
+        diagnostic.last_successful_call_generation = None;
+        diagnostic.negotiated_protocol_version = Some("9999-11-11".into());
+        let legacy = response(State::Healthy, &diagnostic);
+        validate_response_for_request(&request, &legacy).unwrap();
+        let (_, diagnostics) = response_provider_status(legacy).unwrap();
+        let public = model_provider_diagnostics(diagnostics.unwrap());
+        assert!(public.get("negotiated_protocol_version").is_none());
+        assert!(public.get("last_successful_call_unix_ms").is_none());
+    }
+
+    #[test]
+    fn provider_model_diagnostics_do_not_reflect_untrusted_identifiers() {
+        let diagnostic = McpGatewayProviderDiagnostics {
+            negotiated_protocol_version: Some("9999-11-11".to_string()),
+            failure_stage: Some("synthetic_secret_stage".to_string()),
+            error_code: Some("synthetic_secret_code".to_string()),
+            stderr_tail: Some("synthetic unknown-format canary".to_string()),
+            ..Default::default()
+        };
+        let public = model_provider_diagnostics(diagnostic);
+        let text = public.to_string();
+        assert!(!text.contains("synthetic"));
+        assert!(public.get("stderr_tail").is_none());
+        assert_eq!(public["failure_stage"], "unknown");
+        assert_eq!(public["error_code"], "unknown");
+        assert!(public.get("negotiated_protocol_version").is_none());
+    }
+
+    #[test]
+    fn wrong_response_and_unknown_fallback_never_say_not_started() {
+        let response =
+            McpGatewayResponse::success(McpGatewayResponsePayload::Tools { tools: vec![] });
+        let error = response_provider_status(response).unwrap_err();
+        assert_eq!(
+            error.dispatch_state,
+            Some(McpGatewayDispatchState::OutcomeUnknown)
+        );
+        let output = gateway_error_result(error);
+        assert_eq!(
+            output["structuredContent"]["dispatchState"],
+            "outcome_unknown"
+        );
+        assert!(output["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Do not automatically retry"));
+        assert!(output["structuredContent"]["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("Inspect target state"));
+    }
+
+    #[test]
     fn fixed_tool_catalog_contract_has_no_runtime_identity_or_revision() {
         let spec = tool_spec();
         let encoded = serde_json::to_string(&spec).unwrap();
@@ -914,6 +1257,8 @@ mod tests {
             provider_instance_id: instance_id.to_string(),
             name: "Server".to_string(),
             allow_resource_links: false,
+            allow_embedded_resources: false,
+            include_diagnostics: false,
         };
         let candidates = BTreeMap::from([
             (
@@ -965,6 +1310,57 @@ mod tests {
         let mut bootstrap = crate::auth::AuthContext::new(crate::auth::AuthKind::Bootstrap);
         bootstrap.is_bootstrap = true;
         assert!(authorized(Some(&bootstrap)));
+    }
+
+    #[tokio::test]
+    async fn e05_shared_schema_observation_is_not_a_scope_grant() {
+        use crate::auth::{AuthContext, AuthKind};
+        let runtime = ToolRuntime::new_for_tests();
+        runtime.mcp_gateway.remember(
+            ObservationKey {
+                client_id: "runner".into(),
+                provider_id: "provider".into(),
+                provider_instance_id: "instance".into(),
+                tool_name: "echo".into(),
+            },
+            McpGatewaySchemaObservation {
+                input_schema: json!({"type":"object"}),
+                output_schema: None,
+                annotations: None,
+            },
+        );
+        let mut project = AuthContext::new(AuthKind::OAuth2Token);
+        project.project_grant_id = Some("fixture-grant".into());
+        project.token_kind = Some("oauth2_project".into());
+        project.scopes = crate::auth::PROJECT_SHARE_OAUTH_SCOPES
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let mut transport = AuthContext::new(AuthKind::AgentToken);
+        transport.scopes = crate::auth::AGENT_SCOPES
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let mut revoked = AuthContext::new(AuthKind::OAuth2Token);
+        revoked.scopes = vec![SCOPE_MCP_LOCAL.into()];
+        assert!(authorized(Some(&revoked)));
+        revoked.scopes.clear();
+        for auth in [None, Some(&project), Some(&transport), Some(&revoked)] {
+            for args in [
+                json!({"action":"list"}),
+                json!({"action":"status","server":"provider"}),
+                json!({"action":"describe","server":"provider","tool":"echo"}),
+                json!({"action":"call","server":"provider","tool":"echo","arguments":{}}),
+            ] {
+                let result = call(&runtime, args, auth).await;
+                assert_eq!(result["isError"], true);
+                assert_eq!(
+                    result["structuredContent"]["error"]["code"],
+                    "insufficient_scope"
+                );
+                assert_eq!(result["structuredContent"]["dispatchState"], "not_started");
+            }
+        }
     }
 
     #[test]

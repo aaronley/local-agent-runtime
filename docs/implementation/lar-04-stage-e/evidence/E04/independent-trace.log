@@ -1,0 +1,232 @@
+
+running 41 tests
+test tool_request_trace::tests::agent_continuation_app_lifecycle_never_captures_host_binding_or_resume_secrets ... FAILED
+test tool_request_trace::tests::cancelled_and_timed_out_trace_scopes_never_claim_handler_finish ... FAILED
+test tool_request_trace::tests::completed_drop_records_distinct_handler_finish ... FAILED
+test tool_request_trace::tests::completion_timing_preserves_subsecond_monotonic_precision ... ok
+test tool_request_trace::tests::continuation_timing_ids_are_bounded_and_exclude_payloads ... ok
+test tool_request_trace::tests::estimate_json_bytes_is_none_when_trace_disabled ... ok
+test tool_request_trace::tests::full_mode_accounting_rebuilds_when_same_root_config_changes ... FAILED
+test tool_request_trace::tests::full_mode_accounting_rebuilds_when_trace_root_changes ... FAILED
+test tool_request_trace::tests::full_mode_accounting_tracks_writes_without_rescanning_hot_path ... FAILED
+test tool_request_trace::tests::full_mode_active_trace_is_not_evicted_for_its_own_write ... FAILED
+test tool_request_trace::tests::full_mode_budget_eviction_updates_cached_total_without_rescan ... FAILED
+test tool_request_trace::tests::full_mode_cached_trace_losing_owner_marker_is_never_evicted ... FAILED
+test tool_request_trace::tests::full_mode_capture_does_not_wait_for_trace_io_lock ... FAILED
+test tool_request_trace::tests::full_mode_disk_failure_is_fail_open ... FAILED
+test tool_request_trace::tests::full_mode_due_maintenance_reconciles_external_owned_drift ... FAILED
+test tool_request_trace::tests::full_mode_fresh_accounting_rebuild_counts_existing_owned_trace ... FAILED
+test tool_request_trace::tests::full_mode_invalidated_accounting_rebuilds_on_next_write ... FAILED
+test tool_request_trace::tests::full_mode_lifecycle_persists_only_hashed_client_window_metadata ... FAILED
+test tool_request_trace::tests::full_mode_omits_payload_that_cannot_fit_disk_budget ... FAILED
+test tool_request_trace::tests::full_mode_persists_complete_compressed_payload ... FAILED
+test tool_request_trace::tests::full_mode_pruning_never_deletes_unowned_sibling_directories ... FAILED
+test tool_request_trace::tests::full_mode_retention_prunes_owned_non_active_cached_trace ... FAILED
+test tool_request_trace::tests::full_mode_trace_reader_lists_then_reads_verified_payload_without_native_paths ... FAILED
+test tool_request_trace::tests::full_mode_trace_reader_rejects_unsafe_refs_and_never_returns_oversize_payload ... FAILED
+test tool_request_trace::tests::incomplete_drop_is_safe_when_disabled ... ok
+test tool_request_trace::tests::job_terminal_app_tools_suppress_full_payload_capture ... ok
+test tool_request_trace::tests::job_trace_correlation_requires_request_and_job_to_agree ... ok
+test tool_request_trace::tests::jsonrpc_id_safe_never_echoes_raw_string ... ok
+test tool_request_trace::tests::jsonrpc_id_safe_streaming_digest_matches_buffered_json ... ok
+test tool_request_trace::tests::lazy_payload_capture_only_materializes_unsuppressed_full_payloads ... FAILED
+test tool_request_trace::tests::mcp_gateway_full_trace_does_not_serialize_runner_result ... FAILED
+test tool_request_trace::tests::mcp_gateway_runner_result_trace_never_persists_mixed_or_diagnostic_bodies ... ok
+test tool_request_trace::tests::metadata_mode_never_creates_raw_payload_store ... FAILED
+test tool_request_trace::tests::metadata_runner_queue_stages_keep_exact_correlation_without_payloads ... FAILED
+test tool_request_trace::tests::read_tool_trace_lifecycle_never_recursively_captures_payloads ... FAILED
+test tool_request_trace::tests::runner_cancellation::registry_cancellation_paths_record_terminal_state_and_finalize_exact_trace ... FAILED
+test tool_request_trace::tests::runner_cancellation::runner_disconnect_returns_failure_and_finishes_the_original_handler_trace ... FAILED
+test tool_request_trace::tests::runner_correlation_survives_original_dispatch_scope ... FAILED
+test tool_request_trace::tests::runner_payload_serialization_is_full_trace_only ... FAILED
+test tool_request_trace::tests::ssh_resource_runner_result_trace_never_persists_result_bodies ... ok
+test tool_request_trace::tests::window_correlation_without_tracing_does_not_retain_runner_requests ... ok
+
+failures:
+
+---- tool_request_trace::tests::agent_continuation_app_lifecycle_never_captures_host_binding_or_resume_secrets stdout ----
+
+thread 'tool_request_trace::tests::agent_continuation_app_lifecycle_never_captures_host_binding_or_resume_secrets' (6584) panicked at src\tool_request_trace\tests.rs:488:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpvsq0Vb", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tool_request_trace::tests::cancelled_and_timed_out_trace_scopes_never_claim_handler_finish stdout ----
+
+thread 'tool_request_trace::tests::cancelled_and_timed_out_trace_scopes_never_claim_handler_finish' (10816) panicked at src\tool_request_trace\tests.rs:1430:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpi73HXl", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::completed_drop_records_distinct_handler_finish stdout ----
+
+thread 'tool_request_trace::tests::completed_drop_records_distinct_handler_finish' (95648) panicked at src\tool_request_trace\tests.rs:1410:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpgUmhwP", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_accounting_rebuilds_when_same_root_config_changes stdout ----
+
+thread 'tool_request_trace::tests::full_mode_accounting_rebuilds_when_same_root_config_changes' (27620) panicked at src\tool_request_trace\tests.rs:694:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmp4xmHMS", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_accounting_rebuilds_when_trace_root_changes stdout ----
+
+thread 'tool_request_trace::tests::full_mode_accounting_rebuilds_when_trace_root_changes' (27056) panicked at src\tool_request_trace\tests.rs:664:42:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmp0vAPYR", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_accounting_tracks_writes_without_rescanning_hot_path stdout ----
+
+thread 'tool_request_trace::tests::full_mode_accounting_tracks_writes_without_rescanning_hot_path' (75284) panicked at src\tool_request_trace\tests.rs:631:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpfTSGC2", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_active_trace_is_not_evicted_for_its_own_write stdout ----
+
+thread 'tool_request_trace::tests::full_mode_active_trace_is_not_evicted_for_its_own_write' (90820) panicked at src\tool_request_trace\tests.rs:814:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpZaHr32", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_budget_eviction_updates_cached_total_without_rescan stdout ----
+
+thread 'tool_request_trace::tests::full_mode_budget_eviction_updates_cached_total_without_rescan' (48584) panicked at src\tool_request_trace\tests.rs:776:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmp3jAf4Z", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_cached_trace_losing_owner_marker_is_never_evicted stdout ----
+
+thread 'tool_request_trace::tests::full_mode_cached_trace_losing_owner_marker_is_never_evicted' (51812) panicked at src\tool_request_trace\tests.rs:838:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpSbh9n4", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_capture_does_not_wait_for_trace_io_lock stdout ----
+
+thread 'tool_request_trace::tests::full_mode_capture_does_not_wait_for_trace_io_lock' (42848) panicked at src\tool_request_trace\tests.rs:544:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpB36EMr", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_disk_failure_is_fail_open stdout ----
+
+thread 'tool_request_trace::tests::full_mode_disk_failure_is_fail_open' (55088) panicked at src\tool_request_trace\tests.rs:584:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpJmFZNL", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_due_maintenance_reconciles_external_owned_drift stdout ----
+
+thread 'tool_request_trace::tests::full_mode_due_maintenance_reconciles_external_owned_drift' (83400) panicked at src\tool_request_trace\tests.rs:721:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpQ4kAcs", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_fresh_accounting_rebuild_counts_existing_owned_trace stdout ----
+
+thread 'tool_request_trace::tests::full_mode_fresh_accounting_rebuild_counts_existing_owned_trace' (22956) panicked at src\tool_request_trace\tests.rs:892:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmp82XUp1", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_invalidated_accounting_rebuilds_on_next_write stdout ----
+
+thread 'tool_request_trace::tests::full_mode_invalidated_accounting_rebuilds_on_next_write' (80740) panicked at src\tool_request_trace\tests.rs:751:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpBDav4E", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_lifecycle_persists_only_hashed_client_window_metadata stdout ----
+
+thread 'tool_request_trace::tests::full_mode_lifecycle_persists_only_hashed_client_window_metadata' (76224) panicked at src\tool_request_trace\tests.rs:286:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpZyMzEE", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_omits_payload_that_cannot_fit_disk_budget stdout ----
+
+thread 'tool_request_trace::tests::full_mode_omits_payload_that_cannot_fit_disk_budget' (78940) panicked at src\tool_request_trace\tests.rs:608:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpQ7G8XU", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_persists_complete_compressed_payload stdout ----
+
+thread 'tool_request_trace::tests::full_mode_persists_complete_compressed_payload' (20808) panicked at src\tool_request_trace\tests.rs:350:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpW0tC1j", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_pruning_never_deletes_unowned_sibling_directories stdout ----
+
+thread 'tool_request_trace::tests::full_mode_pruning_never_deletes_unowned_sibling_directories' (68840) panicked at src\tool_request_trace\tests.rs:918:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpSjxUTs", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_retention_prunes_owned_non_active_cached_trace stdout ----
+
+thread 'tool_request_trace::tests::full_mode_retention_prunes_owned_non_active_cached_trace' (99232) panicked at src\tool_request_trace\tests.rs:868:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpZXTKEr", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_trace_reader_lists_then_reads_verified_payload_without_native_paths stdout ----
+
+thread 'tool_request_trace::tests::full_mode_trace_reader_lists_then_reads_verified_payload_without_native_paths' (28076) panicked at src\tool_request_trace\tests.rs:384:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpVEyoQm", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::full_mode_trace_reader_rejects_unsafe_refs_and_never_returns_oversize_payload stdout ----
+
+thread 'tool_request_trace::tests::full_mode_trace_reader_rejects_unsafe_refs_and_never_returns_oversize_payload' (76384) panicked at src\tool_request_trace\tests.rs:423:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpRtW8Ap", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::lazy_payload_capture_only_materializes_unsuppressed_full_payloads stdout ----
+
+thread 'tool_request_trace::tests::lazy_payload_capture_only_materializes_unsuppressed_full_payloads' (60440) panicked at src\tool_request_trace\tests.rs:198:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpAF4OKp", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::mcp_gateway_full_trace_does_not_serialize_runner_result stdout ----
+
+thread 'tool_request_trace::tests::mcp_gateway_full_trace_does_not_serialize_runner_result' (95856) panicked at src\tool_request_trace\tests.rs:1147:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmp4nQXpF", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::metadata_mode_never_creates_raw_payload_store stdout ----
+
+thread 'tool_request_trace::tests::metadata_mode_never_creates_raw_payload_store' (57288) panicked at src\tool_request_trace\tests.rs:178:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpvEeDKx", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::metadata_runner_queue_stages_keep_exact_correlation_without_payloads stdout ----
+
+thread 'tool_request_trace::tests::metadata_runner_queue_stages_keep_exact_correlation_without_payloads' (77916) panicked at src\tool_request_trace\tests.rs:1268:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmppDTsBK", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::read_tool_trace_lifecycle_never_recursively_captures_payloads stdout ----
+
+thread 'tool_request_trace::tests::read_tool_trace_lifecycle_never_recursively_captures_payloads' (81044) panicked at src\tool_request_trace\tests.rs:455:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpvg3FUy", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::runner_cancellation::registry_cancellation_paths_record_terminal_state_and_finalize_exact_trace stdout ----
+
+thread 'tool_request_trace::tests::runner_cancellation::registry_cancellation_paths_record_terminal_state_and_finalize_exact_trace' (4580) panicked at src\tool_request_trace\tests\runner_cancellation.rs:7:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpm9WVu5", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::runner_cancellation::runner_disconnect_returns_failure_and_finishes_the_original_handler_trace stdout ----
+
+thread 'tool_request_trace::tests::runner_cancellation::runner_disconnect_returns_failure_and_finishes_the_original_handler_trace' (72256) panicked at src\tool_request_trace\tests\runner_cancellation.rs:132:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpcr5dZa", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::runner_correlation_survives_original_dispatch_scope stdout ----
+
+thread 'tool_request_trace::tests::runner_correlation_survives_original_dispatch_scope' (11792) panicked at src\tool_request_trace\tests.rs:1207:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpnGIiXZ", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+---- tool_request_trace::tests::runner_payload_serialization_is_full_trace_only stdout ----
+
+thread 'tool_request_trace::tests::runner_payload_serialization_is_full_trace_only' (75296) panicked at src\tool_request_trace\tests.rs:1034:36:
+called `Result::unwrap()` on an `Err` value: Custom { kind: PermissionDenied, error: PathError { path: "C:\\Users\\123\\AppData\\Local\\Temp\\.tmpwcZhuR", err: Os { code: 5, kind: PermissionDenied, message: "鎷掔粷璁块棶銆? } } }
+
+
+failures:
+    tool_request_trace::tests::agent_continuation_app_lifecycle_never_captures_host_binding_or_resume_secrets
+    tool_request_trace::tests::cancelled_and_timed_out_trace_scopes_never_claim_handler_finish
+    tool_request_trace::tests::completed_drop_records_distinct_handler_finish
+    tool_request_trace::tests::full_mode_accounting_rebuilds_when_same_root_config_changes
+    tool_request_trace::tests::full_mode_accounting_rebuilds_when_trace_root_changes
+    tool_request_trace::tests::full_mode_accounting_tracks_writes_without_rescanning_hot_path
+    tool_request_trace::tests::full_mode_active_trace_is_not_evicted_for_its_own_write
+    tool_request_trace::tests::full_mode_budget_eviction_updates_cached_total_without_rescan
+    tool_request_trace::tests::full_mode_cached_trace_losing_owner_marker_is_never_evicted
+    tool_request_trace::tests::full_mode_capture_does_not_wait_for_trace_io_lock
+    tool_request_trace::tests::full_mode_disk_failure_is_fail_open
+    tool_request_trace::tests::full_mode_due_maintenance_reconciles_external_owned_drift
+    tool_request_trace::tests::full_mode_fresh_accounting_rebuild_counts_existing_owned_trace
+    tool_request_trace::tests::full_mode_invalidated_accounting_rebuilds_on_next_write
+    tool_request_trace::tests::full_mode_lifecycle_persists_only_hashed_client_window_metadata
+    tool_request_trace::tests::full_mode_omits_payload_that_cannot_fit_disk_budget
+    tool_request_trace::tests::full_mode_persists_complete_compressed_payload
+    tool_request_trace::tests::full_mode_pruning_never_deletes_unowned_sibling_directories
+    tool_request_trace::tests::full_mode_retention_prunes_owned_non_active_cached_trace
+    tool_request_trace::tests::full_mode_trace_reader_lists_then_reads_verified_payload_without_native_paths
+    tool_request_trace::tests::full_mode_trace_reader_rejects_unsafe_refs_and_never_returns_oversize_payload
+    tool_request_trace::tests::lazy_payload_capture_only_materializes_unsuppressed_full_payloads
+    tool_request_trace::tests::mcp_gateway_full_trace_does_not_serialize_runner_result
+    tool_request_trace::tests::metadata_mode_never_creates_raw_payload_store
+    tool_request_trace::tests::metadata_runner_queue_stages_keep_exact_correlation_without_payloads
+    tool_request_trace::tests::read_tool_trace_lifecycle_never_recursively_captures_payloads
+    tool_request_trace::tests::runner_cancellation::registry_cancellation_paths_record_terminal_state_and_finalize_exact_trace
+    tool_request_trace::tests::runner_cancellation::runner_disconnect_returns_failure_and_finishes_the_original_handler_trace
+    tool_request_trace::tests::runner_correlation_survives_original_dispatch_scope
+    tool_request_trace::tests::runner_payload_serialization_is_full_trace_only
+
+test result: FAILED. 11 passed; 30 failed; 0 ignored; 0 measured; 3843 filtered out; finished in 0.10s
+

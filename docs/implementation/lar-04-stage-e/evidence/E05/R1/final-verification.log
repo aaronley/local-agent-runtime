@@ -1,0 +1,22 @@
+HEAD=fc6d1b58966217b8bbab3f1bf059bc48aa4f14e0
+OLD_MANIFEST_SHA=81613a3339183cc9fec3ee73b2fac3d523f588724a97637a5df83c468317853b
+Prior manifest: 19 unchanged; 3 authorized updated paths:
+crates/webcodex-runner-registry/src/tests/mcp_gateway.rs
+docs/MCP.md
+docs/MCP.zh-CN.md
+LOCK=cb059bf96425c025467e1afc5741b901c9667c6fd422be60c95cab2a0fca04b4
+TRACKED=10
+crates/webcodex-runner-registry/src/dispatch_fence.rs
+crates/webcodex-runner-registry/src/polling.rs
+crates/webcodex-runner-registry/src/requests.rs
+crates/webcodex-runner-registry/src/tests/mcp_gateway.rs
+crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs
+crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs
+crates/webcodex-runner/src/webcodex_runner/mcp_gateway_tests.rs
+docs/MCP.md
+docs/MCP.zh-CN.md
+src/mcp_gateway.rs
+STAGED=0
+fmt_exit=0
+diff_exit=0
+marker evidence bytes=6080

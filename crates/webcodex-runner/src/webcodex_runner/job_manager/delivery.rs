@@ -273,7 +273,7 @@ pub(super) fn spawn_job_update_delivery_worker(
     pending_job_updates: Weak<Mutex<HashMap<String, JobUpdateDeliveryQueue>>>,
     job_update_delivery_order: Weak<Mutex<()>>,
     signal: Arc<JobUpdateDeliverySignal>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut observed_generation = signal.generation();
         loop {
@@ -382,7 +382,7 @@ pub(super) fn spawn_job_update_delivery_worker(
                 }
             }
         }
-    });
+    })
 }
 
 pub(super) fn queue_job_heartbeat_batch(
@@ -437,15 +437,15 @@ pub(super) fn spawn_job_heartbeat_worker(
     job_update_delivery_order: Weak<Mutex<()>>,
     shutting_down: Weak<AtomicBool>,
     signal: Weak<JobUpdateDeliverySignal>,
-) {
-    let _ = spawn_job_heartbeat_worker_with_interval(
+) -> std::thread::JoinHandle<()> {
+    spawn_job_heartbeat_worker_with_interval(
         jobs,
         pending_job_updates,
         job_update_delivery_order,
         shutting_down,
         signal,
         JOB_HEARTBEAT_INTERVAL,
-    );
+    )
 }
 
 pub(super) fn spawn_job_heartbeat_worker_with_interval(

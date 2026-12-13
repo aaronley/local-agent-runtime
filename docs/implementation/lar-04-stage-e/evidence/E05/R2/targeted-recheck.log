@@ -1,0 +1,58 @@
+HEAD=fc6d1b58966217b8bbab3f1bf059bc48aa4f14e0
+call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && cargo test --locked --offline --no-run -p webcodex-runner-registry -p webcodex --message-format=json
+compile_exit=0
+registry=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex_runner_registry-6a5e0948403f83ac.exe sha256=91703c0e8398eb14e6d7272120786043ac1332b18531b8fa0fa3ac5c1ccabcf4
+
+running 21 tests
+test tests::mcp_gateway::bridge_admission_rejects_missing_or_mismatched_fences_before_queue_mutation ... ok
+test tests::mcp_gateway::bridge_dequeue_rechecks_exact_provider_instance_after_inventory_change ... ok
+test tests::mcp_gateway::bridge_dequeue_rechecks_exact_runner_instance_after_replacement ... ok
+test tests::mcp_gateway::bridge_dequeue_rejects_missing_exact_target_fence ... ok
+test tests::mcp_gateway::bridge_enqueue_rechecks_owner_and_exact_runner_instance ... ok
+test tests::mcp_gateway::bridge_registration_inventory_is_bounded_and_exact ... ok
+test tests::mcp_gateway::dispatched_bridge_disconnect_is_outcome_unknown_and_not_replayed ... ok
+test tests::mcp_gateway::e05_queued_effect_revocation_does_not_block_new_owner_or_replay ... ok
+test tests::mcp_gateway::e05_queued_owner_revocation_probe ... ok
+test tests::mcp_gateway::e05_runner_and_project_grant_partitions_at_admission ... ok
+test tests::mcp_gateway::invalid_runtime_mcp_inventory_is_rejected_without_mutating_authority ... ok
+test tests::mcp_gateway::same_instance_registration_can_refresh_mcp_inventory ... ok
+test tests::mcp_gateway::typed_bridge_result_is_correlated_once ... ok
+test tests::mcp_gateway::validated_results::closed_waiter_does_not_erase_observed_result_or_prove_client_receipt ... ok
+test tests::mcp_gateway::validated_results::invalid_or_non_tool_results_never_reach_validated_observer ... ok
+test tests::mcp_gateway::validated_results::legacy_completed_tool_error_is_unknown_but_preflight_not_started_is_preserved ... ok
+test tests::mcp_gateway::validated_results::missing_or_mismatched_saved_fences_do_not_certify_observation ... ok
+test tests::mcp_gateway::validated_results::mixed_envelopes_finish_mcp_waiter_once_without_redispatch ... ok
+test tests::mcp_gateway::validated_results::not_dispatched_wrong_instance_and_late_results_do_not_observe ... ok
+test tests::mcp_gateway::validated_results::validated_tool_result_keeps_two_clients_and_shared_operation_separate ... ok
+test tests::mcp_gateway::validated_results::validated_tool_result_observes_exact_requests_before_delivery_once ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 403 filtered out; finished in 0.12s
+
+registry exit=0
+server=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-e6ad424c\target\e05-tests\debug\deps\webcodex-d5c17ec9c19ec052.exe sha256=7b32d7b82fb62501ff651215d5d2a5642c20efde48eeb0b6fa2cd20b03abbaad
+
+running 19 tests
+test mcp::tests::mcp_gateway_tool_call_params_do_not_retain_outer_meta ... ok
+test mcp::tests::tools::stateless_mcp_gateway_advertises_peer_ack_without_session_wrappers ... ok
+test mcp_gateway::tests::bridge_errors_never_project_untrusted_diagnostic_text ... ok
+test mcp_gateway::tests::e05_shared_schema_observation_is_not_a_scope_grant ... ok
+test mcp_gateway::tests::fixed_tool_catalog_contract_has_no_runtime_identity_or_revision ... ok
+test mcp_gateway::tests::local_mcp_authority_is_explicit ... ok
+test mcp_gateway::tests::negotiated_diagnostic_version_survives_validation_and_projection ... ok
+test mcp_gateway::tests::no_arg_list_reports_routing_resolvability_not_health ... ok
+test mcp_gateway::tests::observations_are_bound_to_exact_provider_instance ... ok
+test mcp_gateway::tests::observations_are_bounded_and_internal ... ok
+test mcp_gateway::tests::provider_busy_recovery_requires_confirmed_non_dispatch ... ok
+test mcp_gateway::tests::provider_diagnostics_keep_current_and_historical_generations_distinct ... ok
+test mcp_gateway::tests::provider_model_diagnostics_do_not_reflect_untrusted_identifiers ... ok
+test mcp_gateway::tests::upstream_tool_result_keeps_host_level_error_semantics ... ok
+test mcp_gateway::tests::upstream_tool_results_are_passed_through_without_gateway_projection ... ok
+test mcp_gateway::tests::webcodex_generated_gateway_results_keep_canonical_data_only_in_structured_content ... ok
+test mcp_gateway::tests::wrong_response_and_unknown_fallback_never_say_not_started ... ok
+test tool_request_trace::tests::mcp_gateway_full_trace_does_not_serialize_runner_result ... ok
+test tool_request_trace::tests::mcp_gateway_runner_result_trace_never_persists_mixed_or_diagnostic_bodies ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 3867 filtered out; finished in 0.08s
+
+server exit=0
+fmt=0 diff=0

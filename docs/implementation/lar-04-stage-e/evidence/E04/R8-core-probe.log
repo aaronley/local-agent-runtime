@@ -1,0 +1,33 @@
+rlib_sha256=27dcb7f1b10a4664d64783a0874f8d3bf5aaa5b342bba1ad15a3b84da4672914
+source_sha256=E56F0E23ACA5219A2820B8B0A853C3A654D3026DDF371095F0DFC0FB66EF3902 docs/implementation/lar-04-stage-e/evidence/E04/R5-core-probe.rs
+rustc_exit=0
+control_zero_call_failure: REJECT
+control_old_success: ACCEPT
+spawning_current_success: REJECT
+spawned_current_success: REJECT
+initializing_current_success: REJECT
+spawning_negotiated_version: REJECT
+spawning_call_failure: REJECT
+probe_exit=0
+exe_sha256=413C089D6A5005445DFAB97D9432FC51CE5A7916F87F911D53CCF5F2EFB9E1E2
+source_sha256=6E6DD7B207D322F2C01688593C30E3D81E2BBDEF9633C3390ACD6AF693622A09 docs/implementation/lar-04-stage-e/evidence/E04/R7-core-probe.rs
+rustc_exit=0
+ready_known_control: ACCEPT
+ready_unknown_version: REJECT
+ready_nonversion_hyphens: REJECT
+busy_unknown_version: REJECT
+ready_missing_version_control: REJECT
+legacy_unknown_version: ACCEPT
+call_pagination_classification: ACCEPT
+same_generation_rediscovery: ACCEPT
+failed_initialize_after_valid_reply: ACCEPT
+failed_initialize_with_current_success: REJECT
+failed_call_after_valid_reply: ACCEPT
+retired_zero_poison: ACCEPT
+retired_zero_remote_failure: REJECT
+retired_known_old_success: ACCEPT
+failed_env_live_child: REJECT
+busy_call_without_discovery: REJECT
+probe_exit=0
+exe_sha256=007972EF006933E12404DCDEF44D3EF9BA489100C24E38B9D5C493C40E64184C
+oracle_pass=23

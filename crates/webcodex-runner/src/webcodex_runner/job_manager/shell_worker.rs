@@ -6,6 +6,16 @@ use super::lifecycle::{
 };
 use super::*;
 
+#[cfg(windows)]
+use crate::webcodex_runner::execution_io::{
+    drain_windows_worker_output_batch, drain_windows_worker_readers_until,
+    spawn_windows_worker_reader as local_worker_reader, WorkerOutputBatchEnd,
+    WINDOWS_WORKER_OUTPUT_BATCH,
+};
+
+#[cfg(not(windows))]
+use crate::webcodex_runner::execution_io::spawn_reader as local_worker_reader;
+
 // Ordinary short shell/validation steps previously checked child exit only
 // every 250 ms, adding a full poll interval to many 10–100 ms commands.
 // Prefer a brief faster window per spawned step, then return to the existing
@@ -47,6 +57,138 @@ mod fast_poll_tests {
         );
         // No additional deadline is introduced. The per-Job timeout and stop
         // checks continue before sleeping; long-running cadence is unchanged.
+    }
+}
+
+#[cfg(windows)]
+fn windows_worker_terminal_status(
+    status: (String, Option<i32>, Option<String>),
+    validation: bool,
+    tree: Result<(), String>,
+    readers: crate::webcodex_runner::execution_io::ReaderDrainOutcome,
+) -> (String, Option<i32>, Option<String>) {
+    if tree.is_ok() && readers.detached == 0 && readers.failed == 0 && !readers.output_unconfirmed {
+        return status;
+    }
+    let detail = format!(
+        "worker cleanup unconfirmed: tree={:?}, detached_readers={}, failed_readers={}, output_unconfirmed={}",
+        tree.err(),
+        readers.detached,
+        readers.failed,
+        readers.output_unconfirmed
+    );
+    // Keep the executor diagnostic even when validation uses a canonical
+    // machine-readable infrastructure code.
+    if validation {
+        eprintln!("webcodex-runner: {detail}");
+    }
+    // The process started. Do not attribute an executor failure to a
+    // project check or carry a synthetic success/stop/timeout exit code.
+    (
+        "failed".into(),
+        None,
+        Some(wait_failure_error(
+            validation,
+            &std::io::Error::other(detail),
+        )),
+    )
+}
+
+#[cfg(windows)]
+fn windows_worker_count_evidence(
+    evidence: Option<ShellJobTestCountEvidence>,
+    output_incomplete: bool,
+) -> Option<ShellJobTestCountEvidence> {
+    evidence.map(|mut value| {
+        if output_incomplete {
+            value.tests_run_count = None;
+            value.tests_passed = None;
+            value.tests_failed = None;
+            value.status =
+                webcodex_core::validation_evidence::CargoTestCountEvidenceStatus::IncompleteStream;
+        }
+        value
+    })
+}
+
+#[cfg(all(test, windows))]
+mod terminal_closeout_tests {
+    use super::*;
+    use crate::webcodex_runner::execution_io::ReaderDrainOutcome;
+
+    #[test]
+    fn r4_incomplete_output_cannot_prove_test_count() {
+        use webcodex_core::validation_evidence::CargoTestCountEvidenceStatus;
+        let complete = ShellJobTestCountEvidence {
+            tests_detected: true,
+            tests_run_count: Some(3),
+            tests_passed: Some(3),
+            tests_failed: Some(0),
+            status: CargoTestCountEvidenceStatus::CompleteSummary,
+        };
+        let preserved = windows_worker_count_evidence(Some(complete.clone()), false).unwrap();
+        assert_eq!(preserved.tests_run_count, Some(3));
+        let incomplete = windows_worker_count_evidence(Some(complete), true).unwrap();
+        assert!(incomplete.is_valid());
+        assert!(incomplete.tests_detected);
+        assert_eq!(
+            incomplete.status,
+            CargoTestCountEvidenceStatus::IncompleteStream
+        );
+        assert_eq!(incomplete.tests_run_count, None);
+        assert_eq!(incomplete.tests_passed, None);
+        assert_eq!(incomplete.tests_failed, None);
+        assert!(windows_worker_count_evidence(None, true).is_none());
+    }
+
+    #[test]
+    fn closeout_worker_terminal_and_next_step_fail_closed() {
+        for status in ["completed", "stopped", "timeout", "failed"] {
+            for validation in [false, true] {
+                for (tree_ok, detached, failed, output_unconfirmed) in [
+                    (true, 0, 0, false),
+                    (false, 0, 0, false),
+                    (true, 1, 0, false),
+                    (true, 0, 1, false),
+                    (false, 1, 1, true),
+                    (true, 0, 0, true),
+                ] {
+                    let original = (status.to_string(), Some(0), None);
+                    let next = windows_worker_terminal_status(
+                        original.clone(),
+                        validation,
+                        if tree_ok {
+                            Ok(())
+                        } else {
+                            Err("fixture".into())
+                        },
+                        ReaderDrainOutcome {
+                            detached,
+                            failed,
+                            output_unconfirmed,
+                        },
+                    );
+                    if tree_ok && detached == 0 && failed == 0 && !output_unconfirmed {
+                        assert_eq!(next, original);
+                    } else {
+                        assert_eq!(next.0, "failed");
+                        assert_eq!(next.1, None);
+                        assert!(!(next.0 == "completed"));
+                        if validation {
+                            assert!(
+                                validation_failed_step(&next.0, next.2.as_deref(), "fixture")
+                                    .is_none()
+                            );
+                        } else {
+                            assert_eq!(
+                                raw_shell_job_terminal_lifecycle(&next.0, next.1),
+                                ShellCommandExecutionState::OutcomeUnknown,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -109,7 +251,11 @@ impl JobManager {
             self.shutdown_rejection(&operation);
             return;
         }
+        #[cfg(all(test, windows))]
+        super::p1_observer::start_before(&job_id);
         let start = Instant::now();
+        #[cfg(all(test, windows))]
+        super::p1_observer::start_after(&job_id, timeout_secs.min(policy.max_timeout_secs).max(1));
         let mut command = commands.pop_front().expect("validated non-empty plan");
         let spawn = ManagedChild::spawn_background(&mut command);
         let mut child = match spawn {
@@ -194,14 +340,26 @@ impl JobManager {
             // Raw shell must therefore remain conservatively started/unknown;
             // never recycle the pre-start NotStarted evidence across this
             // spawn boundary.
-            self.update_and_send(
-                &job_id,
-                post_spawn_interruption_delta(
-                    &operation,
-                    start.elapsed().as_millis() as u64,
-                    error,
-                ),
+            let delta = post_spawn_interruption_delta(
+                &operation,
+                start.elapsed().as_millis() as u64,
+                error,
             );
+            #[cfg(windows)]
+            let delta = if validation {
+                RunnerJobDelta {
+                    error: Some(wait_failure_error(true, &std::io::Error::other(error))),
+                    validation_progress: Some(ShellJobValidationProgress {
+                        completed: 0,
+                        current_step: None,
+                        failed_step: None,
+                    }),
+                    ..delta
+                }
+            } else {
+                delta
+            };
+            self.update_and_send(&job_id, delta);
             self.start_available_queued();
             return;
         }
@@ -231,17 +389,26 @@ impl JobManager {
             let _worker_guard = worker_guard;
             let timeout_secs = timeout_secs.min(policy.max_timeout_secs).max(1);
             let mut step_index = 0;
+            #[cfg(windows)]
+            let mut output_incomplete = false;
             let mut test_count_accumulator = capture_cargo_test_count
                 .then(webcodex_core::cargo_test_count::CargoTestRunMetadataAccumulator::default);
             let (final_status, out, err, final_progress) = loop {
                 // Each validation step gets its own bounded fast-poll window.
                 // The Job-wide start instant remains the timeout authority.
                 let step_poll_started = Instant::now();
+                #[cfg(windows)]
+                const OUTPUT_CHANNEL_CAPACITY: usize = WINDOWS_WORKER_OUTPUT_BATCH;
+                #[cfg(not(windows))]
                 const OUTPUT_CHANNEL_CAPACITY: usize = 64;
                 let (tx, rx) = mpsc::sync_channel::<OutputChunk>(OUTPUT_CHANNEL_CAPACITY);
                 let mut readers = Vec::new();
+                #[cfg(windows)]
+                let missing_output_pipe = stdout.is_none() || stderr.is_none();
                 if let Some(stdout) = stdout {
-                    readers.push(spawn_reader(
+                    #[cfg(all(test, windows))]
+                    let stdout = super::p1_observer::gate_reader(&job_id, stdout);
+                    readers.push(local_worker_reader(
                         stdout,
                         tx.clone(),
                         true,
@@ -249,7 +416,9 @@ impl JobManager {
                     ));
                 }
                 if let Some(stderr) = stderr {
-                    readers.push(spawn_reader(
+                    #[cfg(all(test, windows))]
+                    let stderr = super::p1_observer::gate_reader(&job_id, stderr);
+                    readers.push(local_worker_reader(
                         stderr,
                         tx.clone(),
                         false,
@@ -258,14 +427,23 @@ impl JobManager {
                 }
                 drop(tx);
                 let step_status = loop {
-                    let mut out = String::new();
-                    let mut err = String::new();
-                    while let Ok(chunk) = rx.try_recv() {
-                        match chunk {
-                            OutputChunk::Stdout(text) => out.push_str(&text),
-                            OutputChunk::Stderr(text) => err.push_str(&text),
+                    #[cfg(windows)]
+                    let (out, err, batch_end) = drain_windows_worker_output_batch(&rx, || {
+                        stop_requested.load(Ordering::SeqCst)
+                            || start.elapsed() >= Duration::from_secs(timeout_secs)
+                    });
+                    #[cfg(not(windows))]
+                    let (out, err) = {
+                        let mut out = String::new();
+                        let mut err = String::new();
+                        while let Ok(chunk) = rx.try_recv() {
+                            match chunk {
+                                OutputChunk::Stdout(text) => out.push_str(&text),
+                                OutputChunk::Stderr(text) => err.push_str(&text),
+                            }
                         }
-                    }
+                        (out, err)
+                    };
                     if !out.is_empty() || !err.is_empty() {
                         observe_cargo_test_count_chunks(&mut test_count_accumulator, &out, &err);
                         let activity = validation
@@ -315,6 +493,7 @@ impl JobManager {
                         }
                         Ok(None) => {
                             if stop_requested.load(Ordering::SeqCst) {
+                                #[cfg(not(windows))]
                                 let _ = terminate_managed_tree(&child);
                                 break (
                                     "stopped".to_string(),
@@ -323,7 +502,10 @@ impl JobManager {
                                 );
                             }
                             if start.elapsed() >= Duration::from_secs(timeout_secs) {
+                                #[cfg(all(test, windows))]
+                                super::p1_observer::timeout_boundary(&job_id);
                                 stop_requested.store(true, Ordering::SeqCst);
+                                #[cfg(not(windows))]
                                 let _ = terminate_managed_tree(&child);
                                 break (
                                     "timeout".to_string(),
@@ -347,22 +529,92 @@ impl JobManager {
                             );
                         }
                     }
-                    std::thread::sleep(local_shell_poll_interval(step_poll_started.elapsed()));
+                    #[cfg(windows)]
+                    if batch_end == WorkerOutputBatchEnd::Limit {
+                        // Check child/stop/deadline between every bounded batch;
+                        // don't throttle a continuously active but owned pipe.
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    let sleep = local_shell_poll_interval(step_poll_started.elapsed())
+                        .min(Duration::from_secs(timeout_secs).saturating_sub(start.elapsed()));
+                    #[cfg(not(windows))]
+                    let sleep = local_shell_poll_interval(step_poll_started.elapsed());
+                    std::thread::sleep(sleep);
                 };
                 // A direct child can exit while a background descendant keeps
                 // stdout/stderr open. Give the tree a short window to exit on
                 // its own, then force-terminate whatever remains before the
                 // bounded reader join, so cleanup cannot wait forever on EOF.
+                #[cfg(all(test, windows))]
+                super::p1_observer::event(&job_id, "tree_begin");
+                #[cfg(windows)]
+                let tree = crate::webcodex_runner::execution_io::close_windows_worker_tree(
+                    &child,
+                    matches!(step_status.0.as_str(), "stopped" | "timeout"),
+                );
+                #[cfg(all(test, windows))]
+                super::p1_observer::event(&job_id, "tree_decision_reader_begin");
+                #[cfg(not(windows))]
                 cleanup_managed_tree(&child);
-                let mut out = String::new();
-                let mut err = String::new();
-                drain_and_join_reader_threads_until(
+                #[cfg(windows)]
+                let (out, err) = (String::new(), String::new());
+                #[cfg(windows)]
+                let mut readers = drain_windows_worker_readers_until(
+                    readers,
+                    &rx,
+                    Instant::now() + Duration::from_secs(1),
+                    |out, err| {
+                        observe_cargo_test_count_chunks(&mut test_count_accumulator, &out, &err);
+                        manager.update_and_send(
+                            &job_id,
+                            RunnerJobDelta {
+                                status: "running".to_string(),
+                                stdout_chunk: (!out.is_empty()).then_some(out),
+                                stderr_chunk: (!err.is_empty()).then_some(err),
+                                ..Default::default()
+                            },
+                        );
+                    },
+                );
+                #[cfg(not(windows))]
+                let (mut out, mut err) = (String::new(), String::new());
+                #[cfg(not(windows))]
+                let readers = crate::webcodex_runner::execution_io::drain_reader_outcome_until(
                     readers,
                     &rx,
                     &mut out,
                     &mut err,
                     Instant::now() + Duration::from_secs(1),
                 );
+                #[cfg(windows)]
+                {
+                    // Both output pipes are required by the prepared command.
+                    // Absence is not EOF and cannot confirm complete output.
+                    readers.output_unconfirmed |= missing_output_pipe;
+                    #[cfg(test)]
+                    {
+                        super::p1_observer::event(&job_id, "reader_decision");
+                        super::p1_observer::cleanup(
+                            &job_id,
+                            tree.is_ok(),
+                            readers.detached,
+                            readers.failed,
+                            readers.output_unconfirmed,
+                            &child,
+                        );
+                        if super::p1_observer::inject_reader_unknown(&job_id) {
+                            readers.output_unconfirmed = true;
+                        }
+                    }
+                    output_incomplete |=
+                        readers.output_unconfirmed || readers.detached != 0 || readers.failed != 0;
+                }
+                #[cfg(windows)]
+                let step_status =
+                    windows_worker_terminal_status(step_status, validation, tree, readers);
+                #[cfg(not(windows))]
+                let _ = readers;
                 observe_cargo_test_count_chunks(&mut test_count_accumulator, &out, &err);
                 if step_status.0 == "completed" && step_index + 1 < step_count {
                     step_index += 1;
@@ -402,6 +654,26 @@ impl JobManager {
                                 }),
                             );
                         }
+                    }
+                    // Cleanup consumed part of the original Job budget. Do
+                    // not dispatch a new validation step after that deadline.
+                    #[cfg(windows)]
+                    if start.elapsed() >= Duration::from_secs(timeout_secs) {
+                        stop_requested.store(true, Ordering::SeqCst);
+                        break (
+                            (
+                                "timeout".to_string(),
+                                Some(-1),
+                                Some(format!("job timed out after {} seconds", timeout_secs)),
+                            ),
+                            out,
+                            err,
+                            validation.then_some(ShellJobValidationProgress {
+                                completed: step_index,
+                                current_step: None,
+                                failed_step: None,
+                            }),
+                        );
                     }
                     let mut next_command = commands
                         .pop_front()
@@ -444,12 +716,27 @@ impl JobManager {
                     };
                     if reject_for_shutdown {
                         let _ = terminate_managed_tree(&next);
-                        break (
+                        // This later step was already spawned; never claim
+                        // a confirmed stop across an unobserved exit/EOF.
+                        #[cfg(windows)]
+                        let status = windows_worker_terminal_status(
                             (
                                 "stopped".to_string(),
                                 Some(-1),
                                 Some("job stopped by request".to_string()),
                             ),
+                            validation,
+                            Err("next step spawned before shutdown fence".into()),
+                            Default::default(),
+                        );
+                        #[cfg(not(windows))]
+                        let status = (
+                            "stopped".to_string(),
+                            Some(-1),
+                            Some("job stopped by request".to_string()),
+                        );
+                        break (
+                            status,
                             out,
                             err,
                             validation.then_some(ShellJobValidationProgress {
@@ -504,6 +791,9 @@ impl JobManager {
                 .as_ref()
                 .map(|report| report.evidence(&final_status.0, final_status.1))
                 .or_else(|| finish_cargo_test_count_evidence(test_count_accumulator));
+            #[cfg(windows)]
+            let test_count_evidence =
+                windows_worker_count_evidence(test_count_evidence, output_incomplete);
             // Aggregate evidence is durable; raw report and private directory are
             // cleaned before terminal delivery, including failure/timeout/stop.
             drop(node_report);

@@ -1,0 +1,89 @@
+Initial cargo metadata --locked --offline --format-version 1 exit=101; uncached jiff-static v1.1.0; no network; switched to locked Cargo test artifacts and local SDK.
+locked rmcp=3.12.1
+\model.rs line=204
+    /// From [`Self::NO_INITIALIZE`] onward the lifecycle moved into per-request
+    /// `_meta`, so there is no handshake left to answer. A server replying to
+    /// `initialize` can therefore never name [`Self::LATEST`] once `LATEST`
+    /// reaches that revision — it has to name this one instead.
+    ///
+    /// Use this, not `LATEST`, whenever the subject is the handshake itself:
+    /// the version a server can echo from `initialize`, or the version a test
+    /// needs in order to exercise session-based behavior.
+    ///
+    /// ```
+    /// # use rmcp::model::ProtocolVersion;
+    /// assert!(ProtocolVersion::LATEST_WITH_INITIALIZE.has_initialize());
+    /// assert!(!ProtocolVersion::LATEST.has_initialize());
+    /// ```
+    pub const LATEST_WITH_INITIALIZE: Self = Self::V_2025_11_25;
+
+    /// All protocol versions known to this SDK, oldest first.
+    pub const KNOWN_VERSIONS: &[Self] = &[
+        Self::V_2024_11_05,
+        Self::V_2025_03_26,
+        Self::V_2025_06_18,
+        Self::V_2025_11_25,
+        Self::V_2026_07_28,
+    ];
+
+    /// Returns the string representation of this protocol version.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this revision negotiates its lifecycle over the `initialize`
+    /// handshake.
+    ///
+    /// `false` from [`Self::NO_INITIALIZE`] onward, where SEP-2567 moved the
+    /// lifecycle into per-request `_meta`. Unknown versions are compared
+    /// lexically, which orders correctly because every revision is dated
+    /// `YYYY-MM-DD`.
+    ///
+    /// ```
+\model.rs line=230
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this revision negotiates its lifecycle over the `initialize`
+    /// handshake.
+    ///
+    /// `false` from [`Self::NO_INITIALIZE`] onward, where SEP-2567 moved the
+    /// lifecycle into per-request `_meta`. Unknown versions are compared
+    /// lexically, which orders correctly because every revision is dated
+    /// `YYYY-MM-DD`.
+    ///
+    /// ```
+    /// # use rmcp::model::ProtocolVersion;
+    /// assert!(ProtocolVersion::V_2025_11_25.has_initialize());
+    /// assert!(!ProtocolVersion::V_2026_07_28.has_initialize());
+    /// ```
+    pub fn has_initialize(&self) -> bool {
+        self.as_str() < Self::NO_INITIALIZE.as_str()
+    }
+
+    /// The known versions up to and including `max`, oldest first.
+    ///
+    /// Servers that implement every revision up to some ceiling can return
+    /// this from `supported_protocol_versions` instead of filtering
+    /// [`Self::KNOWN_VERSIONS`] by hand. `max` itself need not be a known
+    /// version; the result is empty when it predates all of them.
+    ///
+    /// The result borrows from [`Self::KNOWN_VERSIONS`], so call it directly
+    /// in the method body — it needs no `static` and no `LazyLock`:
+    ///
+    /// ```rust,ignore
+    /// const MAX_SUPPORTED: ProtocolVersion = ProtocolVersion::V_2025_11_25;
+    ///
+    /// fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+    ///     Cow::Borrowed(ProtocolVersion::known_up_to(&MAX_SUPPORTED))
+    /// }
+    /// ```
+    ///
+cargo no-run exit=0
+core_rlib=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\libwebcodex_core-150879aa5fc6627e.rlib sha256=27dcb7f1b10a4664d64783a0874f8d3bf5aaa5b342bba1ad15a3b84da4672914
+server=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\webcodex-84e88ed894cd47d8.exe sha256=cf7d812895d23e465129fdae45a5cb3dfd56501689893f4bb3b733a138de2bc2
+registry=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\webcodex_runner_registry-ad7278107fb2c522.exe sha256=3a120f5d99a3d0014a423dba3a9e3c34db0d6499045a1ae8c106cd3227b1f806
+core=E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\webcodex_core-9107688c8493cc7c.exe sha256=6792e1b32201d0d662ab26ac34e2356b96e9f3b40b340edadc4746a823ad9bfa
+fmt=0
+diff_check=0

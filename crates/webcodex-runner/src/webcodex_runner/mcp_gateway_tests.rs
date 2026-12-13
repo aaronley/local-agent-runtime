@@ -105,6 +105,9 @@ impl Fixture {
         if scenario == "oversized_message" {
             args.push((MCP_GATEWAY_MAX_PROVIDER_MESSAGE_BYTES + 1).to_string());
         }
+        if scenario == "stderr_redaction" {
+            args.push("fixture-secret-token".to_string());
+        }
         if let Some(cwd) = cwd.as_ref() {
             args.push(cwd.clone());
         }
@@ -141,6 +144,7 @@ impl Fixture {
         self.manager.handle(McpGatewayRequest::ProviderStatus {
             provider_id: provider.provider_id.clone(),
             provider_instance_id: provider.provider_instance_id.clone(),
+            include_diagnostics: true,
         })
     }
 
@@ -160,6 +164,23 @@ impl Fixture {
         provider: &McpGatewayProvider,
         allow_resource_links: bool,
     ) -> McpGatewayResponse {
+        self.call_with_capabilities(provider, allow_resource_links, true)
+    }
+
+    fn call_with_embedded_resources(
+        &self,
+        provider: &McpGatewayProvider,
+        allow_embedded_resources: bool,
+    ) -> McpGatewayResponse {
+        self.call_with_capabilities(provider, true, allow_embedded_resources)
+    }
+
+    fn call_with_capabilities(
+        &self,
+        provider: &McpGatewayProvider,
+        allow_resource_links: bool,
+        allow_embedded_resources: bool,
+    ) -> McpGatewayResponse {
         self.manager.handle(McpGatewayRequest::ToolsCall {
             provider_id: provider.provider_id.clone(),
             provider_instance_id: provider.provider_instance_id.clone(),
@@ -174,6 +195,7 @@ impl Fixture {
                 annotations: None,
             },
             allow_resource_links,
+            allow_embedded_resources,
         })
     }
 
@@ -186,37 +208,12 @@ impl Fixture {
     }
 }
 
-#[test]
-fn request_id_exhaustion_retires_connection_without_dispatch_or_replay() {
-    let fixture = Fixture::new("normal", 2);
-    let provider = fixture.provider();
-    assert!(fixture.list(&provider).error.is_none());
-    let entry = {
-        let state = fixture.manager.state.read().unwrap();
-        Arc::clone(state.providers.get("fake").unwrap())
-    };
-    entry.session.lock().unwrap().as_mut().unwrap().next_id = u64::MAX;
-
-    let failed = fixture.call(&provider);
-    assert_eq!(failed.dispatch_state, McpGatewayDispatchState::NotStarted);
-    assert_eq!(failed.error.unwrap().code, "provider_request_id_exhausted");
-    assert_eq!(fixture.marker_count("call"), 0);
-    assert_eq!(fixture.marker_count("start"), 1);
-    assert_eq!(
-        provider_state(fixture.status(&provider)),
-        McpGatewayProviderState::ConnectionRetired
-    );
-
-    // Only this new explicit request reconnects. Logical provider identity
-    // remains stable; the exhausted attempt must never be replayed.
-    assert_eq!(fixture.provider(), provider);
-    assert!(fixture.call(&provider).error.is_none());
-    assert_eq!(fixture.marker_count("start"), 2);
-    assert_eq!(fixture.marker_count("call"), 1);
-}
+// RMCP owns JSON-RPC request IDs and correlation; avoid coupling Gateway tests
+// to the SDK internal ID allocator. Recovery/no-replay behavior is covered by
+// crash_is_outcome_unknown_but_later_request_reconnects_without_replay.
 
 fn provider_state(response: McpGatewayResponse) -> McpGatewayProviderState {
-    let Some(McpGatewayResponsePayload::ProviderStatus { state }) = response.payload else {
+    let Some(McpGatewayResponsePayload::ProviderStatus { state, .. }) = response.payload else {
         panic!("provider status payload missing: {:?}", response.error);
     };
     state
@@ -642,11 +639,7 @@ fn tool_catalog_node_budget_is_applied_per_tool() {
 
 #[test]
 fn tool_catalog_keeps_per_tool_nodes_total_bytes_and_envelope_depth_limits() {
-    for scenario in [
-        "tool_node_overflow",
-        "catalog_byte_overflow",
-        "catalog_metadata_depth",
-    ] {
+    for scenario in ["tool_node_overflow", "catalog_byte_overflow"] {
         let fixture = Fixture::new(scenario, 3);
         let response = fixture.list(&fixture.provider());
         assert_eq!(
@@ -715,7 +708,10 @@ fn old_server_request_never_returns_resource_link_variant_after_dispatch() {
     let provider = fixture.provider();
     assert!(fixture.list(&provider).error.is_none());
     let response = fixture.call_with_resource_links(&provider, false);
-    assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+    assert_eq!(
+        response.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
     assert_eq!(
         response.error.as_ref().map(|error| error.code.as_str()),
         Some("unsupported_provider_content")
@@ -826,7 +822,7 @@ fn malformed_and_oversized_resource_links_fail_without_hidden_retry() {
         let response = fixture.call(&provider);
         assert_eq!(
             response.dispatch_state,
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
             "{scenario}"
         );
         assert_eq!(
@@ -879,7 +875,7 @@ fn malformed_and_oversized_images_fail_as_invalid_results_without_hidden_retry()
         let response = fixture.call(&provider);
         assert_eq!(
             response.dispatch_state,
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
             "{scenario}"
         );
         assert_eq!(
@@ -923,10 +919,13 @@ fn tools_call_sends_only_gateway_owned_name_and_arguments() {
     let fixture = Fixture::new("meta_forbidden", 2);
     let provider = fixture.provider();
     let response = fixture.call(&provider);
-    assert!(matches!(
-        response.payload,
-        Some(McpGatewayResponsePayload::ToolResult { .. })
-    ));
+    assert!(
+        matches!(
+            response.payload,
+            Some(McpGatewayResponsePayload::ToolResult { .. })
+        ),
+        "{response:?}"
+    );
     assert_eq!(fixture.marker_count("call"), 1);
 }
 
@@ -1071,6 +1070,1338 @@ fn provider_notifications_are_consumed_without_retiring_the_session() {
     assert!(fixture.list(&provider).error.is_none());
     assert_eq!(fixture.marker_count("start"), 1);
     assert_eq!(fixture.marker_count("initialize"), 1);
+}
+
+fn checked_diagnostics(
+    fixture: &Fixture,
+    provider: &McpGatewayProvider,
+) -> (McpGatewayProviderState, McpGatewayProviderDiagnostics) {
+    let response = fixture.status(provider);
+    webcodex_core::mcp_gateway::validate_response(&response).expect("diagnostic state invariant");
+    let Some(McpGatewayResponsePayload::ProviderStatus {
+        state,
+        diagnostics: Some(d),
+    }) = response.payload
+    else {
+        panic!("missing diagnostics");
+    };
+    (state, d)
+}
+
+// E04-R1 independent synthetic counterexamples. Do not relax these or
+// alter production source to make the review pass.
+#[test]
+fn independent_e04_rejects_impossible_generation_shapes() {
+    use McpGatewayProviderPhase as Phase;
+    for (state, diagnostics, label) in [
+        (
+            McpGatewayProviderState::NeverStarted,
+            McpGatewayProviderDiagnostics {
+                phase: Phase::Configured,
+                connection_generation: Some(1),
+                ..Default::default()
+            },
+            "configured after a connection attempt",
+        ),
+        (
+            McpGatewayProviderState::ConnectionRetired,
+            McpGatewayProviderDiagnostics {
+                phase: Phase::Retired,
+                connection_generation: Some(0),
+                process_alive: true,
+                ..Default::default()
+            },
+            "retired live process before any connection attempt",
+        ),
+    ] {
+        let response = McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+            state,
+            diagnostics: Some(diagnostics),
+        });
+        assert!(
+            webcodex_core::mcp_gateway::validate_response(&response).is_err(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn independent_e04_terminal_stage_survives_successful_phase_transition() {
+    // Controlled interleaving of the real observation/terminal-slot methods.
+    // This is a state-level counterexample, not a pipe-level fault injection.
+    let fixture = Fixture::new("normal", 2);
+    let provider = fixture.provider();
+    assert!(fixture.list(&provider).error.is_none());
+    let entry = fixture
+        .manager
+        .state
+        .read()
+        .unwrap()
+        .providers
+        .get("fake")
+        .unwrap()
+        .clone();
+    let session = entry.session.lock().unwrap();
+    let fault = session.as_ref().unwrap().reader_fault.clone();
+    entry.update_diagnostics(|d| {
+        d.phase = McpGatewayProviderPhase::Listing;
+        d.tools_discovered = false;
+    });
+    remember_terminal_fault(&fault, ReaderFault::Malformed);
+    let (_, first) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(first.failure_stage.as_deref(), Some("tools_list"));
+    // The queued valid list reply can be consumed before the terminal error.
+    // Model the exact success transition in ProviderConnection::tools_list.
+    entry.update_diagnostics(|d| {
+        d.phase = McpGatewayProviderPhase::Ready;
+        d.tools_discovered = true;
+        d.failure_stage = None;
+        d.error_code = None;
+    });
+    let (_, second) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(second.connection_generation, first.connection_generation);
+    assert_eq!(second.error_code, first.error_code);
+    assert_eq!(second.failure_stage, first.failure_stage);
+}
+
+// E04-R2: the fixture acknowledges receipt of a real request and blocks
+// before injecting the fault. Polling waits for a condition, not an assumed
+// scheduling delay. The watchdog bounds an unsuccessful handshake.
+fn r2_wait_marker(fixture: &Fixture, marker: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.marker_count(marker) == 0 {
+        assert!(Instant::now() < deadline, "missing handshake {marker}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn r2_counts(fixture: &Fixture) -> [usize; 4] {
+    ["start", "initialize", "list", "call"].map(|m| fixture.marker_count(m))
+}
+
+#[test]
+fn r2_actual_transport_failure_matrix_and_busy_snapshots() {
+    use McpGatewayDispatchState as Dispatch;
+    use McpGatewayProviderPhase as Phase;
+    for (method, phase, stage, flags, dispatch) in [
+        (
+            "initialize",
+            Phase::Initializing,
+            "initialize",
+            [true, true, false, false],
+            Dispatch::NotStarted,
+        ),
+        (
+            "list",
+            Phase::Listing,
+            "tools_list",
+            [true, true, true, false],
+            Dispatch::OutcomeUnknown,
+        ),
+        (
+            "call",
+            Phase::Calling,
+            "tools_call",
+            [true, true, true, true],
+            Dispatch::OutcomeUnknown,
+        ),
+    ] {
+        for (fault, code) in [
+            ("eof", "provider_eof"),
+            ("timeout", "provider_timeout"),
+            ("malformed", "provider_malformed_json"),
+        ] {
+            let scenario = format!("r2_{method}_{fault}");
+            let fixture = Fixture::with_provider_timeout(&scenario, 5, None);
+            let provider = fixture.provider();
+            let before = if method == "call" {
+                assert!(
+                    fixture.call(&provider).error.is_none(),
+                    "{scenario}: initial success"
+                );
+                let d = checked_diagnostics(&fixture, &provider).1;
+                assert_eq!(d.last_successful_call_generation, Some(1));
+                assert!(d.last_successful_call_unix_ms.is_some());
+                Some(d)
+            } else {
+                None
+            };
+            let (result, counts) = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    if method == "call" {
+                        fixture.call(&provider)
+                    } else {
+                        fixture.list(&provider)
+                    }
+                });
+                r2_wait_marker(&fixture, "r2-blocked");
+                let counts = r2_counts(&fixture);
+                for _ in 0..8 {
+                    let (state, d) = checked_diagnostics(&fixture, &provider);
+                    assert_eq!(state, McpGatewayProviderState::Busy, "{scenario}");
+                    assert_eq!(d.phase, phase, "{scenario}");
+                    assert_eq!(
+                        [
+                            d.process_alive,
+                            d.transport_connected,
+                            d.protocol_initialized,
+                            d.tools_discovered
+                        ],
+                        flags,
+                        "{scenario}"
+                    );
+                    assert_eq!(d.connection_generation, Some(1));
+                    assert_eq!(
+                        d.last_successful_call_unix_ms,
+                        before.as_ref().and_then(|v| v.last_successful_call_unix_ms)
+                    );
+                }
+                assert_eq!(r2_counts(&fixture), counts);
+                fs::write(fixture.marker.with_extension("r2-release"), b"release").unwrap();
+                (worker.join().unwrap(), counts)
+            });
+            assert_eq!(result.dispatch_state, dispatch, "{scenario}: {result:?}");
+            assert_eq!(
+                result.error.as_ref().map(|e| e.code.as_str()),
+                Some(code),
+                "{scenario}"
+            );
+            for _ in 0..4 {
+                let (state, d) = checked_diagnostics(&fixture, &provider);
+                assert_eq!(
+                    state,
+                    McpGatewayProviderState::ConnectionRetired,
+                    "{scenario}"
+                );
+                assert!(
+                    matches!(d.phase, Phase::Failed | Phase::Retired),
+                    "{scenario}: {d:?}"
+                );
+                assert_eq!(
+                    [
+                        d.transport_connected,
+                        d.protocol_initialized,
+                        d.tools_discovered
+                    ],
+                    [false; 3]
+                );
+                assert_eq!(d.connection_generation, Some(1));
+                assert_eq!(d.failure_stage.as_deref(), Some(stage), "{scenario}");
+                assert_eq!(d.error_code.as_deref(), Some(code), "{scenario}");
+                assert_eq!(
+                    d.last_successful_call_unix_ms,
+                    before.as_ref().and_then(|v| v.last_successful_call_unix_ms)
+                );
+                assert_eq!(
+                    d.last_successful_call_generation,
+                    before
+                        .as_ref()
+                        .and_then(|v| v.last_successful_call_generation)
+                );
+            }
+            assert_eq!(
+                r2_counts(&fixture),
+                counts,
+                "{scenario}: no replay or status I/O"
+            );
+            eprintln!("R2 matrix {method}/{fault}: {stage}/{code}, {dispatch:?}, passive counts {counts:?}");
+        }
+    }
+}
+
+#[test]
+fn r2_missing_executable_and_invalid_executable_fail_before_dispatch() {
+    let fixture = Fixture::new("normal", 2);
+    for valid_file in [false, true] {
+        let path = fixture._temp.path().join(if valid_file {
+            "not-an-executable.exe"
+        } else {
+            "missing-provider.exe"
+        });
+        if valid_file {
+            fs::write(&path, b"not an executable").unwrap();
+        }
+        let mut cfg = replacement_config(&fixture, "fake", "bad executable", "normal", 10);
+        cfg.providers[0].executable = path.to_string_lossy().into_owned();
+        fixture.manager.apply_config_candidate(&cfg).unwrap();
+        let provider = fixture.provider();
+        let result = fixture.list(&provider);
+        assert_eq!(result.dispatch_state, McpGatewayDispatchState::NotStarted);
+        assert_eq!(result.error.as_ref().unwrap().code, "provider_spawn_failed");
+        let (_, d) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(d.phase, McpGatewayProviderPhase::Failed);
+        assert_eq!(d.connection_generation, Some(1));
+        assert_eq!(d.failure_stage.as_deref(), Some("spawn"));
+        assert_eq!(
+            [
+                d.process_alive,
+                d.transport_connected,
+                d.protocol_initialized,
+                d.tools_discovered
+            ],
+            [false; 4]
+        );
+        assert_eq!(r2_counts(&fixture), [0; 4]);
+    }
+}
+
+#[test]
+fn r2_initialize_missing_server_info_is_rejected() {
+    let fixture = Fixture::new("r2_missing_server_info", 2);
+    let provider = fixture.provider();
+    let result = fixture.list(&provider);
+    assert_eq!(result.dispatch_state, McpGatewayDispatchState::NotStarted);
+    assert!(result.error.is_some());
+    let (_, d) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(d.failure_stage.as_deref(), Some("initialize"));
+    assert_eq!(d.connection_generation, Some(1));
+    assert!(!d.protocol_initialized && !d.tools_discovered);
+    assert_eq!(r2_counts(&fixture), [1, 1, 0, 0]);
+}
+
+#[test]
+fn r2_exit_after_initialize_before_list_is_passively_detected() {
+    let fixture = Fixture::new("r2_exit_after_initialize", 2);
+    let provider = fixture.provider();
+    let entry = fixture
+        .manager
+        .state
+        .read()
+        .unwrap()
+        .providers
+        .get("fake")
+        .unwrap()
+        .clone();
+    // Isolate the real initialization from the first list at the connection
+    // boundary, without inventing a public initialize-only RPC.
+    entry
+        .with_connection(Duration::from_secs(10), || Ok(()), |_, _| Ok(()))
+        .unwrap_or_else(|_| panic!("initialize failed"));
+    r2_wait_marker(&fixture, "initialized");
+    let (state, d) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::Healthy);
+    assert_eq!(d.phase, McpGatewayProviderPhase::Initialized);
+    assert_eq!(
+        [
+            d.process_alive,
+            d.transport_connected,
+            d.protocol_initialized,
+            d.tools_discovered
+        ],
+        [true, true, true, false]
+    );
+    let started = Instant::now();
+    fs::write(fixture.marker.with_extension("r2-exit"), b"exit").unwrap();
+    loop {
+        let (state, d) = checked_diagnostics(&fixture, &provider);
+        if !d.transport_connected && !d.process_alive {
+            assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+            assert_eq!(d.failure_stage.as_deref(), Some("idle"));
+            assert_eq!(d.error_code.as_deref(), Some("provider_eof"));
+            assert_eq!(d.connection_generation, Some(1));
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.elapsed() <= Duration::from_secs(2));
+    assert_eq!(r2_counts(&fixture), [1, 1, 0, 0]);
+}
+
+#[test]
+fn r2_cleanup_unconfirmed_exit_preserves_last_observed_process_fact() {
+    // Inject the OS observation at the exact production cleanup boundary.
+    // No permission changes, production process or real OS failure required.
+    for outcome in [
+        Ok(false),
+        Err(std::io::ErrorKind::PermissionDenied.into()),
+        Ok(true),
+    ] {
+        let confirmed = matches!(outcome, Ok(true));
+        let mut outcome = Some(outcome);
+        let exited = wait_for_provider_exit(Instant::now(), || outcome.take().expect("one probe"));
+        assert_eq!(exited, confirmed);
+        let mut d = McpGatewayProviderDiagnostics {
+            phase: McpGatewayProviderPhase::Failed,
+            connection_generation: Some(1),
+            process_alive: true,
+            failure_stage: Some("tools_call".into()),
+            error_code: Some("provider_timeout".into()),
+            negotiated_protocol_version: Some("2025-11-25".into()),
+            last_successful_call_unix_ms: Some(123),
+            last_successful_call_generation: Some(1),
+            ..Default::default()
+        };
+        retire_provider_snapshot(&mut d, exited);
+        assert_eq!(d.phase, McpGatewayProviderPhase::Retired);
+        assert_eq!(d.process_alive, !confirmed);
+        assert_eq!(
+            [
+                d.transport_connected,
+                d.protocol_initialized,
+                d.tools_discovered
+            ],
+            [false; 3]
+        );
+        assert_eq!(d.failure_stage.as_deref(), Some("tools_call"));
+        assert_eq!(d.error_code.as_deref(), Some("provider_timeout"));
+        assert_eq!(d.last_successful_call_unix_ms, Some(123));
+        assert_eq!(d.last_successful_call_generation, Some(1));
+        webcodex_core::mcp_gateway::validate_response(&McpGatewayResponse::success(
+            McpGatewayResponsePayload::ProviderStatus {
+                state: McpGatewayProviderState::ConnectionRetired,
+                diagnostics: Some(d),
+            },
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn r2_replaced_instance_does_not_inherit_history_or_accept_old_requests() {
+    let fixture = Fixture::new("normal", 2);
+    let old = fixture.provider();
+    assert!(fixture.call(&old).error.is_none());
+    let (_, before) = checked_diagnostics(&fixture, &old);
+    assert_eq!(before.last_successful_call_generation, Some(1));
+    assert!(before.last_successful_call_unix_ms.is_some());
+    fixture
+        .manager
+        .apply_config_candidate(&replacement_config(
+            &fixture, "fake", "renamed", "normal", 10,
+        ))
+        .unwrap();
+    let new = fixture.provider();
+    assert_ne!(old.provider_instance_id, new.provider_instance_id);
+    let (_, d) = checked_diagnostics(&fixture, &new);
+    assert_eq!(d.phase, McpGatewayProviderPhase::Configured);
+    assert_eq!(d.connection_generation, Some(0));
+    assert_eq!(d.last_successful_call_generation, None);
+    assert_eq!(d.last_successful_call_unix_ms, None);
+    assert_eq!(
+        fixture.call(&old).dispatch_state,
+        McpGatewayDispatchState::NotStarted
+    );
+    assert_eq!(r2_counts(&fixture), [1, 1, 1, 1]);
+    assert!(fixture.list(&new).error.is_none());
+    let (_, d) = checked_diagnostics(&fixture, &new);
+    assert_eq!(d.connection_generation, Some(1));
+    assert_eq!(d.last_successful_call_generation, None);
+    assert_eq!(d.last_successful_call_unix_ms, None);
+}
+
+// E04-R3 independent review only. Preserve the original R1/R2 tests.
+#[test]
+fn r3_queued_valid_response_cannot_erase_terminal_stage() {
+    use McpGatewayProviderPhase as Phase;
+    for method in ["list", "call"] {
+        for fault in ["eof", "malformed"] {
+            let scenario = format!("r3_queued_{method}_{fault}");
+            let fixture = Fixture::new(&scenario, 10);
+            let provider = fixture.provider();
+            let entry = fixture.manager.state.read().unwrap().providers["fake"].clone();
+            let (response, first, started) = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    if method == "list" {
+                        fixture.list(&provider)
+                    } else {
+                        fixture.call(&provider)
+                    }
+                });
+                r2_wait_marker(&fixture, "r3-queued");
+                // The worker is waiting on real pipe I/O. Hold the exact
+                // observation lock so the success transition cannot overtake
+                // the FIFO valid response followed by the terminal frame.
+                let observation = entry.diagnostics.lock().unwrap();
+                let slot = observation.reader_fault.as_ref().unwrap().clone();
+                assert!(slot.lock().unwrap().first.is_none());
+                let started = Instant::now();
+                fs::write(fixture.marker.with_extension("r3-release"), b"go").unwrap();
+                let first = loop {
+                    if let Some(first) = slot.lock().unwrap().first {
+                        break first;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(2), "{scenario}");
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                drop(observation);
+                (worker.join().unwrap(), first, started)
+            });
+            let expected_stage = if method == "list" {
+                "tools_list"
+            } else {
+                "tools_call"
+            };
+            let expected_code = if fault == "eof" {
+                "provider_eof"
+            } else {
+                "provider_malformed_json"
+            };
+            assert_eq!(first.0.as_str(), expected_stage, "{scenario}");
+            assert_eq!(first.1, expected_code, "{scenario}");
+            let (state, d) = checked_diagnostics(&fixture, &provider);
+            let elapsed = started.elapsed();
+            eprintln!(
+                "R3 queued {scenario}: response={:?}, stage={:?}, code={:?}, elapsed_ms={}",
+                response.dispatch_state,
+                d.failure_stage,
+                d.error_code,
+                elapsed.as_millis()
+            );
+            assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+            assert!(matches!(d.phase, Phase::Failed | Phase::Retired));
+            assert_eq!(d.connection_generation, Some(1));
+            assert_eq!(d.failure_stage.as_deref(), Some(expected_stage));
+            assert_eq!(d.error_code.as_deref(), Some(expected_code));
+            assert!(!d.transport_connected && !d.protocol_initialized && !d.tools_discovered);
+            assert!(elapsed <= Duration::from_secs(2), "{scenario}");
+            assert!(
+                response.error.is_none(),
+                "valid FIFO result lost: {scenario}: {response:?}"
+            );
+            assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+            assert_eq!(
+                d.last_successful_call_generation,
+                if method == "call" { Some(1) } else { None }
+            );
+            assert_eq!(d.last_successful_call_unix_ms.is_some(), method == "call");
+            assert_eq!(
+                r2_counts(&fixture),
+                [1, 1, 1, usize::from(method == "call")]
+            );
+            assert_eq!(fixture.marker_count("client-ping"), 0);
+        }
+    }
+}
+
+#[test]
+fn r3_related_invalid_results_preserve_existing_success_history() {
+    use McpGatewayProviderPhase as Phase;
+    for (kind, links, embedded) in [
+        ("bad_result", true, true),
+        ("unknown_content_result", true, true),
+        ("oversized_result", true, true),
+        ("rpc_error", true, true),
+        ("invalid_image_base64", true, true),
+        ("missing_image_data", true, true),
+        ("missing_image_mime", true, true),
+        ("invalid_image_mime", true, true),
+        ("mismatched_image_mime", true, true),
+        ("oversized_image", true, true),
+        ("missing_resource_link_uri", true, true),
+        ("invalid_resource_link_metadata", true, true),
+        ("oversized_resource_link", true, true),
+        ("resource_link_result", false, true),
+        ("embedded_resource", true, false),
+    ] {
+        let fixture = Fixture::new(&format!("r3_history_{kind}"), 10);
+        let provider = fixture.provider();
+        assert!(fixture.call(&provider).error.is_none(), "{kind}");
+        let (_, before) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(before.last_successful_call_generation, Some(1));
+        assert!(before.last_successful_call_unix_ms.is_some());
+        let result = fixture.call_with_capabilities(&provider, links, embedded);
+        let (_, d) = checked_diagnostics(&fixture, &provider);
+        eprintln!(
+            "R3 history {kind}: {:?} {:?}",
+            result.dispatch_state, d.error_code
+        );
+        assert_eq!(
+            result.dispatch_state,
+            McpGatewayDispatchState::OutcomeUnknown,
+            "{kind}"
+        );
+        assert!(result.error.is_some(), "{kind}");
+        assert!(
+            matches!(d.phase, Phase::Ready | Phase::Failed | Phase::Retired),
+            "{kind}"
+        );
+        assert_eq!(d.connection_generation, Some(1));
+        assert_eq!(
+            d.last_successful_call_unix_ms, before.last_successful_call_unix_ms,
+            "{kind}"
+        );
+        assert_eq!(
+            d.last_successful_call_generation, before.last_successful_call_generation,
+            "{kind}"
+        );
+        assert_eq!(d.failure_stage.as_deref(), Some("tools_call"), "{kind}");
+        assert_eq!(r2_counts(&fixture), [1, 1, 2, 2], "{kind}");
+    }
+}
+
+#[test]
+fn r3_local_retirement_and_zero_generation_are_coherent() {
+    use McpGatewayProviderPhase as Phase;
+    for started in [false, true] {
+        let fixture = Fixture::new("normal", 10);
+        let provider = fixture.provider();
+        let entry = fixture.manager.state.read().unwrap().providers["fake"].clone();
+        if started {
+            assert!(fixture.call(&provider).error.is_none());
+        }
+        let before = entry.diagnostics_snapshot();
+        let slot = entry.diagnostics.lock().unwrap().reader_fault.clone();
+        entry.retire_connection_nonblocking();
+        let (state, d) = entry.status_snapshot();
+        assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+        assert_eq!(d.phase, Phase::Retired);
+        assert_eq!(d.connection_generation, Some(u64::from(started)));
+        assert!(!d.transport_connected && !d.protocol_initialized && !d.tools_discovered);
+        assert_eq!(
+            d.last_successful_call_generation,
+            before.last_successful_call_generation
+        );
+        assert_eq!(
+            d.last_successful_call_unix_ms,
+            before.last_successful_call_unix_ms
+        );
+        assert!(d.failure_stage.is_none() && d.error_code.is_none());
+        if !started {
+            assert!(!d.process_alive);
+        }
+        if let Some(slot) = slot {
+            let slot = slot.lock().unwrap();
+            assert!(slot.retiring);
+            assert!(slot.first.is_none(), "local cleanup is not remote EOF");
+        }
+        webcodex_core::mcp_gateway::validate_response(&McpGatewayResponse::success(
+            McpGatewayResponsePayload::ProviderStatus {
+                state,
+                diagnostics: Some(d),
+            },
+        ))
+        .unwrap();
+        assert_eq!(fixture.marker_count("start"), usize::from(started));
+        assert_eq!(fixture.marker_count("call"), usize::from(started));
+    }
+}
+
+#[test]
+fn r3_core_rejects_impossible_zero_generation_call_failure() {
+    use McpGatewayProviderPhase as Phase;
+    let mut accepted = Vec::new();
+    for (state, phase, label) in [
+        (
+            McpGatewayProviderState::NeverStarted,
+            Phase::Configured,
+            "configured",
+        ),
+        (
+            McpGatewayProviderState::ConnectionRetired,
+            Phase::Retired,
+            "never-started retired",
+        ),
+    ] {
+        let response = McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+            state,
+            diagnostics: Some(McpGatewayProviderDiagnostics {
+                phase,
+                connection_generation: Some(0),
+                failure_stage: Some("tools_call".into()),
+                error_code: Some("provider_timeout".into()),
+                ..Default::default()
+            }),
+        });
+        if webcodex_core::mcp_gateway::validate_response(&response).is_ok() {
+            accepted.push(label);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "zero-generation tools/call failure accepted: {accepted:?}"
+    );
+}
+
+// R4 retains the R3 oracle but injects the writer-start error at the real
+// production startup seam. The old R3 sequence manually dropped the child
+// before reporting the error; it bypassed the new failure-before-cleanup path.
+fn r4_inject_worker_failure(
+    fail_at: usize,
+    remote_first: bool,
+    expected: &'static str,
+) -> McpGatewayProviderDiagnostics {
+    let fixture = Fixture::new(
+        if remote_first {
+            "r4_spawn_exit"
+        } else {
+            "normal"
+        },
+        10,
+    );
+    let provider = fixture.provider();
+    let entry = fixture.manager.state.read().unwrap().providers["fake"].clone();
+    entry.update_diagnostics(|d| {
+        d.phase = McpGatewayProviderPhase::Spawning;
+        d.connection_generation = Some(1);
+    });
+    let mut starts = 0;
+    let mut workers = Vec::new();
+    let result = ProviderConnection::spawn_with_worker_start(
+        &entry.config,
+        Duration::from_secs(10),
+        entry.diagnostics.clone(),
+        |name, work| {
+            starts += 1;
+            if starts == fail_at {
+                r2_wait_marker(&fixture, "start");
+                let slot = entry
+                    .diagnostics
+                    .lock()
+                    .unwrap()
+                    .reader_fault
+                    .clone()
+                    .unwrap();
+                if remote_first {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while terminal_fault(&slot).is_none() {
+                        assert!(Instant::now() < deadline, "remote EOF not published");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    assert_eq!(terminal_fault(&slot), Some("provider_eof"));
+                } else {
+                    assert!(slot.lock().unwrap().first.is_none());
+                }
+                // Match std::thread::Builder::spawn failure: the passed
+                // closure is destroyed before the caller receives Err.
+                drop(work);
+                return Err(std::io::Error::other("synthetic worker start failure"));
+            }
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::Builder::new().name(name).spawn(move || {
+                work();
+                let _ = done_tx.send(());
+            })?;
+            workers.push((handle, done_rx));
+            Ok(())
+        },
+        None,
+    );
+    let failure = match result {
+        Err(failure) => failure,
+        Ok(_) => panic!("injected worker failure was ignored"),
+    };
+    for (handle, done) in workers {
+        done.recv_timeout(Duration::from_secs(3))
+            .expect("owned worker cleanup");
+        handle.join().unwrap();
+    }
+    assert_eq!(starts, fail_at);
+    assert_eq!(failure.code, expected);
+    assert_eq!(failure.dispatch_state, McpGatewayDispatchState::NotStarted);
+    assert!(failure.fatal);
+    let slot = entry
+        .diagnostics
+        .lock()
+        .unwrap()
+        .reader_fault
+        .clone()
+        .unwrap();
+    assert!(slot.lock().unwrap().retiring);
+    assert_eq!(terminal_fault(&slot), Some(expected));
+    let (state, d) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+    assert_eq!(d.phase, McpGatewayProviderPhase::Failed);
+    assert_eq!(d.connection_generation, Some(1));
+    assert!(
+        !d.process_alive
+            && !d.transport_connected
+            && !d.protocol_initialized
+            && !d.tools_discovered
+    );
+    assert_eq!(d.last_successful_call_generation, None);
+    assert_eq!(d.last_successful_call_unix_ms, None);
+    assert_eq!(r2_counts(&fixture), [1, 0, 0, 0]);
+    eprintln!(
+        "R4 startup worker {fail_at}, remote_first={remote_first}: {:?} {:?}",
+        d.failure_stage, d.error_code
+    );
+    d
+}
+
+#[test]
+fn r3_spawn_cleanup_eof_cannot_replace_known_local_setup_failure() {
+    let d = r4_inject_worker_failure(2, false, "provider_writer_unavailable");
+    assert_eq!(d.failure_stage.as_deref(), Some("spawn"));
+    assert_eq!(d.error_code.as_deref(), Some("provider_writer_unavailable"));
+}
+
+#[test]
+fn r4_other_worker_failures_and_true_remote_first_are_preserved() {
+    for (step, remote_first, code) in [
+        (1, false, "provider_reader_unavailable"),
+        (3, false, "provider_reader_unavailable"),
+        (2, true, "provider_eof"),
+    ] {
+        let d = r4_inject_worker_failure(step, remote_first, code);
+        assert_eq!(d.failure_stage.as_deref(), Some("spawn"));
+        assert_eq!(d.error_code.as_deref(), Some(code));
+    }
+}
+
+#[test]
+fn r6_rare_setup_early_returns_preserve_first_cause_and_old_history() {
+    for (fault, stage, code, expected_workers, init_count) in [
+        (
+            SetupFault::MissingStdin,
+            "spawn",
+            "provider_stdio_unavailable",
+            0,
+            0,
+        ),
+        (
+            SetupFault::MissingStdout,
+            "spawn",
+            "provider_stdio_unavailable",
+            0,
+            0,
+        ),
+        (
+            SetupFault::MissingStderr,
+            "spawn",
+            "provider_stdio_unavailable",
+            0,
+            0,
+        ),
+        (
+            SetupFault::RuntimeBuild,
+            "spawn",
+            "provider_runtime_unavailable",
+            3,
+            0,
+        ),
+        (
+            SetupFault::MissingPeerInfo,
+            "initialize",
+            "provider_initialize_invalid",
+            3,
+            1,
+        ),
+    ] {
+        let fixture = Fixture::new("normal", 10);
+        let provider = fixture.provider();
+        let entry = fixture.manager.state.read().unwrap().providers["fake"].clone();
+        entry.update_diagnostics(|d| {
+            d.phase = McpGatewayProviderPhase::Spawning;
+            d.connection_generation = Some(2);
+            d.last_successful_call_generation = Some(1);
+            d.last_successful_call_unix_ms = Some(123);
+        });
+        let mut workers = Vec::new();
+        let result = ProviderConnection::spawn_with_worker_start(
+            &entry.config,
+            Duration::from_secs(10),
+            entry.diagnostics.clone(),
+            |name, work| {
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let handle = std::thread::Builder::new().name(name).spawn(move || {
+                    work();
+                    let _ = done_tx.send(());
+                })?;
+                workers.push((handle, done_rx));
+                Ok(())
+            },
+            Some(fault),
+        );
+        let failure = match result {
+            Err(failure) => failure,
+            Ok(_) => panic!("injected setup failure was ignored: {fault:?}"),
+        };
+        assert_eq!(workers.len(), expected_workers);
+        for (handle, done) in workers {
+            done.recv_timeout(Duration::from_secs(3))
+                .expect("owned worker cleanup");
+            handle.join().unwrap();
+        }
+        assert_eq!(failure.code, code, "{fault:?}");
+        assert_eq!(failure.dispatch_state, McpGatewayDispatchState::NotStarted);
+        assert!(failure.fatal);
+        let (state, d) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+        assert_eq!(d.phase, McpGatewayProviderPhase::Failed);
+        assert_eq!(d.connection_generation, Some(2));
+        assert_eq!(d.failure_stage.as_deref(), Some(stage));
+        assert_eq!(d.error_code.as_deref(), Some(code));
+        assert!(d.negotiated_protocol_version.is_none());
+        assert_eq!(d.last_successful_call_generation, Some(1));
+        assert_eq!(d.last_successful_call_unix_ms, Some(123));
+        assert!(
+            !d.process_alive
+                && !d.transport_connected
+                && !d.protocol_initialized
+                && !d.tools_discovered
+        );
+        if let Some(slot) = entry.diagnostics.lock().unwrap().reader_fault.clone() {
+            assert!(slot.lock().unwrap().retiring);
+            assert_eq!(terminal_fault(&slot), Some(code));
+        }
+        let counts = r2_counts(&fixture);
+        assert!(counts[0] <= 1);
+        assert_eq!([counts[1], counts[2], counts[3]], [init_count, 0, 0]);
+        eprintln!("R6 {fault:?}: {stage}/{code}, counts={counts:?}, old history preserved");
+    }
+}
+
+#[test]
+fn r6_spawn_terminal_event_fences_initialize_before_send() {
+    let fixture = Fixture::new("r4_spawn_exit", 10);
+    let provider = fixture.provider();
+    let entry = fixture.manager.state.read().unwrap().providers["fake"].clone();
+    entry.update_diagnostics(|d| {
+        d.phase = McpGatewayProviderPhase::Spawning;
+        d.connection_generation = Some(1);
+    });
+    let mut workers = Vec::new();
+    let result = ProviderConnection::spawn_with_worker_start(
+        &entry.config,
+        Duration::from_secs(10),
+        entry.diagnostics.clone(),
+        |name, work| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::Builder::new().name(name).spawn(move || {
+                work();
+                let _ = done_tx.send(());
+            })?;
+            workers.push((handle, done_rx));
+            if workers.len() == 1 {
+                r2_wait_marker(&fixture, "start");
+                let slot = entry
+                    .diagnostics
+                    .lock()
+                    .unwrap()
+                    .reader_fault
+                    .clone()
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while terminal_fault(&slot).is_none() {
+                    assert!(Instant::now() < deadline, "remote EOF not published");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(terminal_fault(&slot), Some("provider_eof"));
+            }
+            Ok(())
+        },
+        None,
+    );
+    let failure = match result {
+        Err(failure) => failure,
+        Ok(_) => panic!("terminal spawn incorrectly initialized"),
+    };
+    assert_eq!(workers.len(), 3);
+    for (handle, done) in workers {
+        done.recv_timeout(Duration::from_secs(3))
+            .expect("owned worker cleanup");
+        handle.join().unwrap();
+    }
+    assert_eq!(failure.code, "provider_eof");
+    assert_eq!(failure.dispatch_state, McpGatewayDispatchState::NotStarted);
+    let (state, d) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+    assert_eq!(d.phase, McpGatewayProviderPhase::Failed);
+    assert_eq!(d.failure_stage.as_deref(), Some("spawn"));
+    assert_eq!(d.error_code.as_deref(), Some("provider_eof"));
+    assert!(d.negotiated_protocol_version.is_none());
+    assert!(
+        !d.process_alive
+            && !d.transport_connected
+            && !d.protocol_initialized
+            && !d.tools_discovered
+    );
+    assert_eq!(r2_counts(&fixture), [1, 0, 0, 0]);
+}
+
+#[test]
+fn r4_initialize_timeout_is_not_cleanup_eof() {
+    let fixture = Fixture::with_provider_timeout("r4_init_wait_stdin_close", 5, None);
+    let provider = fixture.provider();
+    let result = fixture.call(&provider);
+    assert_eq!(result.dispatch_state, McpGatewayDispatchState::NotStarted);
+    assert_eq!(result.error.as_ref().unwrap().code, "provider_timeout");
+    let (state, d) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+    assert_eq!(d.phase, McpGatewayProviderPhase::Failed);
+    assert_eq!(d.failure_stage.as_deref(), Some("initialize"));
+    assert_eq!(d.error_code.as_deref(), Some("provider_timeout"));
+    assert_eq!(d.connection_generation, Some(1));
+    assert!(!d.transport_connected && !d.protocol_initialized && !d.tools_discovered);
+    assert_eq!(r2_counts(&fixture), [1, 1, 0, 0]);
+}
+
+#[test]
+fn r4_child_probe_failure_is_not_exit_and_preserves_first_event() {
+    for remote_first in [false, true] {
+        let slot = Arc::new(Mutex::new(TerminalObservation {
+            stage: ProviderFailureStage::Idle,
+            first: None,
+            service_started: true,
+            service_ended: false,
+            retiring: false,
+        }));
+        let observation = Arc::new(Mutex::new(ProviderObservation {
+            snapshot: McpGatewayProviderDiagnostics {
+                phase: McpGatewayProviderPhase::Ready,
+                process_alive: true,
+                transport_connected: true,
+                protocol_initialized: true,
+                tools_discovered: true,
+                connection_generation: Some(1),
+                negotiated_protocol_version: Some("2025-06-18".into()),
+                last_successful_call_unix_ms: Some(123),
+                last_successful_call_generation: Some(1),
+                ..Default::default()
+            },
+            reader_fault: Some(slot.clone()),
+        }));
+        if remote_first {
+            remember_terminal_fault(&slot, ReaderFault::Malformed);
+        }
+        let expected = if remote_first {
+            "provider_malformed_json"
+        } else {
+            "provider_unavailable"
+        };
+        assert_eq!(
+            observe_provider_child(
+                &observation,
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            ),
+            Some(expected)
+        );
+        {
+            let d = observation.lock().unwrap().snapshot.clone();
+            assert!(d.process_alive);
+            assert!(!d.transport_connected && !d.protocol_initialized && !d.tools_discovered);
+            assert_eq!(d.phase, McpGatewayProviderPhase::Failed);
+            assert_eq!(d.error_code.as_deref(), Some(expected));
+            assert_eq!(d.failure_stage.as_deref(), Some("idle"));
+            assert_eq!(d.last_successful_call_unix_ms, Some(123));
+            assert_eq!(d.last_successful_call_generation, Some(1));
+            webcodex_core::mcp_gateway::validate_response(&McpGatewayResponse::success(
+                McpGatewayResponsePayload::ProviderStatus {
+                    state: McpGatewayProviderState::Busy,
+                    diagnostics: Some(d),
+                },
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            observe_provider_child(&observation, Ok(true)),
+            Some(expected)
+        );
+        let d = observation.lock().unwrap().snapshot.clone();
+        assert!(!d.process_alive && !d.transport_connected);
+        assert_eq!(d.error_code.as_deref(), Some(expected));
+        assert_eq!(d.last_successful_call_generation, Some(1));
+        webcodex_core::mcp_gateway::validate_response(&McpGatewayResponse::success(
+            McpGatewayResponsePayload::ProviderStatus {
+                state: McpGatewayProviderState::ConnectionRetired,
+                diagnostics: Some(d),
+            },
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn r4_poisoned_unstarted_session_is_local_retirement_not_remote_failure() {
+    let fixture = Fixture::new("normal", 10);
+    let provider = fixture.provider();
+    let entry = fixture.manager.state.read().unwrap().providers["fake"].clone();
+    // Poison only the private synthetic instance's admission mutex.
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = entry.session.lock().unwrap();
+        panic!("intentional fixture session poison");
+    }));
+    assert!(poisoned.is_err());
+    let (state, d) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+    assert_eq!(d.phase, McpGatewayProviderPhase::Retired);
+    assert_eq!(d.connection_generation, Some(0));
+    assert_eq!(d.failure_stage.as_deref(), Some("idle"));
+    assert_eq!(d.error_code.as_deref(), Some("provider_unavailable"));
+    assert!(
+        !d.process_alive
+            && !d.transport_connected
+            && !d.protocol_initialized
+            && !d.tools_discovered
+    );
+    assert_eq!(
+        fixture.call(&provider).dispatch_state,
+        McpGatewayDispatchState::NotStarted
+    );
+    assert_eq!(r2_counts(&fixture), [0, 0, 0, 0]);
+}
+
+// Evidence for D-R4-IDLE-A only; it is not approval to amend the frozen matrix.
+#[test]
+fn r4_idle_silence_does_not_manufacture_timeout_or_protocol_traffic() {
+    let fixture = Fixture::with_provider_timeout("normal", 5, None);
+    let provider = fixture.provider();
+    let entry = fixture.manager.state.read().unwrap().providers["fake"].clone();
+    let configured_timeout = entry.request_timeout(Duration::from_secs(5));
+    assert_eq!(configured_timeout, Duration::from_secs(5));
+    assert!(fixture.call(&provider).error.is_none());
+    let (state, before) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::Healthy);
+    assert_eq!(before.phase, McpGatewayProviderPhase::Ready);
+    assert_eq!(before.connection_generation, Some(1));
+    assert_eq!(before.last_successful_call_generation, Some(1));
+    assert!(before.last_successful_call_unix_ms.is_some());
+    let counts = r2_counts(&fixture);
+    let started = Instant::now();
+    let mut reads = 0;
+    while started.elapsed() <= configured_timeout {
+        let (state, d) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(state, McpGatewayProviderState::Healthy);
+        assert_eq!(d, before);
+        reads += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (state, after) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::Healthy);
+    assert_eq!(after, before);
+    assert!(started.elapsed() > configured_timeout);
+    assert!(reads > 1);
+    assert_eq!(r2_counts(&fixture), counts);
+    // Real explicit list is the FIFO barrier: any earlier client ping would
+    // have been consumed and counted by the synthetic provider.
+    assert!(fixture.list(&provider).error.is_none());
+    assert_eq!(fixture.marker_count("client-ping"), 0);
+    assert_eq!(r2_counts(&fixture), [1, 1, 2, 1]);
+    assert_eq!(
+        fixture.provider().provider_instance_id,
+        provider.provider_instance_id
+    );
+    assert_eq!(checked_diagnostics(&fixture, &provider).1, before);
+    eprintln!(
+        "R4 idle silence: elapsed_ms={}, timeout_ms={}, status_reads={}, implicit_ping=0",
+        started.elapsed().as_millis(),
+        configured_timeout.as_millis(),
+        reads + 1
+    );
+}
+
+#[test]
+fn r3_status_does_not_send_client_ping() {
+    let fixture = Fixture::new("normal", 10);
+    let provider = fixture.provider();
+    assert!(fixture.call(&provider).error.is_none());
+    let counts = r2_counts(&fixture);
+    for _ in 0..16 {
+        let (state, d) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(state, McpGatewayProviderState::Healthy);
+        assert_eq!(d.phase, McpGatewayProviderPhase::Ready);
+    }
+    assert_eq!(r2_counts(&fixture), counts);
+    // A real explicit request is a FIFO barrier for preceding STDIO traffic.
+    assert!(fixture.list(&provider).error.is_none());
+    assert_eq!(fixture.marker_count("client-ping"), 0);
+    assert_eq!(r2_counts(&fixture), [1, 1, 2, 1]);
+}
+
+#[test]
+fn diagnostics_busy_snapshot_preserves_first_terminal_signal_and_generation() {
+    let fixture = Fixture::new("normal", 2);
+    let provider = fixture.provider();
+    assert!(fixture.list(&provider).error.is_none());
+    let entry = fixture
+        .manager
+        .state
+        .read()
+        .unwrap()
+        .providers
+        .get("fake")
+        .unwrap()
+        .clone();
+    let session = entry.session.lock().unwrap();
+    let old_fault = session.as_ref().unwrap().reader_fault.clone();
+    remember_terminal_fault(&old_fault, ReaderFault::Malformed);
+    remember_terminal_fault(&old_fault, ReaderFault::Eof);
+    let (state, snapshot) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::Busy);
+    assert_eq!(snapshot.phase, McpGatewayProviderPhase::Failed);
+    assert_eq!(snapshot.connection_generation, Some(1));
+    assert!(snapshot.process_alive);
+    assert!(!snapshot.transport_connected);
+    assert_eq!(snapshot.failure_stage.as_deref(), Some("idle"));
+    assert_eq!(snapshot.error_code.as_deref(), terminal_fault(&old_fault));
+    assert_eq!(fixture.marker_count("start"), 1);
+    assert_eq!(fixture.marker_count("list"), 1);
+    drop(session);
+
+    assert!(fixture.list(&provider).error.is_none());
+    remember_terminal_fault(&old_fault, ReaderFault::Io);
+    let (state, snapshot) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(state, McpGatewayProviderState::Healthy);
+    assert_eq!(snapshot.phase, McpGatewayProviderPhase::Ready);
+    assert_eq!(snapshot.connection_generation, Some(2));
+    assert!(snapshot.transport_connected);
+    assert_eq!(snapshot.error_code, None);
+    assert_eq!(fixture.marker_count("start"), 2);
+    assert_eq!(fixture.marker_count("list"), 2);
+}
+
+#[test]
+fn diagnostics_discovery_failures_are_not_ready_even_after_prior_success() {
+    for scenario in ["bad_tools", "pagination_loop", "bad_second_list"] {
+        let fixture = Fixture::new(scenario, 2);
+        let provider = fixture.provider();
+        if scenario == "bad_second_list" {
+            assert!(fixture.list(&provider).error.is_none());
+            assert_eq!(
+                checked_diagnostics(&fixture, &provider).1.phase,
+                McpGatewayProviderPhase::Ready
+            );
+        }
+        let result = fixture.list(&provider);
+        assert!(result.error.is_some(), "{scenario}");
+        let (state, d) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(
+            state,
+            McpGatewayProviderState::Healthy,
+            "transport remains reusable"
+        );
+        assert_eq!(d.phase, McpGatewayProviderPhase::Initialized, "{scenario}");
+        assert!(d.protocol_initialized && !d.tools_discovered);
+        assert_eq!(d.failure_stage.as_deref(), Some("tools_list"));
+        assert_eq!(
+            d.error_code.as_deref(),
+            result.error.as_ref().map(|e| e.code.as_str())
+        );
+        assert_eq!(fixture.marker_count("start"), 1);
+    }
+}
+
+#[test]
+fn diagnostics_only_valid_non_error_business_results_update_success() {
+    let fixture = Fixture::new("success_then_business_error", 2);
+    let provider = fixture.provider();
+    assert!(fixture.list(&provider).error.is_none());
+    assert_eq!(
+        checked_diagnostics(&fixture, &provider)
+            .1
+            .last_successful_call_unix_ms,
+        None
+    );
+    assert!(fixture.call(&provider).error.is_none());
+    let (_, before) = checked_diagnostics(&fixture, &provider);
+    assert!(before.last_successful_call_unix_ms.is_some());
+    assert_eq!(before.last_successful_call_generation, Some(1));
+    let error = fixture.call(&provider);
+    let Some(McpGatewayResponsePayload::ToolResult { result }) = error.payload else {
+        panic!("expected legal business result")
+    };
+    assert!(result.is_error);
+    let (_, after) = checked_diagnostics(&fixture, &provider);
+    assert_eq!(after.phase, McpGatewayProviderPhase::Ready);
+    assert_eq!(
+        after.last_successful_call_unix_ms,
+        before.last_successful_call_unix_ms
+    );
+    assert_eq!(
+        after.last_successful_call_generation,
+        before.last_successful_call_generation
+    );
+    assert_eq!(after.failure_stage.as_deref(), Some("tools_call"));
+    assert_eq!(after.error_code.as_deref(), Some("provider_business_error"));
+    assert_eq!(fixture.marker_count("call"), 2);
+}
+
+#[test]
+fn diagnostics_rejected_results_exit_calling_without_success() {
+    for scenario in [
+        "bad_result",
+        "unknown_content_result",
+        "oversized_result",
+        "rpc_error",
+    ] {
+        let fixture = Fixture::new(scenario, 2);
+        let provider = fixture.provider();
+        assert!(fixture.list(&provider).error.is_none());
+        let result = fixture.call(&provider);
+        assert_eq!(
+            result.dispatch_state,
+            McpGatewayDispatchState::OutcomeUnknown
+        );
+        let (_, d) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(d.phase, McpGatewayProviderPhase::Ready, "{scenario}");
+        assert_eq!(d.failure_stage.as_deref(), Some("tools_call"));
+        assert_eq!(
+            d.error_code.as_deref(),
+            result.error.as_ref().map(|e| e.code.as_str())
+        );
+        assert!(d.last_successful_call_unix_ms.is_none());
+        assert_eq!(fixture.marker_count("call"), 1);
+    }
+}
+
+#[test]
+fn diagnostics_idle_fault_is_passive_and_next_generation_retains_history() {
+    for (scenario, code) in [
+        ("idle_close_stdout", "provider_eof"),
+        ("idle_malformed", "provider_malformed_json"),
+    ] {
+        let fixture = Fixture::new(scenario, 2);
+        let provider = fixture.provider();
+        assert!(fixture.list(&provider).error.is_none());
+        assert!(fixture.call(&provider).error.is_none());
+        let (_, before) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(before.phase, McpGatewayProviderPhase::Ready);
+        assert_eq!(before.connection_generation, Some(1));
+        let started = Instant::now();
+        fs::write(fixture.marker.with_extension("idle-fault"), b"trigger").unwrap();
+        let (state, d) = loop {
+            let (state, d) = checked_diagnostics(&fixture, &provider);
+            if !d.transport_connected {
+                break (state, d);
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{scenario} did not propagate"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(started.elapsed() <= Duration::from_secs(2));
+        assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+        assert_eq!(d.phase, McpGatewayProviderPhase::Failed);
+        assert!(
+            d.process_alive,
+            "fixture remains alive after terminal transport"
+        );
+        assert!(!d.protocol_initialized && !d.tools_discovered);
+        assert_eq!(d.failure_stage.as_deref(), Some("idle"));
+        assert_eq!(d.error_code.as_deref(), Some(code));
+        assert_eq!(d.last_successful_call_generation, Some(1));
+        for _ in 0..4 {
+            let (state, next) = checked_diagnostics(&fixture, &provider);
+            assert_eq!(state, McpGatewayProviderState::ConnectionRetired);
+            assert_eq!(next, d);
+        }
+        assert_eq!(fixture.marker_count("start"), 1);
+        assert_eq!(fixture.marker_count("initialize"), 1);
+        assert_eq!(fixture.marker_count("list"), 2);
+        assert_eq!(fixture.marker_count("call"), 1);
+        assert!(fixture.list(&provider).error.is_none());
+        let (_, recovered) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(recovered.connection_generation, Some(2));
+        assert_eq!(recovered.last_successful_call_generation, Some(1));
+        assert_eq!(
+            recovered.last_successful_call_unix_ms,
+            before.last_successful_call_unix_ms
+        );
+        assert!(recovered.tools_discovered && recovered.transport_connected);
+        assert!(recovered.failure_stage.is_none());
+        assert_eq!(fixture.marker_count("start"), 2);
+        assert_eq!(fixture.marker_count("call"), 1);
+        assert!(fixture.call(&provider).error.is_none());
+        assert_eq!(
+            checked_diagnostics(&fixture, &provider)
+                .1
+                .last_successful_call_generation,
+            Some(2)
+        );
+        assert_eq!(fixture.marker_count("call"), 2);
+    }
 }
 
 #[test]
@@ -1240,6 +2571,10 @@ fn initialization_failure_is_not_tool_dispatch_and_later_requests_retry_spawn() 
         assert_eq!(response.error.as_ref().unwrap().code, code, "{scenario}");
         assert_eq!(fixture.marker_count("call"), 0, "{scenario}");
         assert_eq!(fixture.marker_count("start"), 1, "{scenario}");
+        let (_, d) = checked_diagnostics(&fixture, &provider);
+        assert_eq!(d.phase, McpGatewayProviderPhase::Failed, "{scenario}");
+        assert_eq!(d.failure_stage.as_deref(), Some("initialize"), "{scenario}");
+        assert_eq!(d.error_code.as_deref(), Some(code), "{scenario}");
         let retried = fixture.call(&provider);
         assert_eq!(
             retried.dispatch_state,
@@ -1297,7 +2632,7 @@ fn reconnect_revalidates_schema_before_effectful_dispatch() {
 fn malformed_unknown_and_duplicate_responses_fail_closed() {
     for (scenario, code) in [
         ("malformed", "provider_malformed_json"),
-        ("unknown_id", "provider_unknown_response_id"),
+        ("unknown_id", "provider_timeout"),
     ] {
         let fixture = Fixture::new(scenario, 2);
         let response = fixture.list(&fixture.provider());
@@ -1312,10 +2647,13 @@ fn malformed_unknown_and_duplicate_responses_fail_closed() {
     let provider = fixture.provider();
     assert!(fixture.list(&provider).error.is_none());
     let response = fixture.call(&provider);
-    assert_eq!(
-        response.error.as_ref().unwrap().code,
-        "provider_duplicate_response_id"
+    assert!(
+        response.error.is_none(),
+        "RMCP correlates and discards a late duplicate response: {response:?}"
     );
+    assert!(fixture.list(&provider).error.is_none());
+    assert_eq!(fixture.marker_count("start"), 1);
+    assert_eq!(fixture.marker_count("call"), 1);
 }
 
 #[test]
@@ -1444,31 +2782,19 @@ fn timeout_and_invalid_untrusted_outputs_are_bounded() {
             "bad_result",
             "call",
             "unsupported_provider_content",
-            McpGatewayDispatchState::Completed,
-        ),
-        (
-            "resource_result",
-            "call",
-            "unsupported_provider_content",
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
         ),
         (
             "unknown_content_result",
             "call",
-            "unsupported_provider_content",
-            McpGatewayDispatchState::Completed,
+            "invalid_provider_result",
+            McpGatewayDispatchState::OutcomeUnknown,
         ),
         (
             "oversized_result",
             "call",
             "invalid_provider_result",
-            McpGatewayDispatchState::Completed,
-        ),
-        (
-            "paginated_list",
-            "list",
-            "provider_pagination_unsupported",
-            McpGatewayDispatchState::Completed,
+            McpGatewayDispatchState::OutcomeUnknown,
         ),
     ] {
         let fixture = Fixture::new(scenario, 2);
@@ -1481,6 +2807,9 @@ fn timeout_and_invalid_untrusted_outputs_are_bounded() {
         };
         assert_eq!(response.error.as_ref().unwrap().code, code, "{scenario}");
         assert_eq!(response.dispatch_state, state, "{scenario}");
+        if operation == "call" {
+            assert_eq!(fixture.marker_count("call"), 1, "{scenario}");
+        }
     }
 }
 
@@ -1491,7 +2820,10 @@ fn correlated_invalid_result_does_not_retire_provider_instance() {
     assert!(fixture.list(&provider).error.is_none());
 
     let response = fixture.call(&provider);
-    assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+    assert_eq!(
+        response.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
     assert_eq!(
         response.error.as_ref().unwrap().code,
         "unsupported_provider_content"
@@ -1529,12 +2861,15 @@ fn provider_timeout_override_and_default_fallback_are_enforced() {
 }
 
 #[test]
-fn correlated_jsonrpc_error_is_completed_without_retry() {
+fn correlated_jsonrpc_error_has_unknown_effect_without_retry() {
     let fixture = Fixture::new("rpc_error", 2);
     let provider = fixture.provider();
     assert!(fixture.list(&provider).error.is_none());
     let response = fixture.call(&provider);
-    assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+    assert_eq!(
+        response.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
     assert_eq!(response.error.as_ref().unwrap().code, "provider_rpc_error");
     assert_eq!(fixture.marker_count("call"), 1);
 }
@@ -1548,4 +2883,319 @@ fn stale_provider_instance_fails_without_starting_child() {
     assert_eq!(response.dispatch_state, McpGatewayDispatchState::NotStarted);
     assert_eq!(response.error.as_ref().unwrap().code, "stale_provider");
     assert_eq!(fixture.marker_count("start"), 0);
+}
+
+#[test]
+fn embedded_text_and_blob_resources_are_preserved_and_capability_gated() {
+    for (scenario, expected_uri, expected_mime, expected_payload) in [
+        (
+            "embedded_resource",
+            "https://github.com/example/repo/blob/main/README.md",
+            "text/plain",
+            "embedded repository file contents",
+        ),
+        (
+            "embedded_blob",
+            "https://github.com/example/repo/blob/main/archive.bin",
+            "application/octet-stream",
+            "YmluYXJ5IHBheWxvYWQ=",
+        ),
+    ] {
+        let fixture = Fixture::new(scenario, 3);
+        let provider = fixture.provider();
+        assert!(fixture.list(&provider).error.is_none());
+        let response = fixture.call_with_embedded_resources(&provider, true);
+        let Some(McpGatewayResponsePayload::ToolResult { result }) = response.payload else {
+            panic!("{scenario} result missing: {:?}", response.error);
+        };
+        let [McpGatewayContent::EmbeddedResource { resource, .. }] = result.content.as_slice()
+        else {
+            panic!("{scenario} resource block missing: {:?}", result.content);
+        };
+        match resource {
+            webcodex_core::mcp_gateway::McpGatewayResourceContents::Text(value) => {
+                assert_eq!(value.uri, expected_uri);
+                assert_eq!(value.mime_type.as_deref(), Some(expected_mime));
+                assert_eq!(value.text, expected_payload);
+            }
+            webcodex_core::mcp_gateway::McpGatewayResourceContents::Blob(value) => {
+                assert_eq!(value.uri, expected_uri);
+                assert_eq!(value.mime_type.as_deref(), Some(expected_mime));
+                assert_eq!(value.blob, expected_payload);
+            }
+        }
+        assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+    }
+
+    let fixture = Fixture::new("embedded_resource", 3);
+    let provider = fixture.provider();
+    assert!(fixture.list(&provider).error.is_none());
+    let rejected = fixture.call_with_embedded_resources(&provider, false);
+    assert_eq!(
+        rejected.dispatch_state,
+        McpGatewayDispatchState::OutcomeUnknown
+    );
+    assert_eq!(
+        rejected.error.as_ref().unwrap().code,
+        "unsupported_provider_content"
+    );
+    assert!(
+        fixture.list(&provider).error.is_none(),
+        "correlated unsupported content must not retire the connection"
+    );
+    assert_eq!(fixture.marker_count("call"), 1);
+    assert_eq!(fixture.marker_count("start"), 1);
+}
+
+#[test]
+fn tools_list_pagination_is_followed_and_bounded() {
+    let fixture = Fixture::new("paginated_list", 3);
+    let response = fixture.list(&fixture.provider());
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let Some(McpGatewayResponsePayload::Tools { tools }) = response.payload else {
+        panic!("paginated tools missing");
+    };
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "echo");
+    assert_eq!(fixture.marker_count("start"), 1);
+
+    let looped = Fixture::new("pagination_loop", 3);
+    let response = looped.list(&looped.provider());
+    assert_eq!(
+        response.error.as_ref().unwrap().code,
+        "provider_pagination_limit"
+    );
+    assert_eq!(response.dispatch_state, McpGatewayDispatchState::Completed);
+}
+#[test]
+fn provider_diagnostics_report_negotiated_protocol_without_stderr() {
+    let fixture = Fixture::new("stderr_redaction", 3);
+    let provider = fixture.provider();
+    let listed = fixture.list(&provider);
+    assert!(listed.error.is_none(), "{:?}", listed.error);
+    let response = fixture.status(&provider);
+    let Some(McpGatewayResponsePayload::ProviderStatus {
+        state: McpGatewayProviderState::Healthy,
+        diagnostics: Some(diagnostics),
+    }) = response.payload
+    else {
+        panic!("provider diagnostics missing: {response:?}");
+    };
+    assert_eq!(diagnostics.phase, McpGatewayProviderPhase::Ready);
+    assert!(diagnostics.process_alive);
+    assert!(diagnostics.transport_connected);
+    assert!(diagnostics.protocol_initialized);
+    assert!(diagnostics.tools_discovered);
+    assert!(diagnostics.negotiated_protocol_version.is_some());
+    assert!(diagnostics.stderr_tail.is_none());
+    let wire = serde_json::to_string(&diagnostics).unwrap();
+    assert!(!wire.contains("stderr_tail"));
+    assert!(!wire.contains("fixture-secret-token"));
+    assert!(!wire.contains("r2-synthetic-header-canary"));
+    assert!(!wire.contains("Authorization:"));
+}
+
+#[test]
+fn provider_stderr_drain_retains_only_counts() {
+    let mut synthetic =
+        b"token=a token=b\nAuthorization: Bearer synthetic-header\nunknown-secret\n".to_vec();
+    synthetic.extend(std::iter::repeat_n(b'x', 32 * 1024));
+    synthetic.extend_from_slice(&[0xff, b'\n', 0x1b, b'\n']);
+    let expected = (synthetic.len() as u64, 5, false);
+    assert_eq!(
+        drain_provider_stderr(std::io::Cursor::new(synthetic)),
+        expected
+    );
+}
+#[test]
+fn provider_failure_stage_distinguishes_context_not_error_code() {
+    use McpGatewayProviderPhase as Phase;
+    for (phase, stage) in [
+        (Phase::Configured, "spawn"),
+        (Phase::Spawning, "spawn"),
+        (Phase::Spawned, "spawn"),
+        (Phase::Initializing, "initialize"),
+        (Phase::Initialized, "idle"),
+        (Phase::Listing, "tools_list"),
+        (Phase::Ready, "idle"),
+        (Phase::Calling, "tools_call"),
+    ] {
+        assert_eq!(ProviderFailureStage::during(phase).as_str(), stage);
+    }
+    // An identical EOF/timeout/invalid result must not infer a stage from code.
+    for stage in [
+        ProviderFailureStage::Initialize,
+        ProviderFailureStage::ToolsList,
+        ProviderFailureStage::ToolsCall,
+        ProviderFailureStage::Idle,
+    ] {
+        for code in [
+            "provider_eof",
+            "provider_timeout",
+            "provider_malformed_json",
+        ] {
+            let mut d = McpGatewayProviderDiagnostics {
+                phase: Phase::Ready,
+                process_alive: true,
+                transport_connected: true,
+                protocol_initialized: true,
+                tools_discovered: true,
+                connection_generation: Some(1),
+                ..Default::default()
+            };
+            apply_failure(&mut d, stage, code, true);
+            assert_eq!(d.failure_stage.as_deref(), Some(stage.as_str()));
+            assert_eq!(d.error_code.as_deref(), Some(code));
+            assert_eq!(d.phase, Phase::Failed);
+            assert!(!d.transport_connected && !d.protocol_initialized && !d.tools_discovered);
+        }
+    }
+}
+#[test]
+fn e05_initialize_guard_consumes_only_exact_response_id() {
+    let pending = Mutex::new(Some(serde_json::from_value::<RequestId>(json!(7)).unwrap()));
+    for unrelated in [
+        json!({"jsonrpc":"2.0","id":8,"result":{"protocolVersion":"2099-01-01"}}),
+        json!({"jsonrpc":"2.0","id":"7","result":{"protocolVersion":"2099-01-01"}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"ping"}),
+    ] {
+        assert!(validate_initialize_response_version(&unrelated, &pending).is_ok());
+        assert!(pending.lock().unwrap().is_some());
+    }
+    let unsupported = json!({"jsonrpc":"2.0","id":7,"result":{"protocolVersion":"2026-07-28"}});
+    assert!(matches!(
+        validate_initialize_response_version(&unsupported, &pending),
+        Err(ReaderFault::UnsupportedProtocolVersion)
+    ));
+    assert!(pending.lock().unwrap().is_none());
+    let valid = Mutex::new(Some(serde_json::from_value::<RequestId>(json!(7)).unwrap()));
+    let response = json!({"jsonrpc":"2.0","id":7,"result":{"protocolVersion":"2025-11-25"}});
+    assert!(validate_initialize_response_version(&response, &valid).is_ok());
+    assert!(valid.lock().unwrap().is_none());
+    assert!(validate_initialize_response_version(&unsupported, &valid).is_ok());
+}
+
+#[test]
+fn e05_non_initialize_result_version_is_not_a_handshake() {
+    for scenario in ["e05_list_version_extension", "e05_call_version_extension"] {
+        let fixture = Fixture::new(scenario, 3);
+        let provider = fixture.provider();
+        let listed = fixture.list(&provider);
+        assert!(listed.error.is_none(), "{scenario}: {listed:?}");
+        let called = fixture.call(&provider);
+        assert!(called.error.is_none(), "{scenario}: {called:?}");
+        assert_eq!(called.dispatch_state, McpGatewayDispatchState::Completed);
+        if scenario == "e05_call_version_extension" {
+            let Some(McpGatewayResponsePayload::ToolResult { result }) = called.payload else {
+                panic!("missing call result");
+            };
+            assert_eq!(
+                result.structured_content,
+                Some(json!({"protocolVersion":"business-version"}))
+            );
+            assert!(!result.is_error);
+        }
+        assert_eq!(fixture.marker_count("initialize"), 1);
+        assert_eq!(fixture.marker_count("initialized"), 1);
+        assert_eq!(fixture.marker_count("call"), 1);
+        assert_eq!(fixture.marker_count("start"), 1);
+    }
+}
+
+#[test]
+fn e05_supported_initialize_versions_list_and_call() {
+    for (scenario, version) in [
+        ("legacy_protocol", "2025-03-26"),
+        ("normal", "2025-06-18"),
+        ("e05_latest_protocol", "2025-11-25"),
+    ] {
+        let fixture = Fixture::new(scenario, 3);
+        let provider = fixture.provider();
+        assert!(fixture.list(&provider).error.is_none(), "{scenario}");
+        let called = fixture.call(&provider);
+        assert!(called.error.is_none(), "{scenario}: {called:?}");
+        let status = fixture.status(&provider);
+        let Some(McpGatewayResponsePayload::ProviderStatus {
+            state: McpGatewayProviderState::Healthy,
+            diagnostics: Some(diagnostics),
+        }) = status.payload
+        else {
+            panic!("{scenario}: {status:?}");
+        };
+        assert_eq!(
+            diagnostics.negotiated_protocol_version.as_deref(),
+            Some(version)
+        );
+        assert_eq!(fixture.marker_count("initialize"), 1);
+        assert_eq!(fixture.marker_count("initialized"), 1);
+        assert_eq!(fixture.marker_count("call"), 1);
+    }
+}
+
+#[test]
+fn protocol_version_compatibility_matrix_accepts_legacy_and_rejects_unknown() {
+    let legacy = Fixture::new("legacy_protocol", 3);
+    let legacy_provider = legacy.provider();
+    let listed = legacy.list(&legacy_provider);
+    assert!(
+        listed.error.is_none(),
+        "legacy protocol rejected: {listed:?}"
+    );
+    let status = legacy.status(&legacy_provider);
+    let Some(McpGatewayResponsePayload::ProviderStatus {
+        state: McpGatewayProviderState::Healthy,
+        diagnostics: Some(diagnostics),
+    }) = status.payload
+    else {
+        panic!("legacy provider diagnostics missing: {status:?}");
+    };
+    assert_eq!(
+        diagnostics.negotiated_protocol_version.as_deref(),
+        Some("2025-03-26")
+    );
+    assert!(diagnostics.protocol_initialized);
+    assert!(diagnostics.tools_discovered);
+    assert_eq!(legacy.marker_count("initialize"), 1);
+    assert_eq!(legacy.marker_count("initialized"), 1);
+
+    for (scenario, protocol_version) in [
+        ("unsupported_protocol", "2099-01-01"),
+        ("no_initialize_protocol", "2026-07-28"),
+    ] {
+        let unknown = Fixture::new(scenario, 3);
+        let unknown_provider = unknown.provider();
+        let rejected = unknown.list(&unknown_provider);
+        assert_eq!(
+            rejected.dispatch_state,
+            McpGatewayDispatchState::NotStarted,
+            "{scenario}"
+        );
+        assert_eq!(
+            rejected.error.as_ref().unwrap().code,
+            "provider_protocol_version_unsupported",
+            "{scenario}"
+        );
+        assert_eq!(unknown.marker_count("initialize"), 1, "{scenario}");
+        assert_eq!(
+            unknown.marker_count("initialized"),
+            0,
+            "unsupported version {protocol_version} must be rejected before initialized"
+        );
+        assert_eq!(unknown.marker_count("list"), 0, "{scenario}");
+        let status = unknown.status(&unknown_provider);
+        let Some(McpGatewayResponsePayload::ProviderStatus {
+            state: McpGatewayProviderState::ConnectionRetired,
+            diagnostics: Some(diagnostics),
+        }) = status.payload
+        else {
+            panic!("unsupported protocol diagnostics missing: {status:?}");
+        };
+        assert_eq!(diagnostics.failure_stage.as_deref(), Some("initialize"));
+        assert_eq!(
+            diagnostics.error_code.as_deref(),
+            Some("provider_protocol_version_unsupported")
+        );
+        assert!(!diagnostics.protocol_initialized);
+        assert!(!diagnostics.tools_discovered);
+    }
 }

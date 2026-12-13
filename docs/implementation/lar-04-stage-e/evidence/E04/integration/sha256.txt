@@ -1,0 +1,13 @@
+a127bcc626fd85e57b70327df3354e4d3dd893f425cfa606acbe244b4057c815 docs/implementation/lar-04-stage-e/evidence/E04/integration/archive-A.log
+d34d3514764fa378b7d466442a468daa589daae987070caf77f2691c90f3fc3e docs/implementation/lar-04-stage-e/evidence/E04/integration/build-verification.log
+37ae59158df496da57c0fe6014bc1ac79640470f9120be8191659bc5897dd49d docs/implementation/lar-04-stage-e/evidence/E04/integration/e04-integrated-A.log
+f1d75eacdc3f7eb26ab3d628b1102520a1c85d776b8cf4695e9bf12bd713befc docs/implementation/lar-04-stage-e/evidence/E04/integration/e04-integrated-B.log
+df479239e18e62f0c6fc974a44339e636a6bbc0bcda7fba25c9f029edc6c1771 docs/implementation/lar-04-stage-e/evidence/E04/integration/integration-final-identity.log
+a3d7b398b0e98ca7093ef2a401f720369f999dd91ffb5d9576bfd12bad568879 docs/implementation/lar-04-stage-e/evidence/E04/integration/test-artifacts.log
+66a2dba2839efd24ad29b5c0c09de4515d395640369a5a21e900caa2073dc6a6 docs/implementation/lar-04-stage-e/evidence/E04/integration/test-coding-agent.log
+6c7556805df93de5189a90f0d46b224cfb0977c78384e702251aab95d795eb40 docs/implementation/lar-04-stage-e/evidence/E04/integration/test-core.log
+8594901420c10c6c9c5dc67275eb6df366d36ccf88eaa8a698c104e22f84a4e9 docs/implementation/lar-04-stage-e/evidence/E04/integration/test-plugin.log
+fd27693651280945bb9da0a14e3ab8abf8b79a16381ae290715fb9ab3f16c339 docs/implementation/lar-04-stage-e/evidence/E04/integration/test-registry.log
+36e9761a722f5a35c5c5bdfbfa8d9511fd712964ca3cf1e901cf41a8436c226f docs/implementation/lar-04-stage-e/evidence/E04/integration/test-runner.log
+8dda4bcb0cc008fee483ce55bfa76197f5c7caf1e9f90bdde2c710333f185596 docs/implementation/lar-04-stage-e/evidence/E04/integration/test-server.log
+72dea75304b6c2e059b3861ef6cf3140361b0f67f210bc80ee93768f306eca02 docs/implementation/lar-04-stage-e/evidence/E04/integration/test-trace.log

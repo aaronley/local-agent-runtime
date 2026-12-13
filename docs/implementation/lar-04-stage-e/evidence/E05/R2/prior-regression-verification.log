@@ -1,0 +1,21 @@
+registry PASS=21 EXIT=0
+core PASS=18 EXIT=0
+server PASS=19 EXIT=0
+trace PASS=41 EXIT=0
+plugin PASS=9 EXIT=0
+coding-agent PASS=4 EXIT=0
+runner PASS=92 EXIT=0
+R1_TOTAL=204 (prior actual run; not R2 re-execution)
+
+InputObject                                                                               SideIndicator
+-----------                                                                               -------------
+mcp_gateway::tests::e05_shared_schema_observation_is_not_a_scope_grant                    =>
+tests::mcp_gateway::e05_queued_effect_revocation_does_not_block_new_owner_or_replay       =>
+tests::mcp_gateway::e05_queued_owner_revocation_probe                                     =>
+tests::mcp_gateway::e05_runner_and_project_grant_partitions_at_admission                  =>
+webcodex_runner::mcp_gateway::tests::e05_initialize_guard_consumes_only_exact_response_id =>
+webcodex_runner::mcp_gateway::tests::e05_non_initialize_result_version_is_not_a_handshake =>
+webcodex_runner::mcp_gateway::tests::e05_supported_initialize_versions_list_and_call      =>
+
+
+E04_NAMES=195 R1_NAMES=202 ADDITIONS=7 REMOVALS=0

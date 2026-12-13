@@ -211,6 +211,205 @@ async fn bridge_enqueue_rechecks_owner_and_exact_runner_instance() {
 }
 
 #[tokio::test]
+async fn e05_runner_and_project_grant_partitions_at_admission() {
+    let registry = RunnerRegistry::default();
+    register_bridge_runner(&registry).await;
+    let mut project_a = auth_context(Some("alice"), false);
+    project_a.group = Some(RunnerAccessGroup::ProjectGrant("fixture-a".into()));
+    let mut project_b = project_a.clone();
+    project_b.group = Some(RunnerAccessGroup::ProjectGrant("fixture-b".into()));
+    let alice = auth_context(Some("alice"), false);
+    let bob = auth_context(Some("bob"), false);
+    registry
+        .register_with_auth(
+            bridge_registration(
+                "project-runner",
+                "project-instance",
+                Some(vec![bridge_provider("project-provider")]),
+            ),
+            Some(&project_a),
+        )
+        .await
+        .unwrap();
+    for (access, client, instance, provider) in [
+        (
+            &project_a,
+            "bridge-runner",
+            "bridge-instance",
+            "provider-instance",
+        ),
+        (
+            &project_b,
+            "project-runner",
+            "project-instance",
+            "project-provider",
+        ),
+        (
+            &alice,
+            "project-runner",
+            "project-instance",
+            "project-provider",
+        ),
+        (
+            &bob,
+            "bridge-runner",
+            "bridge-instance",
+            "provider-instance",
+        ),
+    ] {
+        assert!(registry
+            .enqueue_mcp_gateway(
+                client,
+                instance,
+                list_request(provider),
+                Some(access),
+                "fixture".into()
+            )
+            .await
+            .is_err());
+    }
+    assert!(registry.inner.lock().await.pending_by_id.is_empty());
+    let (_id, _receiver) = registry
+        .enqueue_mcp_gateway(
+            "project-runner",
+            "project-instance",
+            list_request("project-provider"),
+            Some(&project_a),
+            "fixture".into(),
+        )
+        .await
+        .unwrap();
+    let polled = registry
+        .poll(RunnerPollRequest {
+            client_id: "project-runner".into(),
+            runner_instance_id: "project-instance".into(),
+        })
+        .await
+        .unwrap();
+    assert!(polled.is_some(), "the registry partition itself is reachable by its matching group; root scope remains separate");
+}
+
+#[tokio::test]
+async fn e05_queued_owner_revocation_probe() {
+    let registry = RunnerRegistry::default();
+    register_bridge_runner(&registry).await;
+    let alice = auth_context(Some("alice"), false);
+    let (_id, receiver) = registry
+        .enqueue_mcp_gateway(
+            "bridge-runner",
+            "bridge-instance",
+            list_request("provider-instance"),
+            Some(&alice),
+            "fixture".into(),
+        )
+        .await
+        .unwrap();
+    // Synthetic bootstrap-authorized same-instance registration changes the
+    // owner while preserving the Runner/provider identity. No real credential.
+    let bootstrap = auth_context(None, true);
+    let mut registration = bridge_registration(
+        "bridge-runner",
+        "bridge-instance",
+        Some(vec![bridge_provider("provider-instance")]),
+    );
+    registration.owner = Some("bob".into());
+    registry
+        .register_with_auth(registration, Some(&bootstrap))
+        .await
+        .unwrap();
+    assert!(registry
+        .assert_runner_access(Some(&alice), "bridge-runner")
+        .await
+        .is_err());
+    let polled = registry
+        .poll(RunnerPollRequest {
+            client_id: "bridge-runner".into(),
+            runner_instance_id: "bridge-instance".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        polled.is_none(),
+        "queued work must not dispatch after the initiating owner's Runner access is lost"
+    );
+    let response = receiver.await.unwrap();
+    assert_eq!(response.dispatch_state, McpGatewayDispatchState::NotStarted);
+}
+
+#[tokio::test]
+async fn e05_queued_effect_revocation_does_not_block_new_owner_or_replay() {
+    let registry = RunnerRegistry::default();
+    register_bridge_runner(&registry).await;
+    let alice = auth_context(Some("alice"), false);
+    let bob = auth_context(Some("bob"), false);
+    let operation = McpGatewayRequest::ToolsCall {
+        provider_id: "provider".into(),
+        provider_instance_id: "provider-instance".into(),
+        name: "echo".into(),
+        arguments: serde_json::json!({}),
+        expected_schema: crate::mcp_gateway::McpGatewaySchemaObservation {
+            input_schema: serde_json::json!({"type":"object"}),
+            output_schema: None,
+            annotations: None,
+        },
+        allow_resource_links: false,
+        allow_embedded_resources: false,
+    };
+    let (old_id, old_receiver) = registry
+        .enqueue_mcp_gateway(
+            "bridge-runner",
+            "bridge-instance",
+            operation.clone(),
+            Some(&alice),
+            "fixture".into(),
+        )
+        .await
+        .unwrap();
+    let bootstrap = auth_context(None, true);
+    let mut registration = bridge_registration(
+        "bridge-runner",
+        "bridge-instance",
+        Some(vec![bridge_provider("provider-instance")]),
+    );
+    registration.owner = Some("bob".into());
+    registry
+        .register_with_auth(registration, Some(&bootstrap))
+        .await
+        .unwrap();
+    let (new_id, _new_receiver) = registry
+        .enqueue_mcp_gateway(
+            "bridge-runner",
+            "bridge-instance",
+            operation,
+            Some(&bob),
+            "fixture".into(),
+        )
+        .await
+        .unwrap();
+    let poll = || RunnerPollRequest {
+        client_id: "bridge-runner".into(),
+        runner_instance_id: "bridge-instance".into(),
+    };
+    let delivered = registry
+        .poll(poll())
+        .await
+        .unwrap()
+        .expect("new owner work remains deliverable");
+    assert_eq!(delivered.request_id, new_id);
+    assert_ne!(delivered.request_id, old_id);
+    let rejected = old_receiver.await.unwrap();
+    assert_eq!(rejected.dispatch_state, McpGatewayDispatchState::NotStarted);
+    assert_eq!(rejected.error.unwrap().code, "stale_runner");
+    assert!(registry.poll(poll()).await.unwrap().is_none());
+    assert!(!registry
+        .inner
+        .lock()
+        .await
+        .pending_by_id
+        .contains_key(&old_id));
+}
+
+#[tokio::test]
 async fn bridge_dequeue_rechecks_exact_runner_instance_after_replacement() {
     let registry = RunnerRegistry::default();
     register_bridge_runner(&registry).await;
@@ -358,11 +557,13 @@ async fn bridge_admission_rejects_missing_or_mismatched_fences_before_queue_muta
             runner_instance_id: "bridge-instance".into(),
             provider_id: "wrong-provider".into(),
             provider_instance_id: "provider-instance".into(),
+            access: Some(auth_context(Some("alice"), false)),
         }),
         PendingDispatchFence::McpGateway(McpGatewayDispatchFence {
             runner_instance_id: String::new(),
             provider_id: "demo".into(),
             provider_instance_id: "provider-instance".into(),
+            access: Some(auth_context(Some("alice"), false)),
         }),
     ]
     .into_iter()
@@ -509,6 +710,7 @@ async fn dispatched_bridge_disconnect_is_outcome_unknown_and_not_replayed() {
                     annotations: None,
                 },
                 allow_resource_links: false,
+                allow_embedded_resources: false,
             },
             Some(&alice),
             "test".to_string(),

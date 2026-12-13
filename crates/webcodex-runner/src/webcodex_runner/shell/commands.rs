@@ -99,6 +99,7 @@ pub(super) fn configured_shell_command(
     validate_shell_config(shell)?;
     let dialect = resolve_dialect(&shell.program, shell.dialect);
     let program = resolved_shell_program(&shell.program);
+    super::environment::validate_native_powershell_layers(&program, dialect, shell, None)?;
     let mut cmd = Command::new(program);
     for arg in &shell.args {
         cmd.arg(arg);
@@ -108,6 +109,11 @@ pub(super) fn configured_shell_command(
     // not add a process-group pre_exec here. ManagedChild creates the private
     // process group (Unix) / Job Object (Windows) at spawn time.
     apply_shell_environment(&mut cmd, shell)?;
+    super::environment::ensure_native_powershell_environment(
+        &mut cmd,
+        dialect,
+        shell.environment_mode == ShellEnvironmentMode::Inherit,
+    )?;
     Ok(cmd)
 }
 
@@ -124,6 +130,7 @@ pub(super) fn configured_prepared_shell_command(
     // not add a process-group pre_exec here. ManagedChild creates the private
     // process group (Unix) / Job Object (Windows) at spawn time.
     apply_env_snapshot(&mut cmd, &profile.env_snapshot);
+    super::environment::ensure_native_powershell_environment(&mut cmd, profile.dialect, false)?;
     Ok(cmd)
 }
 
@@ -161,6 +168,7 @@ pub(crate) fn configured_shell_job_command(
     validate_shell_config(shell)?;
     let dialect = resolve_dialect(&shell.program, shell.dialect);
     let program = resolved_shell_program(&shell.program);
+    super::environment::validate_native_powershell_layers(&program, dialect, shell, None)?;
     let mut cmd = Command::new(program);
     for arg in &shell.args {
         cmd.arg(arg);
@@ -169,6 +177,11 @@ pub(crate) fn configured_shell_job_command(
     // JobManager owns this process tree through ManagedChild; do not add
     // the legacy setsid pre_exec here. ManagedChild creates the private group.
     apply_shell_environment(&mut cmd, shell)?;
+    super::environment::ensure_native_powershell_environment(
+        &mut cmd,
+        dialect,
+        shell.environment_mode == ShellEnvironmentMode::Inherit,
+    )?;
     Ok(cmd)
 }
 
@@ -184,6 +197,7 @@ pub(crate) fn configured_prepared_shell_job_command(
     // JobManager owns this process tree through ManagedChild; do not add
     // the legacy setsid pre_exec here. ManagedChild creates the private group.
     apply_env_snapshot(&mut cmd, &profile.env_snapshot);
+    super::environment::ensure_native_powershell_environment(&mut cmd, profile.dialect, false)?;
     Ok(cmd)
 }
 
@@ -566,8 +580,12 @@ pub(super) fn resolve_process_program(
             program.to_string()
         };
         match crate::webcodex_runner::util::resolve_program_in_path(&resolved_input, &path) {
-            Some(crate::webcodex_runner::util::ResolvedProgram::Native(path)) => Ok(path.into_os_string()),
-            Some(crate::webcodex_runner::util::ResolvedProgram::Batch(path)) => Ok(path.into_os_string()),
+            Some(crate::webcodex_runner::util::ResolvedProgram::Native(path)) => {
+                Ok(path.into_os_string())
+            }
+            Some(crate::webcodex_runner::util::ResolvedProgram::Batch(path)) => {
+                Ok(path.into_os_string())
+            }
             None => Err(format!(
                 "structured process executable is unavailable or has an unsupported Windows extension: {program}"
             )),

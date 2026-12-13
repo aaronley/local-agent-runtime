@@ -481,6 +481,14 @@ Result 中的 recovery 字段只描述下一次**显式**调用的安全建议�
 hosted Server 可以通过同一个 `/mcp` 暴露 Runner-owned 本地 stdio MCP provider。有权限的 caller 使用单一 `mcp_tool` 来 list、describe、call 已配置 provider；provider process/instance identity 与 schema-revision state 都留在内部。
 
 在 Runner 的 `[mcp]` 中配置 provider。访问需要显式 `mcp:local` permission；hosted OAuth client 通过 `webcodex connect ... --oauth-local-mcp` opt in。Provider compatibility 细节见 [Runner](RUNNER.zh-CN.md#provider-side-gateway-v1-compatibility)。
+Provider 是 Runner 级资源，不是由 Project 选定的工具。新的 Gateway 调用必须同时
+满足适用 scope 与现有 Runner owner/group 授权。Project-share OAuth scope 和 Runner
+传输凭据不授予 `mcp:local`。有界 Schema 观察缓存按精确 Runner/Provider 实例/工具
+身份共享，记录 Schema 事实而不是调用者权限或同意；每次显式调用都独立检查访问权限，
+并在分发前重新验证 Provider Schema。Registry 在出队的同一锁内按当前注册状态复检
+入队时的 Runner 访问权限；分发前失去该权限的排队请求被拒绝。每次新请求入口检查
+凭据认证和 scope；保留的 Runner 权限投影并非实时令牌撤销监视器。撤权不能证明此前
+已经分发的效果已撤销；必须先核对不确定结果，而不是自动重放。
 
 ### Managed SSH resource 接入
 
@@ -887,3 +895,56 @@ Goal Plan 隐藏时目标轮询间隔为 30 秒，仍保留 75 秒观测租约�
 后续成功观测满足全部现有资格检查。隐藏/显示、卸载/重挂载及单独获授权的 Server
 重启应保留单飞协调与每个有效活动周期仅一个逻辑 Wake。关联该 Wake 的分发与精确
 消费；Host 接受不等于新模型回合。假时钟本地测试不能证明 ChatGPT 后台调度或无人确认续接。
+## Runner 管理的出站 MCP Provider
+
+Runner 可以通过 **stdio** 启动已配置的 MCP Provider，并由本地 MCP Gateway
+以受限形式提供其工具目录和工具结果。Gateway 使用官方 Rust rmcp SDK 处理
+协议消息，同时通过 WebCodex 自定义 Transport 保留 ManagedChild 对 Provider
+整个进程树的唯一所有权。
+
+当前出站能力有意保持为有限子集，而不是通用 MCP 客户端：
+
+- Provider 启动时协商采用 initialize 的受支持 MCP 协议版本（2024-11-05、
+  2025-03-26、2025-06-18 或 2025-11-25）。版本守卫仅检查与实际 initialize
+  请求 ID 关联的响应，且在 notifications/initialized 之前执行。未知版本与
+  2026-07-28 无 initialize 生命周期不受支持。其他响应中名为 protocolVersion
+  的结果扩展并非协议协商。Gateway 另行校验服务端身份及工具能力。
+- tools/list 支持有界分页；执行 tools/call 前会重新校验当前工具 Schema。
+- 结果合同支持文本、受支持的图像、嵌入式文本/二进制资源和资源链接。嵌入式资源
+  与资源链接是增量结果类型，调用方必须显式启用；旧调用方仍使用封闭的旧结果合同。
+- SDK 负责 JSON-RPC 请求关联和协议生命周期。Provider 发起的通知与协议请求在协议层
+  处理，但不会被暴露为通用的、模型可见的进度事件流。Gateway 不提供通用的模型可见
+  Provider 取消操作；操作截止时间保持有界，可能已经分发后的超时或取消并非未执行的证据。
+- Provider 状态查询是被动的。可选诊断包含生命周期阶段、协商后的协议版本、
+  有界错误类别。进程存活不等于通信健康：管道或服务终止信号使当前连接失效，
+  状态查询不会隐式启动、ping、列工具、调用或重连。退役连接的 process_alive 表示
+  最后观测的直接子进程事实；未确认退出不能证明进程已经结束，确认直接子进程退出也
+  不等于进程树已归零。粗粒度 Healthy 表示可复用的
+  已初始化连接；只有 Ready 且 tools_discovered 为真，才表示当前工具发现成功。
+  connection_generation 在精确的逻辑 Provider 实例内计数；成功时间和
+  last_successful_call_generation 仅记录合法、非业务错误的工具结果，可明确区分
+  旧代次的历史成功。没有代次字段的旧版诊断仍可读取，但不将其含义不明的成功时间
+  投影为已确认成功。Provider stderr 持续排空但不保留文本；接收旧版 stderr 字段时
+  丢弃其内容，模型诊断不包含该字段。Runner 仅向既有诊断日志输出 stderr
+  流关闭时的数值统计。Server 对 Runner 桥接错误仅投影有限错误类别及固定说明，
+  不逐字返回原始错误细节；完整工具请求 Trace 仅记录 MCP Runner 结果接受元数据，
+  不保存原始桥接响应体。合法、已授权的工具业务结果仍交给调用者。
+- 发生超时或执行结果不确定时，不会自动重放工具调用。致命传输/协议故障使连接退役；
+  已关联但被拒绝的结果可能仍允许复用连接，不代表工具效果已确定。后续显式请求
+  可以重新连接，并且必须在分发前重新校验工具 Schema。
+
+Gateway 并不是通用 MCP 代理：当前不单独暴露 resources/* 或 prompts/* 操作。
+当前出站 Provider 实现也不包含原生 Streamable HTTP 传输；通过外部 stdio 适配器
+接入不等于原生 HTTP 支持。
+
+Gateway 回归测试使用受控 Fake Provider，其中包括模拟 GitHub MCP 文件读取所用
+EmbeddedResource 行为的测试夹具。这些测试验证 WebCodex 对结果类型和故障恢复合同
+的处理，不代表已经完整符合 MCP 全部规范，也不代表已经对所有第三方 Provider
+完成真实环境验收。
+### 通过 npx 启动 Provider 的运行环境要求
+
+对于通过 npx 启动的 Provider，应通过 env_from_env 显式映射
+npm_config_cache，将其指向可写且隔离的缓存目录。Runner 会清理继承的进程环境；
+在冷启动或并发访问时依赖宿主默认 npm 缓存，可能导致启动失败。Stage D 在
+Windows 环境中观察到默认缓存触发 EPERM，改用独立可写缓存后启动恢复正常。
+长期运行的 Provider 应固定 npm 包版本，不应依赖持续变化的 @latest 标签。

@@ -1,0 +1,29 @@
+EXPECTED_R6_CHANGE crates/webcodex-core/src/mcp_gateway.rs
+PASS R4 crates/webcodex-runner/src/webcodex_runner/fake_mcp_gateway.rs
+EXPECTED_R6_CHANGE crates/webcodex-runner/src/webcodex_runner/mcp_gateway.rs
+EXPECTED_R6_CHANGE crates/webcodex-runner/src/webcodex_runner/mcp_gateway_tests.rs
+PASS R4 docs/MCP.md
+PASS R4 docs/MCP.zh-CN.md
+PASS R4 src/mcp_gateway.rs
+PASS R4 Cargo.lock
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R4-combined-regression.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R4-final-regression.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R4-final-trace.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R4-final-plugin.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R4-final-coding-agent.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R4-final-format.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/E04-R4-contract-errata.md
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/E04-R3-independent-review.md
+PASS R4 docs/implementation/lar-04-stage-e/E04-R2-result.md
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/independent-review.md
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R3-final-regression.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R3-supplement-regression.log
+PASS R4 docs/implementation/lar-04-stage-e/evidence/E04/R2-final-coding-agent.log
+PASS R5 docs/implementation/lar-04-stage-e/evidence/E04/R5-regression.log
+PASS R5 docs/implementation/lar-04-stage-e/evidence/E04/R5-trace.log
+PASS R5 docs/implementation/lar-04-stage-e/evidence/E04/R5-plugin.log
+PASS R5 docs/implementation/lar-04-stage-e/evidence/E04/R5-coding-agent.log
+PASS R5 docs/implementation/lar-04-stage-e/evidence/E04/R5-format.log
+PASS R5 docs/implementation/lar-04-stage-e/evidence/E04/R5-core-probe.log
+PASS R5 docs/implementation/lar-04-stage-e/evidence/E04/R5-artifact-identity.log
+R4_UNCHANGED=18 EXPECTED_R6_CHANGE=3 R5_LOGS=7

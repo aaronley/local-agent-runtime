@@ -1,0 +1,6 @@
+ARCHIVE_TARGET=e04-integrated-A
+aws_lc_0_44_0_crypto.lib EXACT_RECORDED_ARG_MEMBER_MATCH=True members=280
+libaws_lc_0_44_0_crypto.a EXACT_RECORDED_ARG_MEMBER_MATCH=True members=280
+libzstd.a EXACT_RECORDED_ARG_MEMBER_MATCH=True members=36
+zstd.lib EXACT_RECORDED_ARG_MEMBER_MATCH=True members=36
+exit=0

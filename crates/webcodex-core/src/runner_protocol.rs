@@ -1210,6 +1210,20 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub mcp_gateway_resource_links: bool = false;
     }
+    /// Additive capability for embedded resource content blocks in MCP tool results.
+    McpGatewayEmbeddedResources => RUNNER_CAPABILITY_MCP_GATEWAY_EMBEDDED_RESOURCES("mcp_gateway_embedded_resources"),
+    v2_baseline = false {
+        /// Older Runners omit this field and must not receive the new result variant.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub mcp_gateway_embedded_resources: bool = false;
+    }
+    /// Additive capability for passive, bounded MCP Provider diagnostics snapshots.
+    McpGatewayProviderDiagnostics => RUNNER_CAPABILITY_MCP_GATEWAY_PROVIDER_DIAGNOSTICS("mcp_gateway_provider_diagnostics"),
+    v2_baseline = false {
+        /// Older Runners omit this field and must not receive diagnostics opt-in requests.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub mcp_gateway_provider_diagnostics: bool = false;
+    }
     /// Runner-local durable managed SSH resource registry. Missing on older Runners
     /// is false and is never inferred from one-shot or persistent SSH execution.
     ManagedSshResources => RUNNER_CAPABILITY_MANAGED_SSH_RESOURCES("managed_ssh_resources"),
@@ -3107,6 +3121,8 @@ mod envelope_tests {
                 coding_agent_runs: false,
                 native_tool_plugins: false,
                 mcp_gateway_resource_links: false,
+                mcp_gateway_embedded_resources: false,
+                mcp_gateway_provider_diagnostics: false,
                 managed_ssh_resources: false,
                 runner_config_control: false,
                 instruction_runtime: false,
@@ -3237,6 +3253,25 @@ mod envelope_tests {
         let enabled: RunnerCapabilities =
             serde_json::from_str(r#"{"mcp_gateway_resource_links":true}"#).unwrap();
         assert!(enabled.supports(RunnerCapabilityId::McpGatewayResourceLinks));
+    }
+
+    #[test]
+    fn mcp_embedded_resources_and_provider_diagnostics_are_additive_wire_capabilities() {
+        let legacy: RunnerCapabilities = serde_json::from_str(r#"{"shell":true}"#).unwrap();
+        assert!(!legacy.mcp_gateway_embedded_resources);
+        assert!(!legacy.mcp_gateway_provider_diagnostics);
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_wire.get("mcp_gateway_embedded_resources").is_none());
+        assert!(legacy_wire
+            .get("mcp_gateway_provider_diagnostics")
+            .is_none());
+
+        let enabled: RunnerCapabilities = serde_json::from_str(
+            r#"{"mcp_gateway_embedded_resources":true,"mcp_gateway_provider_diagnostics":true}"#,
+        )
+        .unwrap();
+        assert!(enabled.supports(RunnerCapabilityId::McpGatewayEmbeddedResources));
+        assert!(enabled.supports(RunnerCapabilityId::McpGatewayProviderDiagnostics));
     }
 
     #[test]

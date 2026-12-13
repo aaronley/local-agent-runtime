@@ -222,7 +222,9 @@ pub(crate) fn capture_runner_result<T: Serialize>(request_id: &str, payload: &T)
     let Some(correlation) = lookup_request_correlation(request_id) else {
         return;
     };
-    if !full_trace_enabled() {
+    // A bridge envelope is not validated by the MCP-specific contract yet.
+    // Never persist its body (including mixed/invalid fields) in full trace.
+    if !full_trace_enabled() || correlation.runner_kind == "mcp_gateway" {
         let mut event = base_event(&correlation.trace_id, "tool_runner_result_accepted");
         merge_event_fields(
             &mut event,
@@ -247,6 +249,9 @@ pub(crate) fn capture_runner_result<T: Serialize>(request_id: &str, payload: &T)
 }
 
 pub(super) fn runner_result_trace_payload(kind: &str, payload: Value) -> Value {
+    if kind == "mcp_gateway" {
+        return json!({"kind": "mcp_gateway", "body_omitted": true});
+    }
     if kind != "ssh_resource" {
         return payload;
     }

@@ -138,6 +138,8 @@ impl JobManager {
         job_id: &str,
         mut delta: RunnerJobDelta,
     ) -> Option<(RunnerJobUpdateRequest, bool)> {
+        #[cfg(all(test, windows))]
+        super::p1_observer::attempted(job_id, delta.finished);
         let (update, semantic) = {
             let mut jobs = lock_unpoison(&self.jobs);
             let job = jobs.get_mut(job_id)?;
@@ -158,6 +160,12 @@ impl JobManager {
                 .timestamp()
                 .max(job.snapshot.created_at)
                 .max(job.snapshot.started_at.unwrap_or(job.snapshot.created_at));
+            #[cfg(all(test, windows))]
+            super::p1_observer::capture_chunks(
+                job_id,
+                delta.stdout_chunk.as_deref(),
+                delta.stderr_chunk.as_deref(),
+            );
             append_runner_stream(&mut job.snapshot.stdout, delta.stdout_chunk.as_deref());
             append_runner_stream(&mut job.snapshot.stderr, delta.stderr_chunk.as_deref());
             if let Some(max_bytes) = delta.stream_limit_bytes {
@@ -246,6 +254,8 @@ impl JobManager {
                 semantic,
             )
         };
+        #[cfg(all(test, windows))]
+        super::p1_observer::accepted(job_id, &update);
         self.prune_terminal_records();
         Some((update, semantic))
     }

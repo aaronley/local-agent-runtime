@@ -1,0 +1,113 @@
+   Compiling webcodex-build-info v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\crates\webcodex-build-info)
+   Compiling webcodex v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d)
+   Compiling webcodex-runner v0.5.1 (E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\crates\webcodex-runner)
+warning: unused import: `super::*`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:1:5
+  |
+1 | use super::*;
+  |     ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `ProjectValidationAction`, `ProjectValidationAdapter`, and `ProjectValidationRequest`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:3:5
+  |
+3 |     ProjectValidationAction, ProjectValidationAdapter, ProjectValidationRequest,
+  |     ^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `RunnerInvocationMetadata`, `RunnerJobValidationOperation`, and `RunnerOperation`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:6:5
+  |
+6 |     RunnerInvocationMetadata, RunnerJobValidationOperation, RunnerOperation,
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^
+
+warning: unused imports: `ShellJobContext` and `ShellJobValidationMetadata`
+ --> crates\webcodex-runner\src\webcodex_runner\job_manager_tests\node_json.rs:8:38
+  |
+8 | use webcodex_core::runner_protocol::{ShellJobContext, ShellJobValidationMetadata};
+  |                                      ^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `commit_candidates`
+ --> crates\webcodex-runner\src\webcodex_runner\project_format_tests.rs:3:5
+  |
+3 |     commit_candidates, format_candidates, format_candidates_with_deadline, handle, plan, replan,
+  |     ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `commands::configured_node_project_check_job_command`
+   --> crates\webcodex-runner\src\webcodex_runner\shell.rs:218:16
+    |
+218 | pub(crate) use commands::configured_node_project_check_job_command;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `configured_node_project_check_job_command` is never used
+   --> crates\webcodex-runner\src\webcodex_runner\shell\commands.rs:197:15
+    |
+197 | pub(crate) fn configured_node_project_check_job_command(
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `webcodex-runner` (bin "webcodex-runner" test) generated 7 warnings (run `cargo fix --bin "webcodex-runner" -p webcodex-runner --tests` to apply 6 suggestions)
+warning: function `cli_model_output_schema_for_test` is never used
+    --> src\mcp.rs:1687:15
+     |
+1687 | pub(crate) fn cli_model_output_schema_for_test(tool: &str) -> Value {
+     |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `webcodex` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 51.20s
+     Running unittests src\lib.rs (target\e04-tests\debug\deps\webcodex-84e88ed894cd47d8.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3884 filtered out; finished in 0.00s
+
+     Running unittests src\bin\webcodex-server.rs (target\e04-tests\debug\deps\webcodex_server-864e36b38d421c5d.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\e04-tests\debug\deps\webcodex_core-9107688c8493cc7c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 387 filtered out; finished in 0.00s
+
+     Running tests\apply_patch_matching_benchmark.rs (target\e04-tests\debug\deps\apply_patch_matching_benchmark-cc8b7e6e98a0a965.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\e04-tests\debug\deps\webcodex_runner-ea9bf1ccf512e0da.exe)
+
+running 2 tests
+test webcodex_runner::mcp_gateway::tests::independent_e04_rejects_impossible_generation_shapes ... FAILED
+test webcodex_runner::mcp_gateway::tests::independent_e04_terminal_stage_survives_successful_phase_transition ... FAILED
+
+failures:
+
+---- webcodex_runner::mcp_gateway::tests::independent_e04_rejects_impossible_generation_shapes stdout ----
+
+thread 'webcodex_runner::mcp_gateway::tests::independent_e04_rejects_impossible_generation_shapes' (2008) panicked at crates\webcodex-runner\src\webcodex_runner\mcp_gateway_tests.rs:1121:9:
+configured after a connection attempt
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- webcodex_runner::mcp_gateway::tests::independent_e04_terminal_stage_survives_successful_phase_transition stdout ----
+
+thread 'webcodex_runner::mcp_gateway::tests::independent_e04_terminal_stage_survives_successful_phase_transition' (44512) panicked at crates\webcodex-runner\src\webcodex_runner\mcp_gateway_tests.rs:1164:5:
+assertion `left == right` failed
+  left: Some("idle")
+ right: Some("tools_list")
+
+
+failures:
+    webcodex_runner::mcp_gateway::tests::independent_e04_rejects_impossible_generation_shapes
+    webcodex_runner::mcp_gateway::tests::independent_e04_terminal_stage_survives_successful_phase_transition
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1117 filtered out; finished in 0.67s
+
+error: test failed, to rerun pass `-p webcodex-runner --bin webcodex-runner`

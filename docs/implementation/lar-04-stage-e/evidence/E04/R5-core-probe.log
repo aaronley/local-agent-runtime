@@ -1,0 +1,17 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.9.2
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+rustc exit=0
+control_zero_call_failure: REJECT
+control_old_success: ACCEPT
+spawning_current_success: ACCEPT
+spawned_current_success: ACCEPT
+initializing_current_success: ACCEPT
+spawning_negotiated_version: ACCEPT
+spawning_call_failure: ACCEPT
+probe exit=0
+2D26BC848067D154914410313B3D5BC7DA100489EA994BE0A75A4D39A90515B3 E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-tests\debug\deps\libwebcodex_core-150879aa5fc6627e.rlib
+E56F0E23ACA5219A2820B8B0A853C3A654D3026DDF371095F0DFC0FB66EF3902 E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-temp\r5-core-probe.rs
+3D9A01E6C3340180059420C6C7D3FFF15F4AC8882D482395C31A6B4416691BAA E:\agent-proj\.webcodex-worktrees\local-agent-runtime-260c7e6e-203ee2b5-bacd4a6d\target\e04-temp\r5-core-probe.exe

@@ -248,9 +248,680 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Reject an application execution alias before it can activate a process
+/// outside the caller's Job Object. Inspect the reparse point itself, not an
+/// application launched through it. Ordinary symbolic links are followed only
+/// for this check; the configured launch path is never changed.
+#[cfg(windows)]
+pub fn reject_windows_app_execution_alias(path: &Path) -> std::io::Result<()> {
+    reject_windows_app_execution_alias_with(path, windows_reparse_tag, |path| {
+        std::fs::read_link(path)
+    })
+}
+
+// Filesystem observation is the only injected boundary. The production
+// classifier and bounded symlink traversal are shared by native and test paths.
+#[cfg(windows)]
+fn reject_windows_app_execution_alias_with(
+    path: &Path,
+    mut tag: impl FnMut(&Path) -> std::io::Result<Option<u32>>,
+    mut read_link: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_SYMLINK;
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        let Some(tag) = tag(&current)? else {
+            return Ok(());
+        };
+        reject_app_execution_tag(tag)?;
+        if tag != IO_REPARSE_TAG_SYMLINK {
+            return Ok(());
+        }
+        let target = read_link(&current)?;
+        current = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join(target)
+        };
+    }
+    Err(std::io::Error::other(
+        "executable symbolic link chain exceeds inspection limit",
+    ))
+}
+
+#[cfg(windows)]
+fn windows_reparse_tag(path: &Path) -> std::io::Result<Option<u32>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+    };
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(None);
+    }
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid executable path",
+        ));
+    }
+    name.push(0);
+    let mut info = WIN32_FIND_DATAW::default();
+    // SAFETY: name is NUL-terminated and info is an initialized output buffer.
+    let find = unsafe { FindFirstFileW(name.as_ptr(), &mut info) };
+    if find == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful FindFirstFileW handle is closed exactly once.
+    unsafe { FindClose(find) };
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Err(std::io::Error::other(
+            "executable reparse identity changed during inspection",
+        ));
+    }
+    Ok(Some(info.dwReserved0))
+}
+#[cfg(windows)]
+fn reject_app_execution_tag(tag: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_APPEXECLINK;
+    if tag == IO_REPARSE_TAG_APPEXECLINK {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Windows application execution aliases cannot guarantee managed process-tree ownership; configure a directly launchable executable",
+        ));
+    }
+    Ok(())
+}
+
+/// Select the direct program using the Windows std Command search order.
+/// The supplied PATH values are explicit child and parent PATH respectively.
+/// A selected candidate is inspected before use, including reparse tags.
+/// This is not an atomic binding against concurrent filesystem changes.
+#[cfg(windows)]
+pub fn resolve_windows_managed_program(
+    program: &OsStr,
+    child_path: Option<&OsStr>,
+    parent_path: Option<&OsStr>,
+) -> std::io::Result<PathBuf> {
+    resolve_windows_managed_program_with(
+        program,
+        child_path,
+        parent_path,
+        inspect_windows_candidate,
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf)),
+        windows_system_directory,
+    )
+}
+
+#[cfg(windows)]
+fn resolve_windows_managed_program_with(
+    program: &OsStr,
+    child_path: Option<&OsStr>,
+    parent_path: Option<&OsStr>,
+    mut inspect: impl FnMut(&Path) -> std::io::Result<Option<PathBuf>>,
+    app_directory: Option<PathBuf>,
+    mut system_directory: impl FnMut(bool) -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let bytes = program.as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || matches!(bytes.last(), Some(b'/' | b'\\')) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid executable path",
+        ));
+    }
+    let has_exe_suffix = bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe");
+    if bytes.iter().any(|b| matches!(b, b'/' | b'\\')) {
+        let original = Path::new(program);
+        if !has_exe_suffix {
+            let mut appended = program.to_os_string();
+            appended.push(".exe");
+            if let Some(path) = inspect(Path::new(&appended))? {
+                return Ok(path);
+            }
+        }
+        return inspect(original)?
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "managed executable not found"));
+    }
+    let mut name = program.to_os_string();
+    if !bytes.contains(&b'.') {
+        name.push(".exe");
+    }
+    fn search(
+        paths: &OsStr,
+        name: &OsStr,
+        inspect: &mut impl FnMut(&Path) -> std::io::Result<Option<PathBuf>>,
+    ) -> std::io::Result<Option<PathBuf>> {
+        for directory in std::env::split_paths(paths).filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(path) = inspect(&directory.join(name))? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+    if let Some(paths) = child_path {
+        if let Some(path) = search(paths, &name, &mut inspect)? {
+            return Ok(path);
+        }
+    }
+    if let Some(parent) = app_directory {
+        if let Some(path) = inspect(&parent.join(&name))? {
+            return Ok(path);
+        }
+    }
+    for windows_root in [false, true] {
+        let directory = system_directory(windows_root)?;
+        if let Some(path) = inspect(&directory.join(&name))? {
+            return Ok(path);
+        }
+    }
+    if let Some(paths) = parent_path {
+        if let Some(path) = search(paths, &name, &mut inspect)? {
+            return Ok(path);
+        }
+    }
+    Err(Error::new(
+        ErrorKind::NotFound,
+        "managed executable not found",
+    ))
+}
+#[cfg(windows)]
+fn inspect_windows_candidate(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES,
+    };
+    // Resolve relative paths against the launching process, not the child's
+    // working directory. Do not canonicalize: that would follow reparse points.
+    let path = std::path::absolute(path)?;
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid executable path",
+        ));
+    }
+    // std's resolver calls GetFileAttributesW without following symlinks.
+    // Its normalized long paths use a verbatim prefix; do the same here.
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    if name.len() >= 247 && !name.starts_with(&wide(r"\\?\")) && !name.starts_with(&wide(r"\??\")) {
+        if name.starts_with(&wide(r"\\.\")) {
+            let mut prefixed = wide(r"\\?\");
+            prefixed.extend_from_slice(&name[4..]);
+            name = prefixed;
+        } else if name.starts_with(&wide(r"\\")) {
+            let mut prefixed = wide(r"\\?\UNC\");
+            prefixed.extend_from_slice(&name[2..]);
+            name = prefixed;
+        } else {
+            let mut prefixed = wide(r"\\?\");
+            prefixed.extend_from_slice(&name);
+            name = prefixed;
+        }
+    }
+    name.push(0);
+    // SAFETY: name is NUL-terminated and valid for the duration of the call.
+    let attrs = unsafe { GetFileAttributesW(name.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let error = Error::last_os_error();
+        return if error.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            // Conservatively refuse inaccessible/ambiguous candidates.
+            Err(error)
+        };
+    }
+    // An existing directory is selected by std's attribute lookup too.
+    // Do not advance past it to a different executable.
+    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "managed executable candidate is a directory",
+        ));
+    }
+    // Failure to inspect an existing target is NOT a missing candidate.
+    reject_windows_app_execution_alias(&path)?;
+    Ok(Some(path))
+}
+
+/// Windows system directory from the native API, independent of PATH.
+#[cfg(windows)]
+pub fn windows_system_directory(windows_root: bool) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemDirectoryW, GetWindowsDirectoryW,
+    };
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: buffer is writable for the stated number of UTF-16 units.
+    let len = unsafe {
+        if windows_root {
+            GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32)
+        } else {
+            GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32)
+        }
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(std::io::Error::other(
+            "cannot inspect Windows executable search directory",
+        ));
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+}
+
+/// Preflight the exact direct target without rewriting Command or its argv.
+/// Explicit child PATH precedes the application/system paths; removing PATH
+/// or clearing the child environment does not suppress std's parent fallback.
+#[cfg(windows)]
+pub(crate) fn reject_command_app_execution_alias(
+    command: &std::process::Command,
+) -> std::io::Result<()> {
+    let child_path = command.get_envs().find_map(|(key, value)| {
+        key.to_str()
+            .filter(|key| key.eq_ignore_ascii_case("PATH"))
+            .and(value)
+    });
+    resolve_windows_managed_program(
+        command.get_program(),
+        child_path,
+        std::env::var_os("PATH").as_deref(),
+    )?;
+    Ok(())
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    // A subprocess fixture identifies the actual image selected by std. The
+    // outer test never changes process-global PATH or cwd.
+    #[test]
+    fn r2_resolver_image_fixture() {
+        if let Some(expected) = std::env::var_os("WEBCODEX_R2_EXPECTED_IMAGE") {
+            assert_eq!(
+                std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
+                std::fs::canonicalize(PathBuf::from(expected)).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn r2_resolver_matrix() {
+        use std::process::Command;
+        const MODE: &str = "WEBCODEX_R2_MATRIX";
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os(MODE).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let parent_paths = std::env::join_paths([
+                Path::new(""),
+                root.path().join("bin").as_path(),
+                Path::new(""),
+            ])
+            .unwrap();
+            let output = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "program::tests::r2_resolver_matrix",
+                    "--nocapture",
+                ])
+                .env(MODE, "1")
+                .env("PATH", parent_paths)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "matrix child failed: {:?}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("R2_MATRIX_PASS"));
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap();
+        let bin = cwd.join("bin");
+        let other = cwd.join("child-cwd");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let copy = |p: &Path| {
+            std::fs::copy(&exe, p).unwrap();
+        };
+        let check = |program: &OsStr, paths: Option<&OsStr>, expected: &Path, child_cwd: &Path| {
+            let selected = resolve_windows_managed_program(program, paths, None).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(&selected).unwrap(),
+                std::fs::canonicalize(expected).unwrap()
+            );
+            let mut command = Command::new(program);
+            if let Some(path) = paths {
+                command.env("PATH", path);
+            }
+            command
+                .current_dir(child_cwd)
+                .env("WEBCODEX_R2_EXPECTED_IMAGE", expected)
+                .args([
+                    "--exact",
+                    "program::tests::r2_resolver_image_fixture",
+                    "--nocapture",
+                ]);
+            reject_command_app_execution_alias(&command).unwrap();
+            let out = command.output().unwrap();
+            assert!(
+                out.status.success(),
+                "std selection disagreed for {:?}: {:?}\n{}\n{}",
+                program,
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        };
+        let dotted = cwd.join("r2-probe.special");
+        let dotted_exe = cwd.join("r2-probe.special.exe");
+        copy(&dotted);
+        copy(&dotted_exe);
+        check(dotted.as_os_str(), None, &dotted_exe, &other);
+        check(OsStr::new(r".\r2-probe.special"), None, &dotted_exe, &other);
+        std::fs::remove_file(&dotted_exe).unwrap();
+        check(dotted.as_os_str(), None, &dotted, &other);
+
+        let noext = cwd.join("r2-plain");
+        let noext_exe = cwd.join("r2-plain.exe");
+        copy(&noext);
+        copy(&noext_exe);
+        check(noext.as_os_str(), None, &noext_exe, &other);
+
+        // A current-directory decoy must never win an empty PATH entry.
+        let decoy = cwd.join("r2-unique-path-probe.exe");
+        let valid = bin.join("r2-unique-path-probe.exe");
+        copy(&decoy);
+        copy(&valid);
+        for paths in [
+            std::env::join_paths([Path::new(""), bin.as_path()]).unwrap(),
+            std::env::join_paths([cwd.join("missing").as_path(), Path::new(""), bin.as_path()])
+                .unwrap(),
+            std::env::join_paths([bin.as_path(), Path::new("")]).unwrap(),
+        ] {
+            check(
+                OsStr::new("r2-unique-path-probe"),
+                Some(&paths),
+                &valid,
+                &other,
+            );
+        }
+        let parent_paths = std::env::var_os("PATH").unwrap();
+        let selected = resolve_windows_managed_program(
+            OsStr::new("r2-unique-path-probe"),
+            None,
+            Some(&parent_paths),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(selected).unwrap(),
+            std::fs::canonicalize(&valid).unwrap()
+        );
+        for mode in ["inherit", "remove", "clear"] {
+            let mut command = Command::new("r2-unique-path-probe");
+            if mode == "remove" {
+                command.env_remove("PATH");
+            }
+            if mode == "clear" {
+                command.env_clear();
+                // The test image uses system DLLs. Preserve SystemRoot but
+                // deliberately do not restore PATH.
+                if let Some(root) = std::env::var_os("SystemRoot") {
+                    command.env("SystemRoot", root);
+                }
+            }
+            command
+                .current_dir(&other)
+                .env("WEBCODEX_R2_EXPECTED_IMAGE", &valid)
+                .args([
+                    "--exact",
+                    "program::tests::r2_resolver_image_fixture",
+                    "--nocapture",
+                ]);
+            reject_command_app_execution_alias(&command).unwrap();
+            let out = command.output().unwrap();
+            assert!(
+                out.status.success(),
+                "parent PATH {mode}: {:?}\n{}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+        let hidden = bin.join(".r2-probe");
+        copy(&hidden);
+        let paths = std::env::join_paths([bin.as_path()]).unwrap();
+        check(OsStr::new(".r2-probe"), Some(&paths), &hidden, &other);
+        // The same search must select the first existing directory, then
+        // reject it rather than continuing to a valid later executable.
+        let dir = cwd.join("directory-first");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("r2-unique-path-probe.exe")).unwrap();
+        let dirs = std::env::join_paths([dir.as_path(), bin.as_path()]).unwrap();
+        assert_eq!(
+            resolve_windows_managed_program(OsStr::new("r2-unique-path-probe"), Some(&dirs), None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            resolve_windows_managed_program(
+                OsStr::new("r2-certainly-missing-238c1e9"),
+                None,
+                Some(&paths)
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        println!("R2_MATRIX_PASS");
+    }
+
+    #[test]
+    fn closeout_injected_reparse_selection_and_errors() {
+        use std::io::{Error, ErrorKind};
+        use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_APPEXECLINK;
+        #[derive(Clone, Copy)]
+        enum Entry {
+            Native,
+            Alias,
+            Denied,
+            Missing,
+        }
+        let root = Path::new(r"C:\closeout-fixture");
+        for name in ["probe", "probe.special"] {
+            let original = root.join(name);
+            let appended = root.join(format!("{name}.exe"));
+            for (first, second, expected, visits) in [
+                (Entry::Alias, Entry::Native, Err(ErrorKind::Unsupported), 1),
+                (Entry::Native, Entry::Alias, Ok(appended.clone()), 1),
+                (Entry::Missing, Entry::Alias, Err(ErrorKind::Unsupported), 2),
+                (Entry::Missing, Entry::Native, Ok(original.clone()), 2),
+                (
+                    Entry::Denied,
+                    Entry::Native,
+                    Err(ErrorKind::PermissionDenied),
+                    1,
+                ),
+                (Entry::Missing, Entry::Missing, Err(ErrorKind::NotFound), 2),
+            ] {
+                let mut seen = Vec::new();
+                let actual = resolve_windows_managed_program_with(
+                    original.as_os_str(),
+                    None,
+                    None,
+                    |path| {
+                        seen.push(path.to_owned());
+                        let entry = if path == appended {
+                            first
+                        } else {
+                            assert_eq!(path, original);
+                            second
+                        };
+                        match entry {
+                            Entry::Native => Ok(Some(path.to_owned())),
+                            Entry::Alias => {
+                                reject_app_execution_tag(IO_REPARSE_TAG_APPEXECLINK)?;
+                                unreachable!()
+                            }
+                            Entry::Denied => {
+                                Err(Error::new(ErrorKind::PermissionDenied, "fixture"))
+                            }
+                            Entry::Missing => Ok(None),
+                        }
+                    },
+                    None,
+                    |_| panic!("qualified path must not search directories"),
+                )
+                .map_err(|e| e.kind());
+                assert_eq!(actual, expected);
+                assert_eq!(seen.len(), visits);
+                assert_eq!(seen[0], appended);
+                if visits == 2 {
+                    assert_eq!(seen[1], original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closeout_search_precedence_and_fail_closed() {
+        use std::io::{Error, ErrorKind};
+        use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_APPEXECLINK;
+        let root = Path::new(r"C:\closeout-fixture");
+        let child = root.join("child");
+        let app = root.join("app");
+        let sys = root.join("system");
+        let win = root.join("windows");
+        let parent = root.join("parent");
+        let child_paths = std::env::join_paths([Path::new(""), child.as_path()]).unwrap();
+        let parent_paths = std::env::join_paths([Path::new(""), parent.as_path()]).unwrap();
+        let candidates = [&child, &app, &sys, &win, &parent].map(|p| p.join("pwsh.exe"));
+        for (index, chosen) in candidates.iter().enumerate() {
+            for reject in [false, true] {
+                let mut seen = Vec::new();
+                let actual = resolve_windows_managed_program_with(
+                    OsStr::new("pwsh.exe"),
+                    Some(&child_paths),
+                    Some(&parent_paths),
+                    |path| {
+                        seen.push(path.to_owned());
+                        if path == chosen {
+                            if reject {
+                                reject_app_execution_tag(IO_REPARSE_TAG_APPEXECLINK)?;
+                            }
+                            return Ok(Some(path.to_owned()));
+                        }
+                        Ok(None)
+                    },
+                    Some(app.clone()),
+                    |root| Ok(if root { win.clone() } else { sys.clone() }),
+                )
+                .map_err(|e| e.kind());
+                assert_eq!(
+                    actual,
+                    if reject {
+                        Err(ErrorKind::Unsupported)
+                    } else {
+                        Ok(chosen.clone())
+                    }
+                );
+                assert_eq!(seen, candidates[..=index]);
+            }
+        }
+        let mut seen = Vec::new();
+        let denied = resolve_windows_managed_program_with(
+            OsStr::new("pwsh.exe"),
+            Some(&child_paths),
+            Some(&parent_paths),
+            |path| {
+                seen.push(path.to_owned());
+                Err(Error::new(ErrorKind::PermissionDenied, "fixture"))
+            },
+            Some(app),
+            |_| panic!("must stop on an inaccessible candidate"),
+        )
+        .unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(seen, vec![candidates[0].clone()]);
+    }
+
+    #[test]
+    fn closeout_reparse_chain_uses_production_traversal_without_privilege() {
+        use std::io::{Error, ErrorKind};
+        use windows_sys::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_APPEXECLINK, IO_REPARSE_TAG_SYMLINK,
+        };
+        let root = Path::new(r"C:\closeout-fixture");
+        let first = root.join("first.exe");
+        let second = root.join("second.exe");
+        let last = root.join("last.exe");
+        for alias in [false, true] {
+            let mut seen = Vec::new();
+            let result = reject_windows_app_execution_alias_with(
+                &first,
+                |path| {
+                    seen.push(path.to_owned());
+                    if path == first || path == second {
+                        Ok(Some(IO_REPARSE_TAG_SYMLINK))
+                    } else {
+                        assert_eq!(path, last);
+                        Ok(alias.then_some(IO_REPARSE_TAG_APPEXECLINK))
+                    }
+                },
+                |path| {
+                    if path == first {
+                        Ok(PathBuf::from("second.exe"))
+                    } else {
+                        assert_eq!(path, second);
+                        Ok(last.clone())
+                    }
+                },
+            )
+            .map_err(|e| e.kind());
+            assert_eq!(
+                result,
+                if alias {
+                    Err(ErrorKind::Unsupported)
+                } else {
+                    Ok(())
+                }
+            );
+            assert_eq!(seen, vec![first.clone(), second.clone(), last.clone()]);
+        }
+        let denied = reject_windows_app_execution_alias_with(
+            &first,
+            |_| Ok(Some(IO_REPARSE_TAG_SYMLINK)),
+            |_| Err(Error::new(ErrorKind::PermissionDenied, "fixture")),
+        )
+        .unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+        let mut count = 0;
+        let cycle = reject_windows_app_execution_alias_with(
+            &first,
+            |_| {
+                count += 1;
+                Ok(Some(IO_REPARSE_TAG_SYMLINK))
+            },
+            |_| Ok(first.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(count, 16);
+        assert_eq!(cycle.kind(), ErrorKind::Other);
+    }
 
     fn temp_dir_with(name: &str, contents: &[u8]) -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
@@ -263,6 +934,21 @@ mod tests {
 
     fn pe_bytes() -> &'static [u8] {
         b"MZ\x90\x00fake"
+    }
+
+    #[test]
+    fn managed_launch_rejects_app_execution_tag_and_accepts_regular_executable() {
+        use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_APPEXECLINK;
+        assert_eq!(
+            reject_app_execution_tag(IO_REPARSE_TAG_APPEXECLINK)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        let (_temp, executable) = temp_dir_with("probe.exe", pe_bytes());
+        assert!(reject_windows_app_execution_alias(&executable).is_ok());
+        let command = std::process::Command::new(&executable);
+        assert!(reject_command_app_execution_alias(&command).is_ok());
     }
 
     #[test]

@@ -1231,20 +1231,27 @@ fn default_shell_program() -> String {
 
 #[cfg(windows)]
 pub(crate) fn default_windows_shell_program_for_path(path: Option<&std::ffi::OsStr>) -> String {
-    if windows_program_on_path("pwsh.exe", path) {
-        "pwsh.exe".to_string()
-    } else {
-        "powershell.exe".to_string()
+    use webcodex_process::{resolve_windows_managed_program, windows_system_directory};
+    // Bind the implicit choice to the inspected path. A later child PATH
+    // override cannot redirect this default to another executable. Explicit
+    // configuration is still honored without an automatic fallback.
+    if let Ok(program) = resolve_windows_managed_program("pwsh.exe".as_ref(), None, path) {
+        if let Some(program) = program.to_str() {
+            return program.to_owned();
+        }
     }
+    if let Ok(directory) = windows_system_directory(false) {
+        let program = directory.join("WindowsPowerShell/v1.0/powershell.exe");
+        // Preserve this system path even when the installation is missing or
+        // inaccessible; the managed launch guard will report the error rather
+        // than searching user PATH for a different fallback.
+        if let Some(program) = program.to_str() {
+            return program.to_owned();
+        }
+    }
+    // The native directory could not be determined: fail closed at launch.
+    String::new()
 }
-
-#[cfg(windows)]
-fn windows_program_on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
-    path.into_iter()
-        .flat_map(std::env::split_paths)
-        .any(|directory| directory.join(program).is_file())
-}
-
 #[cfg(windows)]
 fn default_shell_args() -> Vec<String> {
     vec![
@@ -2004,7 +2011,10 @@ fn validate_acp_config(config: &AcpConfig) -> Result<(), String> {
                 .iter()
                 .any(|existing| super::shell::env_keys_equal(existing, destination))
             {
-                return Err(format!("ACP agent '{}' env_from_env contains conflicting destination names for this platform", agent.id));
+                return Err(format!(
+                    "ACP agent '{}' env_from_env contains conflicting destination names for this platform",
+                    agent.id
+                ));
             }
             destinations.push(destination);
         }

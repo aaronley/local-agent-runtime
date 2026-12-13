@@ -130,13 +130,34 @@ fn invocation_envelope_supported_field_feedback_preserves_target_permissions_and
     );
     assert_eq!(arguments, json!({"project": "private-project-fixture"}));
 
-    let mut arguments = json!({
-        "_wc": {"record": "private-record-fixture", "ack_ref": "private-token-fixture"}
-    });
-    assert_eq!(
-        parse_mcp_invocation_envelope("sync_goal_plan", &mut arguments, true).unwrap_err(),
-        "unsupported _wc field 'ack_ref' for tool 'sync_goal_plan'; supported _wc fields: none"
-    );
+    // Each unsupported field must independently be rejected with exact,
+    // value-free feedback. Object traversal order is not a wire contract.
+    for (field, value) in [
+        ("record", "private-record-fixture"),
+        ("ack_ref", "private-token-fixture"),
+    ] {
+        let mut arguments = json!({"_wc": {field: value}});
+        assert_eq!(
+            parse_mcp_invocation_envelope("sync_goal_plan", &mut arguments, true).unwrap_err(),
+            format!("unsupported _wc field '{field}' for tool 'sync_goal_plan'; supported _wc fields: none")
+        );
+    }
+    for envelope in [
+        json!({"record": "private-record-fixture", "ack_ref": "private-token-fixture"}),
+        json!({"ack_ref": "private-token-fixture", "record": "private-record-fixture"}),
+    ] {
+        let mut arguments = json!({"_wc": envelope});
+        let err =
+            parse_mcp_invocation_envelope("sync_goal_plan", &mut arguments, true).unwrap_err();
+        assert!(
+            [
+                "unsupported _wc field 'ack_ref' for tool 'sync_goal_plan'; supported _wc fields: none",
+                "unsupported _wc field 'record' for tool 'sync_goal_plan'; supported _wc fields: none",
+            ]
+            .contains(&err.as_str()),
+            "unexpected unsupported-field feedback"
+        );
+    }
 }
 
 #[test]
