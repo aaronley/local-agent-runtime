@@ -77,11 +77,16 @@ struct Attempt {
 
 impl Attempt {
     fn observe_forwarding(&mut self, ready: bool) {
+        let recovered = !self.network_ready && ready;
         self.network_ready = ready;
         if !ready {
             self.discovery_task.take();
             self.discovery_verified = None;
             self.discovery_retry_delay = DISCOVERY_MIN_INTERVAL;
+        } else if recovered {
+            // Re-verify public OAuth discovery immediately once forwarding
+            // recovers instead of waiting out an earlier backoff window.
+            self.discovery_next_check = Instant::now();
         }
     }
 
@@ -1694,5 +1699,5 @@ impl Drop for CloudflareOwner {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

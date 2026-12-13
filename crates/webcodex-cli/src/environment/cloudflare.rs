@@ -220,15 +220,36 @@ pub(super) async fn configure(
         return serde_json::to_string_pretty(&result)
             .map_err(|_| "Could not encode Cloudflare configuration".into());
     }
-    let target = result
-        .profile
+    Ok(format_configure_summary(
+        id,
+        &result.profile,
+        &result.next_action,
+    ))
+}
+
+fn format_configure_summary(
+    id: &str,
+    profile: &webcodex_environment::TunnelProfileSnapshot,
+    next_action: &webcodex_environment::TunnelConfigurationNextAction,
+) -> String {
+    let target = profile
         .ingress_port
         .map(|port| format!("http://127.0.0.1:{port}"))
         .unwrap_or_else(|| "unavailable".into());
-    Ok(format!(
-        "{id}: Cloudflare profile saved (revision {}); local ingress {target}; next action {:?}",
-        result.profile.revision, result.next_action
-    ))
+    let mut output = format!(
+        "{id}: Cloudflare profile saved (revision {}); local ingress {target}; next action {next_action:?}",
+        profile.revision
+    );
+    match &profile.provider {
+        TunnelProvider::CloudflareQuick => output.push_str(
+            "\nNote: Cloudflare Quick Tunnel is for short-term development, trial, and diagnostics. Each new run issues a temporary origin and invalidates previous grants; update the MCP URL and authorize again after restarts. For long-lived connections, use --provider cloudflare_named.",
+        ),
+        TunnelProvider::CloudflareNamed { public_origin, .. } => output.push_str(&format!(
+            "\nNote: Cloudflare Named Tunnel ({public_origin}) is recommended for long-lived connections. Valid OAuth grants survive normal restarts while the origin, owner, and profile stay unchanged (expiry and revocation still apply)."
+        )),
+        TunnelProvider::Openai => {}
+    }
+    output
 }
 
 async fn control(
@@ -447,7 +468,7 @@ pub(super) async fn run_profile_action(
             .await?
         }
     };
-    render(value, json_output)
+    render(Some(&profile.provider), value, json_output)
 }
 
 pub(super) async fn run_control(
@@ -482,10 +503,14 @@ pub(super) async fn run_control(
     let response = control(&profile, oauth_request(input, id, &status)?).await?;
     // This explicit credential issuance command returns the first-time secret
     // once to its caller. Errors never echo response bodies or credential input.
-    render(response, input.json)
+    render(Some(&profile.provider), response, input.json)
 }
 
-fn render(value: Value, json_output: bool) -> Result<String, String> {
+fn render(
+    provider: Option<&TunnelProvider>,
+    value: Value,
+    json_output: bool,
+) -> Result<String, String> {
     if json_output {
         return serde_json::to_string_pretty(&value)
             .map_err(|_| "Could not encode Cloudflare result".into());
@@ -499,7 +524,88 @@ fn render(value: Value, json_output: bool) -> Result<String, String> {
         }
         return Ok(output);
     }
+    if let Ok(status) = serde_json::from_value::<SafeStatus>(value.clone()) {
+        return Ok(format_safe_status(provider, &status));
+    }
     serde_json::to_string_pretty(&value).map_err(|_| "Could not encode Cloudflare result".into())
+}
+
+fn format_safe_status(provider: Option<&TunnelProvider>, status: &SafeStatus) -> String {
+    let quick = matches!(provider, Some(TunnelProvider::CloudflareQuick));
+    let mode_label = match provider {
+        Some(TunnelProvider::CloudflareQuick) => {
+            "Cloudflare Quick Tunnel (short-term dev/trial/diagnostics)"
+        }
+        Some(TunnelProvider::CloudflareNamed { .. }) => {
+            "Cloudflare Named Tunnel (recommended for long-lived connections)"
+        }
+        _ => "Cloudflare Tunnel",
+    };
+    let applied = status
+        .applied_revision
+        .map(|rev| rev.to_string())
+        .unwrap_or_else(|| "none".into());
+    let mut lines = vec![
+        format!("Profile: {} ({mode_label})", status.profile_id),
+        format!(
+            "Lifecycle: {} (generation {}, revision {applied}/{})",
+            status.lifecycle, status.process_generation, status.configured_revision
+        ),
+        format!("Local target: {}", status.local_target),
+    ];
+    match (status.lifecycle.as_str(), status.public_origin.as_deref()) {
+        ("running", Some(origin)) => lines.push(format!("MCP URL: {origin}/mcp")),
+        ("disconnected", Some(origin)) => lines.push(format!(
+            "Origin: {origin} (forwarding disconnected; waiting for network recovery)"
+        )),
+        _ => {}
+    }
+    if let Some(reason) = status.reason_code.as_deref() {
+        lines.push(format!("Reason: {reason}"));
+    }
+    lines.push(format!(
+        "OAuth: configured={}, authorization_observed={}",
+        if status.oauth_configured { "yes" } else { "no" },
+        if status.observed_authorization {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
+    let guidance = match (quick, status.lifecycle.as_str()) {
+        (true, "running") => {
+            if let Some(origin) = status.public_origin.as_deref() {
+                format!(
+                    "Quick Tunnel is for short-term development, trial, and diagnostics. After each new run/temporary origin, update the MCP URL to {origin}/mcp in your client and authorize again. For long-lived connections, use --provider cloudflare_named."
+                )
+            } else {
+                "Quick Tunnel is for short-term development, trial, and diagnostics. Update the MCP URL and authorize again after each new run. For long-lived connections, use --provider cloudflare_named.".into()
+            }
+        }
+        (true, "disconnected") => {
+            "Forwarding is temporarily disconnected within the same generation. Waiting for network recovery preserves the current temporary origin and OAuth grants without re-authorizing or replaying Jobs. Stopping or starting a new run will rotate the origin and invalidate current grants.".into()
+        }
+        (true, "stopped" | "error") => {
+            "Quick Tunnel is not running and any previous Quick authorization is invalid. Starting a new run will issue a new temporary origin—update the MCP URL and authorize again. For long-lived connections, use --provider cloudflare_named.".into()
+        }
+        (true, _) => {
+            "Quick Tunnel is starting and verifying forwarding. Once running, copy the new temporary MCP URL and authorize your client. For long-lived connections, use --provider cloudflare_named.".into()
+        }
+        (false, "running") => {
+            "Named Tunnel uses a fixed origin for long-lived connections. Valid OAuth grants survive normal restarts while the origin, owner, and profile stay unchanged (expiry and revocation still apply).".into()
+        }
+        (false, "disconnected") => {
+            "Forwarding is temporarily disconnected within the same generation. Waiting for network recovery preserves valid OAuth grants and active Jobs without recreating or replaying unconfirmed tool calls.".into()
+        }
+        (false, "stopped" | "error") => {
+            "Named Tunnel is not running. Restarting with the same origin, owner, and profile preserves unexpired, unrevoked grants; changing origin, owner, or recreating the profile invalidates old grants.".into()
+        }
+        (false, _) => {
+            "Named Tunnel is starting and verifying forwarding to its fixed HTTPS origin.".into()
+        }
+    };
+    lines.push(format!("Guidance: {guidance}"));
+    lines.join("\n")
 }
 
 #[cfg(test)]

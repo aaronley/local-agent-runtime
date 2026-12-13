@@ -144,7 +144,7 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     : reason === "cloudflare_binary_unavailable" ? c("installCloudflared")
     : reason === "cloudflare_discovery_unavailable" || verifying || status?.lifecycle === "starting" || actionPending ? c("publicUrlPending")
     : registrationUnavailable ? c("registrationUnavailable")
-    : status?.lifecycle === "disconnected" ? c("publicUrlDisconnected")
+    : status?.lifecycle === "disconnected" ? c(quick ? "publicUrlDisconnectedQuick" : "publicUrlDisconnected")
     : status?.lifecycle === "stopped" ? c("publicUrlStopped")
     : c("publicUrlWaiting");
   const stateText = actionPending === "stop" ? c("stopping")
@@ -168,7 +168,9 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     </div>}
     {origin && dcr && !status?.observed_authorization && <p>{c("addInGemini")}</p>}
     {feedback && feedback !== "copied" && <p role="alert">{c(feedback)}</p>}
-    {quick && <p className="workspace-notice">{c("quickReauthorize")}</p>}
+    {!awaitingGeminiUrl && status?.lifecycle === "disconnected" && <p role="status" className="workspace-notice">{c(quick ? "publicUrlDisconnectedQuick" : "publicUrlDisconnected")}</p>}
+    {quick && (status?.lifecycle === "stopped" || status?.lifecycle === "error") && status.process_generation > 0 && <p role="status" className="workspace-notice">{c("quickStoppedNotice")}</p>}
+    {quick ? <p className="workspace-notice">{c("quickReauthorize")}</p> : <p className="field-help">{c("namedLongLivedHelp")}</p>}
     {unselectedService && <p className="workspace-notice">{c("cloudflareSelectService")}</p>}
     {!advanced && <p>{status?.oauth_configured ? c("oauthConfigured") : c("oauthNotConfigured")}</p>}
     {((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}

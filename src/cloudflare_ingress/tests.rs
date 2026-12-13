@@ -4,11 +4,14 @@ use crate::models::{
 };
 use crate::test_support::{seed_user, test_config_oauth2, test_db};
 use serde_json::json;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use webcodex_environment::EnvironmentStore;
 
 fn private_file(path: &std::path::Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    #[cfg(unix)]
     for parent in path
         .ancestors()
         .skip(1)
@@ -17,8 +20,18 @@ fn private_file(path: &std::path::Path, bytes: &[u8]) {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
+
+#[cfg(windows)]
+fn sync_materializations(root: &std::path::Path) {
+    let store = EnvironmentStore::open(root.to_path_buf()).unwrap();
+    webcodex_environment::materialize_cloudflare_tunnel_profiles(&store).unwrap();
+}
+
+#[cfg(not(windows))]
+fn sync_materializations(_root: &std::path::Path) {}
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -30,7 +43,10 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         // macOS temp_dir() may be reached through /var -> /private/var.
         // This fixture must use a physical path; production rejects symlink ancestors.
+        #[cfg(unix)]
         let physical_temp_root = dir.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let physical_temp_root = dir.path().to_path_buf();
         let root = physical_temp_root.join("environment");
         let store = EnvironmentStore::open(root.clone()).unwrap();
         let environment = json!({"schema_version":1,"environment_id":"fixture","username":"owner","runner_client_id":"runner","projects":[],"configured":true,
@@ -53,6 +69,7 @@ impl Fixture {
             b"WEBCODEX_TUNNEL_PROFILE_ID=quick\nWEBCODEX_TUNNEL_PROVIDER=cloudflare_quick\n",
         );
         private_file(&root.join("server/tunnels/quick/readiness.json"), b"{}");
+        sync_materializations(&root);
         let (_db_dir, db) = test_db();
         seed_user(&db, "owner");
         Self {
@@ -187,12 +204,14 @@ fn metadata_only_edit_keeps_the_verified_attempt_but_runtime_change_hides_it() {
     profiles[0]["name"] = json!("Renamed");
     profiles[0]["revision"] = json!(2);
     private_file(&catalog, &serde_json::to_vec(&profiles).unwrap());
+    sync_materializations(&control.root);
     let renamed = control.status("quick").unwrap();
     assert_eq!(renamed.configured_revision, 2);
     assert_eq!(renamed.applied_revision, Some(2));
     assert!(renamed.public_origin.is_some());
     profiles[0]["runtime_revision"] = json!(2);
     private_file(&catalog, &serde_json::to_vec(&profiles).unwrap());
+    sync_materializations(&control.root);
     let changed = control.status("quick").unwrap();
     assert!(changed.public_origin.is_none());
     assert_eq!(
@@ -359,6 +378,7 @@ async fn assert_stale_oauth_configuration_preserves_current_grants(replace_profi
     profiles[0]["host_mode"] = json!("standalone");
     profiles[0]["autostart"] = json!(true);
     private_file(&profiles_path, &serde_json::to_vec(&profiles).unwrap());
+    sync_materializations(&control.root);
 
     let (first, first_entry) = activate_quick_fixture(&control, "https://first.trycloudflare.com");
     let stale_request = json!({
@@ -404,6 +424,7 @@ async fn assert_stale_oauth_configuration_preserves_current_grants(replace_profi
         profiles[0]["revision"] = json!(2);
         profiles[0]["runtime_revision"] = json!(2);
         private_file(&profiles_path, &serde_json::to_vec(&profiles).unwrap());
+        sync_materializations(&control.root);
     }
 
     let service = Service::new(
@@ -611,6 +632,7 @@ async fn quick_forwarding_never_retries_an_identity_mismatch() {
 
 // These fixtures enter the final commit stage after the forwarding/Runner proofs.
 // They exercise the real setup.lock and admission fences, not a simulated TLS probe.
+#[cfg(unix)]
 async fn assert_admission_waiting<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
     std::future::poll_fn(|context| {
         assert!(future.as_mut().poll(context).is_pending());
@@ -619,6 +641,7 @@ async fn assert_admission_waiting<F: std::future::Future>(mut future: std::pin::
     .await;
 }
 
+#[cfg(unix)]
 fn assert_admission_closed(control: &CloudflareControl) {
     let entry = control
         .db
@@ -640,6 +663,7 @@ fn assert_admission_closed(control: &CloudflareControl) {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn embedded_admission_waits_for_a_short_configuration_lock() {
     let fixture = Fixture::new();
@@ -677,6 +701,7 @@ async fn embedded_admission_waits_for_a_short_configuration_lock() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn configuration_lock_deadline_keeps_admission_closed_and_standalone_immediate() {
     for (mode, standalone, expected_elapsed) in [
@@ -706,6 +731,7 @@ async fn configuration_lock_deadline_keeps_admission_closed_and_standalone_immed
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn configuration_lock_storage_error_is_immediate_and_not_busy() {
     let fixture = Fixture::new();
@@ -722,6 +748,7 @@ async fn configuration_lock_storage_error_is_immediate_and_not_busy() {
     assert_admission_closed(control);
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn admission_revalidates_profile_after_configuration_lock_wait() {
     for (field, value) in [
@@ -758,6 +785,7 @@ async fn admission_revalidates_profile_after_configuration_lock_wait() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn admission_wait_rejects_a_replaced_attempt() {
     let fixture = Fixture::new();
@@ -787,6 +815,7 @@ async fn admission_wait_rejects_a_replaced_attempt() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn cancelled_admission_wait_never_commits_in_the_background() {
     let fixture = Fixture::new();
@@ -925,6 +954,7 @@ async fn configured_listener_port_conflict_is_explicit_and_never_reallocated() {
             .unwrap()
             .as_bytes(),
     );
+    sync_materializations(&fixture.control.root);
     let (_, active_entry) =
         activate_quick_fixture(&fixture.control, "https://active.trycloudflare.com");
     let result = CloudflareOwner::from_root(
@@ -956,4 +986,5 @@ async fn configured_listener_port_conflict_is_explicit_and_never_reallocated() {
     );
 }
 
+mod lifecycle;
 mod registration;

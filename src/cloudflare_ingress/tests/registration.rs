@@ -21,6 +21,7 @@ fn enable_dcr(fixture: &Fixture) {
     let mut profiles: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     profiles[0]["oauth_dynamic_registration_enabled"] = true.into();
     private_file(&path, &serde_json::to_vec(&profiles).unwrap());
+    sync_materializations(&fixture.control.root);
 }
 
 fn form(pairs: &[(&str, &str)]) -> String {

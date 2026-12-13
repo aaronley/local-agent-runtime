@@ -387,4 +387,40 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     expect(api.cloudflareConnection.mock.calls.some(([request]) => request.action === "start")).toBe(false);
   });
 
+  it("recommends Named Tunnel for long-lived connections and positions Quick for short-term use in the editor", () => {
+    render(wrap(<ConnectionEditor profile={null} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
+    selectOption(screen.getByRole("combobox", { name: "Connection provider" }), "cloudflare_named");
+    expect(screen.getByText(/Recommended for long-lived connections/)).toBeInTheDocument();
+    selectOption(screen.getByRole("combobox", { name: "Connection provider" }), "cloudflare_quick");
+    expect(screen.getByText(/short-term development, trial, and diagnostics/)).toBeInTheDocument();
+    expect(screen.getByText(/Cloudflare Named Tunnel for long-lived connections/)).toBeInTheDocument();
+  });
+
+  it("distinguishes transient Quick disconnect recovery from Reconnect rotation and ended Quick runs", async () => {
+    api.cloudflareConnection.mockResolvedValue({
+      ...status,
+      lifecycle: "disconnected",
+      reason_code: "network_disconnected",
+      oauth_configured: true,
+      observed_authorization: true,
+    });
+    const view = render(card());
+    await screen.findByText("Forwarding disconnected");
+    expect(screen.getByText(/Waiting for network recovery keeps your current temporary address and authorization/)).toBeInTheDocument();
+    expect(screen.getByText(/clicking Reconnect starts a new run with a new MCP address/)).toBeInTheDocument();
+    view.unmount();
+
+    api.cloudflareConnection.mockResolvedValue({
+      ...status,
+      lifecycle: "error",
+      public_origin: null,
+      reason_code: "cloudflare_process_exited",
+      process_generation: 7,
+      registration_available: false,
+    });
+    render(card());
+    expect(await screen.findByText(/This Quick Tunnel run has ended and its previous authorization is no longer valid/)).toBeInTheDocument();
+    expect(screen.getByText(/update the MCP URL in your client and authorize again/)).toBeInTheDocument();
+  });
+
 });

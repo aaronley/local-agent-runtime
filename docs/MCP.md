@@ -72,7 +72,7 @@ On a regular self-hosted Server with a public HTTPS origin, an operator can enab
 
 ### Desktop Cloudflare setup
 
-In Desktop, use **Connections → Connect Gemini** for Quick setup or choose a fixed address. Follow the [Desktop steps](desktop-guide.md#connect-gemini-on-the-web) to authorize Gemini. The CLI instructions below are for isolated diagnostics.
+In Desktop, use **Connections → Connect Gemini** for a short-term Quick setup (development, trial, and diagnostics without a Cloudflare account) or choose **Use a fixed address** (Cloudflare Named Tunnel, recommended for long-lived connections). Follow the [Desktop steps](desktop-guide.md#connect-gemini-on-the-web) to authorize Gemini. The CLI instructions below are for isolated diagnostics.
 
 Use a persistent Desktop Environment with private Server authentication, a connected Runner belonging to its managed user, and a Cloudflare Quick or Named profile. In an isolated test Environment, add `--oauth-dcr true` to the local `webcodex environment configure-tunnel` command when creating the profile. For a profile already saved in Desktop, use its exact ID and current revision. For the example below, set `TEST_ENVIRONMENT` to the test Environment directory. Replace `trial` with the saved profile ID and `N` with its `configured_revision` or the revision returned by the initial save.
 

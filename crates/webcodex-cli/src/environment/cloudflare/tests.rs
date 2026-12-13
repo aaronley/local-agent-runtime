@@ -370,3 +370,134 @@ fn successful_control_projects_only_typed_safe_status_and_explicit_oauth_issuanc
     assert!(repeated["client_secret"].is_null());
     assert_eq!(repeated["already_configured"], true);
 }
+
+#[test]
+fn human_status_guidance_distinguishes_quick_vs_named_and_disconnected_vs_ended() {
+    let quick_provider = TunnelProvider::CloudflareQuick;
+    let named_provider = TunnelProvider::CloudflareNamed {
+        public_origin: "https://mcp.example.com".into(),
+        tunnel_id: "named-id".into(),
+    };
+    let running_quick = json!({
+        "profile_id": "trial",
+        "server_instance_id": "server-one",
+        "process_generation": 4,
+        "lifecycle": "running",
+        "public_origin": "https://fresh.trycloudflare.com",
+        "oauth_configured": true,
+        "observed_authorization": false,
+        "configured_revision": 2,
+        "applied_revision": 2,
+        "local_target": "http://127.0.0.1:34567",
+        "reason_code": null
+    });
+    // --json stays machine-readable JSON without prose.
+    let raw_json = render(Some(&quick_provider), running_quick.clone(), true).unwrap();
+    let parsed: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(parsed["public_origin"], "https://fresh.trycloudflare.com");
+
+    let quick_running_text = render(Some(&quick_provider), running_quick, false).unwrap();
+    assert!(quick_running_text.contains("short-term development, trial, and diagnostics"));
+    assert!(quick_running_text.contains("https://fresh.trycloudflare.com/mcp"));
+    assert!(quick_running_text.contains("authorize again"));
+    assert!(quick_running_text.contains("--provider cloudflare_named"));
+
+    let quick_disconnected = json!({
+        "profile_id": "trial",
+        "server_instance_id": "server-one",
+        "process_generation": 4,
+        "lifecycle": "disconnected",
+        "public_origin": "https://fresh.trycloudflare.com",
+        "oauth_configured": true,
+        "observed_authorization": true,
+        "configured_revision": 2,
+        "applied_revision": 2,
+        "local_target": "http://127.0.0.1:34567",
+        "reason_code": "network_disconnected"
+    });
+    let quick_disconnected_text = render(Some(&quick_provider), quick_disconnected, false).unwrap();
+    assert!(!quick_disconnected_text.contains("MCP URL:"));
+    assert!(quick_disconnected_text.contains("Waiting for network recovery preserves"));
+    assert!(quick_disconnected_text.contains("Stopping or starting a new run will rotate"));
+
+    let quick_exited = json!({
+        "profile_id": "trial",
+        "server_instance_id": "server-one",
+        "process_generation": 4,
+        "lifecycle": "error",
+        "public_origin": null,
+        "oauth_configured": true,
+        "observed_authorization": false,
+        "configured_revision": 2,
+        "applied_revision": null,
+        "local_target": "http://127.0.0.1:34567",
+        "reason_code": "cloudflare_process_exited"
+    });
+    let quick_exited_text = render(Some(&quick_provider), quick_exited, false).unwrap();
+    assert!(quick_exited_text.contains("previous Quick authorization is invalid"));
+    assert!(quick_exited_text.contains("update the MCP URL and authorize again"));
+    assert!(quick_exited_text.contains("cloudflare_process_exited"));
+
+    let named_running = json!({
+        "profile_id": "personal",
+        "server_instance_id": "server-one",
+        "process_generation": 9,
+        "lifecycle": "running",
+        "public_origin": "https://mcp.example.com",
+        "oauth_configured": true,
+        "observed_authorization": true,
+        "configured_revision": 1,
+        "applied_revision": 1,
+        "local_target": "http://127.0.0.1:34567",
+        "reason_code": null
+    });
+    let named_running_text = render(Some(&named_provider), named_running, false).unwrap();
+    assert!(named_running_text.contains("recommended for long-lived connections"));
+    assert!(named_running_text.contains("MCP URL: https://mcp.example.com/mcp"));
+    assert!(named_running_text.contains("survive normal restarts"));
+    assert!(named_running_text.contains("expiry and revocation still apply"));
+}
+
+#[test]
+fn configure_summary_recommends_named_for_long_lived_and_marks_quick_short_term() {
+    let quick_profile = webcodex_environment::TunnelProfileSnapshot {
+        oauth_dynamic_registration_enabled: false,
+        profile_id: "trial".into(),
+        configuration_id: Some("00000000-0000-4000-8000-000000000001".into()),
+        provider: TunnelProvider::CloudflareQuick,
+        ingress_port: Some(34567),
+        name: "Trial".into(),
+        tunnel_id: String::new(),
+        credential_present: false,
+        host_mode: TunnelHostMode::Embedded,
+        autostart: false,
+        revision: 1,
+        installed: false,
+        started: false,
+    };
+    let quick_summary = format_configure_summary(
+        "trial",
+        &quick_profile,
+        &webcodex_environment::TunnelConfigurationNextAction::RestartServer,
+    );
+    assert!(quick_summary.contains("short-term development, trial, and diagnostics"));
+    assert!(quick_summary.contains("--provider cloudflare_named"));
+
+    let named_profile = webcodex_environment::TunnelProfileSnapshot {
+        provider: TunnelProvider::CloudflareNamed {
+            public_origin: "https://mcp.example.com".into(),
+            tunnel_id: "named-id".into(),
+        },
+        profile_id: "personal".into(),
+        tunnel_id: "named-id".into(),
+        credential_present: true,
+        ..quick_profile
+    };
+    let named_summary = format_configure_summary(
+        "personal",
+        &named_profile,
+        &webcodex_environment::TunnelConfigurationNextAction::RestartServer,
+    );
+    assert!(named_summary.contains("recommended for long-lived connections"));
+    assert!(named_summary.contains("https://mcp.example.com"));
+}

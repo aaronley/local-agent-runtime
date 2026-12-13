@@ -276,7 +276,7 @@ http_headers = { "X-WebCodex-MCP-Surface" = "cli", "X-WebCodex-MCP-Profile" = "d
 
 ### Desktop Cloudflare 配置
 
-在 Desktop 使用 **连接 → 连接 Gemini** 可自动准备 Quick 连接，也可选择固定地址。普通用户请按[桌面连接步骤](desktop-guide.zh-CN.md#连接-gemini-网页版)完成 Gemini 首次授权。以下 CLI 步骤供隔离环境诊断。
+在 Desktop 使用 **连接 → 连接 Gemini** 可快速体验短期 Quick 连接（用于短期开发、试用与诊断，无需 Cloudflare 账号），长期连接推荐选择 **使用固定地址**（Cloudflare Named Tunnel）。普通用户请按[桌面连接步骤](desktop-guide.zh-CN.md#连接-gemini-网页版)完成 Gemini 首次授权。以下 CLI 步骤供隔离环境诊断。
 
 在独立测试环境中准备 Desktop 持久化 Environment，启用私有 Server 认证，连接属于托管用户的 Runner，并创建 Cloudflare Quick 或 Named Profile。新建时可在本地 `webcodex environment configure-tunnel` 命令中加上 `--oauth-dcr true`。若已通过 Desktop 保存 Profile，请使用其实际 ID 和当前修订号。将 `TEST_ENVIRONMENT` 设为测试 Environment 目录，以下命令中的 `trial` 替换为实际 Profile ID，`N` 替换为 `configured_revision` 或首次保存返回的修订号。
 

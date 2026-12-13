@@ -12,6 +12,19 @@ one active Cloudflare connection. Saved Cloudflare alternatives may coexist;
 only one can be selected for startup. Quick's generated origin is never saved in
 the desired configuration.
 
+## Choosing Named vs Quick
+
+- **Cloudflare Named Tunnel (`cloudflare_named`) — recommended for long-lived connections**:
+  Uses a fixed HTTPS origin and Tunnel identity. Normal restarts with the same
+  origin, owner, and profile incarnation keep unexpired, unrevoked OAuth grants
+  (token expiry, revocation, and identity/origin changes still apply).
+- **Cloudflare Quick Tunnel (`cloudflare_quick`) — short-term development, trial, and diagnostics only**:
+  Requires no Cloudflare account, but issues a temporary `*.trycloudflare.com`
+  origin per run. Stopping, crashing, or restarting Quick closes admission and
+  rotates the authorization epoch; old grants are invalidated by design, and
+  each new run requires updating the MCP URL and authorizing again. Do not use
+  Quick as the default path for long-lived connections.
+
 ## Configure and connect
 
 In Desktop, configure the persistent Runtime first. Add a connection, select
@@ -108,12 +121,21 @@ preserves the existing client and authorization grants.
 
 Desktop and CLI distinguish process/network state, OAuth configuration and an
 actually observed valid OAuth request. A successful transport probe does not
-prove that ChatGPT has connected. A temporary forwarding failure becomes
-`disconnected`; recovery keeps the same generation and OAuth grants. Stopping or
-crashing Quick immediately removes readiness and invalidates its current grants.
-After a new Quick URL, update the ChatGPT MCP address and authorize again. Named
-restarts with the same origin and owner preserve grants; a changed origin/owner,
-or deleting and recreating a profile, invalidates the old authorization.
+prove that ChatGPT or Gemini has connected.
+
+| Event | Lifecycle / reason | Authorization epoch & grants | Required action |
+|---|---|---|---|
+| Transient forwarding failure in same process & generation | `disconnected` (`network_disconnected`), then `running` on recovery | Epoch unchanged; existing grants preserved (Quick and Named) | Wait for network recovery; do not stop/restart Quick unnecessarily and do not replay unconfirmed tool calls |
+| `cloudflared` child exits or crashes | `error` (`cloudflare_process_exited`) or `cloudflare_owner_lost` | Admission closes immediately; Quick grants invalidated | Start a new run; for Quick, update MCP URL and authorize again |
+| Explicit user Stop | `stopped` | Admission closes immediately; Quick grants invalidated | Start a new run when ready; for Quick, update MCP URL and authorize again |
+| Quick new run (new temporary origin) | `running` with higher `process_generation` | New authorization epoch; previous access/refresh grants rejected | Update the client's MCP URL (`https://<new-origin>/mcp`) and authorize again |
+| Named normal restart (same origin, owner, profile incarnation) | `running` with higher `process_generation` | Epoch preserved; unexpired, unrevoked grants remain valid | Reuse existing client MCP URL and authorization (normal expiry/revocation still apply) |
+| Named origin, owner, or profile incarnation changes | `running` after profile update/recreation | Epoch rotated; old grants invalidated | Update client URL if origin changed and authorize again |
+| Disconnect after an effectful `tools/call` | `disconnected` / lost response | `OutcomeUnknown` preserved; no automatic replay | Inspect workspace/Job state via existing read/observe tools before deciding whether to act again |
+
+Stale callbacks carrying an old `server_instance_id` or old `process_generation`
+are rejected with `cloudflare_stale_attempt` and cannot mutate or overwrite an
+active Tunnel attempt.
 
 Removal verifies the stopped lifecycle owner, then records the exact Environment,
 profile incarnation and revision being retired. If private cleanup fails, retry

@@ -45,17 +45,20 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
       {!selected && <>
         <p>{c("geminiSetupHelp")}</p>
         <p className="field-help">{c("quickReauthorize")}</p>
-        <button type="button" className="primary-button" disabled={busy} onClick={() => onPrepare(null)}>{c("connectGemini")}</button>
+        <div className="connection-actions">
+          <button type="button" className="primary-button" disabled={busy} onClick={() => onPrepare(null)}>{c("connectGemini")}</button>
+          <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c("fixedAddress")}</button>
+        </div>
       </>}
       {selected && <CloudflareConnectionCard
         profile={selected} canStart={canStart} busy={busy} onEdit={() => onEdit(selected)} onDelete={() => onDelete(selected)}
         onRepair={onRepair} onRestartServer={onRestartServer} onEnableRegistration={() => onPrepare(selected)} />}
-      <details className="connection-details"><summary>{c("profileOptions")}</summary>
+      {selected && <details className="connection-details"><summary>{c("profileOptions")}</summary>
         {profiles.length > 1 && <label>{c("chooseProfile")} <select disabled={busy} value={selected?.id} onChange={event => setSelection({id: event.currentTarget.value})}>
           {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
         </select></label>}
         <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c(named ? "quickTrial" : "fixedAddress")}</button>
-      </details>
+      </details>}
     </>}
     <div className="connection-guide" aria-label={c("geminiSteps")}>
       <h3>{c("geminiSteps")}</h3>
