@@ -1372,3 +1372,58 @@ request_timeout_secs = 30
         assert!(error.contains(expected), "{error}");
     }
 }
+
+#[test]
+fn runner_config_loads_streamable_http_provider_without_stdio_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("agent.toml");
+    std::fs::write(
+        &path,
+        r#"
+server_url = "http://127.0.0.1:8000"
+token = "t"
+client_id = "oe"
+project_registry_dir = "project-registry"
+
+[policy]
+allowed_roots = ["."]
+
+[mcp]
+request_timeout_secs = 30
+
+[[mcp.providers]]
+id = "context7-remote"
+name = "Context7"
+transport = "streamable_http"
+url = "https://mcp.context7.com/mcp"
+bearer_token_env = "CONTEXT7_API_KEY"
+headers_from_env = { X-Context7-Workspace = "CONTEXT7_WORKSPACE" }
+timeout_secs = 25
+"#,
+    )
+    .unwrap();
+
+    let config = load_config(&path).unwrap();
+    assert_eq!(config.mcp_gateway.providers.len(), 1);
+    let provider = &config.mcp_gateway.providers[0];
+    assert_eq!(
+        provider.transport,
+        webcodex_core::mcp_gateway::McpGatewayTransportKind::StreamableHttp
+    );
+    assert_eq!(
+        provider.url.as_deref(),
+        Some("https://mcp.context7.com/mcp")
+    );
+    assert_eq!(
+        provider.bearer_token_env.as_deref(),
+        Some("CONTEXT7_API_KEY")
+    );
+    assert_eq!(
+        provider
+            .headers_from_env
+            .get("X-Context7-Workspace")
+            .map(String::as_str),
+        Some("CONTEXT7_WORKSPACE")
+    );
+    assert_eq!(provider.timeout_secs, Some(25));
+}

@@ -1224,6 +1224,14 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub mcp_gateway_provider_diagnostics: bool = false;
     }
+    /// Additive capability for remote Streamable HTTP MCP Provider diagnostics
+    /// (`transport = "streamable_http"`, `process_alive = false`, and remote HTTP failure codes).
+    McpGatewayRemoteDiagnostics => RUNNER_CAPABILITY_MCP_GATEWAY_REMOTE_DIAGNOSTICS("mcp_gateway_remote_diagnostics"),
+    v2_baseline = false {
+        /// Older Runners omit this field and must not receive remote diagnostics opt-in requests.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub mcp_gateway_remote_diagnostics: bool = false;
+    }
     /// Runner-local durable managed SSH resource registry. Missing on older Runners
     /// is false and is never inferred from one-shot or persistent SSH execution.
     ManagedSshResources => RUNNER_CAPABILITY_MANAGED_SSH_RESOURCES("managed_ssh_resources"),
@@ -3123,6 +3131,7 @@ mod envelope_tests {
                 mcp_gateway_resource_links: false,
                 mcp_gateway_embedded_resources: false,
                 mcp_gateway_provider_diagnostics: false,
+                mcp_gateway_remote_diagnostics: false,
                 managed_ssh_resources: false,
                 runner_config_control: false,
                 instruction_runtime: false,
@@ -3260,18 +3269,21 @@ mod envelope_tests {
         let legacy: RunnerCapabilities = serde_json::from_str(r#"{"shell":true}"#).unwrap();
         assert!(!legacy.mcp_gateway_embedded_resources);
         assert!(!legacy.mcp_gateway_provider_diagnostics);
+        assert!(!legacy.mcp_gateway_remote_diagnostics);
         let legacy_wire = serde_json::to_value(&legacy).unwrap();
         assert!(legacy_wire.get("mcp_gateway_embedded_resources").is_none());
         assert!(legacy_wire
             .get("mcp_gateway_provider_diagnostics")
             .is_none());
+        assert!(legacy_wire.get("mcp_gateway_remote_diagnostics").is_none());
 
         let enabled: RunnerCapabilities = serde_json::from_str(
-            r#"{"mcp_gateway_embedded_resources":true,"mcp_gateway_provider_diagnostics":true}"#,
+            r#"{"mcp_gateway_embedded_resources":true,"mcp_gateway_provider_diagnostics":true,"mcp_gateway_remote_diagnostics":true}"#,
         )
         .unwrap();
         assert!(enabled.supports(RunnerCapabilityId::McpGatewayEmbeddedResources));
         assert!(enabled.supports(RunnerCapabilityId::McpGatewayProviderDiagnostics));
+        assert!(enabled.supports(RunnerCapabilityId::McpGatewayRemoteDiagnostics));
     }
 
     #[test]

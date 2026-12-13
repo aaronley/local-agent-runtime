@@ -1,12 +1,17 @@
-//! Persistent Runner-owned stdio MCP providers for the built-in MCP gateway.
+//! Persistent Runner-owned stdio and Streamable HTTP MCP providers for the
+//! built-in MCP gateway.
 //!
-//! Each configured provider has one process-lifetime logical identity. Its stdio
+//! Each configured provider has one process-lifetime logical identity. Its
 //! connection is initialized lazily and reused while healthy. A fatal protocol/
 //! transport failure retires only that connection: the failed request is never
 //! replayed, while a later explicit request may establish a fresh connection
 //! under the same provider identity and revalidate tool schema before dispatch.
 
 use super::config::{McpGatewayConfig, McpGatewayProviderConfig, MCP_GATEWAY_MAX_CWD_BYTES};
+use super::mcp_gateway_http::{
+    build_pinned_http_client, mark_http_service_started, resolve_and_pin_endpoint,
+    resolve_streamable_http_headers, start_streamable_http_transport, StreamableHttpHandle,
+};
 #[cfg(windows)]
 use super::shell::env_keys_equal;
 use super::shell::is_sensitive_env_key;
@@ -32,7 +37,7 @@ use webcodex_core::mcp_gateway::{
     validate_tools_with_description_limit, McpGatewayContent, McpGatewayDispatchState,
     McpGatewayProvider, McpGatewayProviderDiagnostics, McpGatewayProviderPhase,
     McpGatewayProviderState, McpGatewayRequest, McpGatewayResponse, McpGatewayResponsePayload,
-    McpGatewayTool, McpGatewayToolResult, MCP_GATEWAY_MAX_MESSAGE_BYTES,
+    McpGatewayTool, McpGatewayToolResult, McpGatewayTransportKind, MCP_GATEWAY_MAX_MESSAGE_BYTES,
     MCP_GATEWAY_MAX_PROVIDER_MESSAGE_BYTES, MCP_GATEWAY_MAX_RESULT_BYTES,
     MCP_GATEWAY_MAX_TOOL_COUNT,
 };
@@ -118,12 +123,17 @@ enum SetupFault {
     MissingPeerInfo,
 }
 
+enum ProviderBackend {
+    Stdio(ManagedChild),
+    StreamableHttp(StreamableHttpHandle),
+}
+
 struct ProviderConnection {
-    // The RMCP service is dropped before its runtime and child. ManagedChild
-    // remains the sole owner of process-tree termination and reaping.
+    // The RMCP service is dropped before its runtime and backend. ManagedChild
+    // remains the sole owner of STDIO process-tree termination and reaping.
     client: RunningService<RoleClient, ClientConfig>,
     runtime: tokio::runtime::Runtime,
-    child: ManagedChild,
+    backend: ProviderBackend,
     reader_fault: Arc<Mutex<TerminalObservation>>,
     diagnostics: Arc<Mutex<ProviderObservation>>,
     terminated: bool,
@@ -136,7 +146,7 @@ struct ProviderTransport {
 }
 // The slot is owned by one connection attempt. All phase changes and
 // terminal publication serialize on this lock (diagnostics -> slot).
-struct TerminalObservation {
+pub(crate) struct TerminalObservation {
     stage: ProviderFailureStage,
     first: Option<(ProviderFailureStage, &'static str)>,
     service_started: bool,
@@ -145,7 +155,7 @@ struct TerminalObservation {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ReaderFault {
+pub(crate) enum ReaderFault {
     Malformed,
     TooLarge,
     Io,
@@ -153,6 +163,10 @@ enum ReaderFault {
     Stdin,
     NotificationFlood,
     UnsupportedProtocolVersion,
+    TlsFailed,
+    RedirectBlocked,
+    HttpAuthFailed,
+    HttpError,
 }
 
 struct ProviderFailure {
@@ -365,6 +379,7 @@ impl McpGatewayManager {
                 provider_id,
                 provider_instance_id,
                 include_diagnostics,
+                allow_remote_diagnostics,
             } => {
                 let Some((provider, _, _)) =
                     self.exact_provider(&provider_id, &provider_instance_id)
@@ -372,9 +387,12 @@ impl McpGatewayManager {
                     return stale_provider();
                 };
                 let (state, snapshot) = provider.status_snapshot();
+                let emit_diagnostics = include_diagnostics
+                    && (provider.config.transport != McpGatewayTransportKind::StreamableHttp
+                        || allow_remote_diagnostics);
                 McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
                     state,
-                    diagnostics: include_diagnostics.then_some(snapshot),
+                    diagnostics: emit_diagnostics.then_some(snapshot),
                 })
             }
             McpGatewayRequest::ToolsList {
@@ -527,6 +545,8 @@ impl Drop for McpGatewayManager {
 
 impl ProviderEntry {
     fn new(config: McpGatewayProviderConfig) -> Self {
+        let diagnostic_transport = (config.transport == McpGatewayTransportKind::StreamableHttp)
+            .then_some(McpGatewayTransportKind::StreamableHttp);
         Self {
             config,
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -534,6 +554,7 @@ impl ProviderEntry {
             session: Mutex::new(None),
             diagnostics: Arc::new(Mutex::new(ProviderObservation {
                 snapshot: McpGatewayProviderDiagnostics {
+                    transport: diagnostic_transport,
                     connection_generation: Some(0),
                     ..Default::default()
                 },
@@ -722,8 +743,12 @@ impl ProviderEntry {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or_else(|| ProviderFailure::not_started("provider_unavailable"))?;
+            let diagnostic_transport = (self.config.transport
+                == McpGatewayTransportKind::StreamableHttp)
+                .then_some(McpGatewayTransportKind::StreamableHttp);
             observation.snapshot = McpGatewayProviderDiagnostics {
                 phase: McpGatewayProviderPhase::Spawning,
+                transport: diagnostic_transport,
                 connection_generation: Some(generation),
                 last_successful_call_unix_ms: observation.snapshot.last_successful_call_unix_ms,
                 last_successful_call_generation: observation
@@ -733,8 +758,11 @@ impl ProviderEntry {
             };
             observation.reader_fault = None;
             drop(observation);
-            match ProviderConnection::spawn(&self.config, remaining, Arc::clone(&self.diagnostics))
-            {
+            match ProviderConnection::connect(
+                &self.config,
+                remaining,
+                Arc::clone(&self.diagnostics),
+            ) {
                 Ok(connection) => {
                     *session = Some(connection);
                 }
@@ -944,6 +972,203 @@ impl Drop for ProviderTransport {
 }
 
 impl ProviderConnection {
+    fn connect(
+        config: &McpGatewayProviderConfig,
+        timeout: Duration,
+        diagnostics: Arc<Mutex<ProviderObservation>>,
+    ) -> Result<Self, ProviderFailure> {
+        match config.transport {
+            McpGatewayTransportKind::Stdio => Self::spawn(config, timeout, diagnostics),
+            McpGatewayTransportKind::StreamableHttp => {
+                Self::connect_streamable_http(config, timeout, diagnostics)
+            }
+        }
+    }
+
+    fn connect_streamable_http(
+        config: &McpGatewayProviderConfig,
+        timeout: Duration,
+        diagnostics: Arc<Mutex<ProviderObservation>>,
+    ) -> Result<Self, ProviderFailure> {
+        let started = Instant::now();
+        let url = config
+            .url
+            .as_deref()
+            .ok_or_else(|| ProviderFailure::before_send("provider_endpoint_blocked"))?;
+        let secret_headers =
+            resolve_streamable_http_headers(config).map_err(ProviderFailure::before_send)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|_| {
+                setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Spawn,
+                    "provider_runtime_unavailable",
+                )
+            })?;
+        let (endpoint, extra_root_cert_der) = runtime
+            .block_on(resolve_and_pin_endpoint(url, timeout))
+            .map_err(|code| setup_failure(&diagnostics, ProviderFailureStage::Spawn, code))?;
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Spawn,
+                    "provider_timeout",
+                )
+            })?;
+        let client = build_pinned_http_client(&endpoint, remaining, extra_root_cert_der.as_deref())
+            .map_err(|code| setup_failure(&diagnostics, ProviderFailureStage::Spawn, code))?;
+        let reader_fault = Arc::new(Mutex::new(TerminalObservation {
+            stage: ProviderFailureStage::Initialize,
+            first: None,
+            service_started: false,
+            service_ended: false,
+            retiring: false,
+        }));
+        diagnostics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reader_fault = Some(Arc::clone(&reader_fault));
+
+        let (transport, handle) = start_streamable_http_transport(
+            &runtime,
+            client,
+            endpoint.url,
+            secret_headers,
+            Arc::clone(&reader_fault),
+        );
+        let client_config = ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("webcodex-runner-mcp-gateway", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
+
+        update_provider_diagnostics(&diagnostics, |snapshot| {
+            snapshot.phase = McpGatewayProviderPhase::Initializing;
+            snapshot.process_alive = false;
+            snapshot.transport_connected = true;
+        });
+
+        let setup = (|| {
+            if let Some(code) = terminal_fault(&reader_fault) {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    code,
+                ));
+            }
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| {
+                    setup_failure(
+                        &diagnostics,
+                        ProviderFailureStage::Initialize,
+                        "provider_timeout",
+                    )
+                })?;
+            let initialized = runtime.block_on(async {
+                tokio::time::timeout(remaining, client_config.serve(transport)).await
+            });
+            let client = match initialized {
+                Ok(Ok(client)) => {
+                    mark_http_service_started(&reader_fault);
+                    client
+                }
+                Ok(Err(_)) => {
+                    return Err(setup_failure(
+                        &diagnostics,
+                        ProviderFailureStage::Initialize,
+                        "provider_initialize_invalid",
+                    ));
+                }
+                Err(_) => {
+                    return Err(setup_failure(
+                        &diagnostics,
+                        ProviderFailureStage::Initialize,
+                        "provider_timeout",
+                    ));
+                }
+            };
+            let peer_info = client.peer().peer_info().ok_or_else(|| {
+                setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    "provider_initialize_invalid",
+                )
+            })?;
+            let negotiated_version = peer_info.protocol_version.clone();
+            if !ProtocolVersion::KNOWN_VERSIONS.contains(&negotiated_version)
+                || !negotiated_version.has_initialize()
+            {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    "provider_protocol_version_unsupported",
+                ));
+            }
+            if peer_info.capabilities.tools.is_none()
+                || peer_info.server_info.as_ref().is_none_or(|info| {
+                    info.name.trim().is_empty()
+                        || info.version.trim().is_empty()
+                        || info.name.len() > 128
+                        || info.version.len() > 128
+                        || info.name.chars().any(char::is_control)
+                        || info.version.chars().any(char::is_control)
+                })
+            {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    "provider_initialize_invalid",
+                ));
+            }
+            runtime.block_on(
+                client
+                    .peer()
+                    .set_response_cache_config(ClientCacheConfig::disabled()),
+            );
+            let negotiated_protocol_version = negotiated_version.to_string();
+            update_provider_diagnostics(&diagnostics, |snapshot| {
+                snapshot.phase = McpGatewayProviderPhase::Initialized;
+                snapshot.process_alive = false;
+                snapshot.transport_connected = true;
+                snapshot.protocol_initialized = true;
+                snapshot.tools_discovered = false;
+                snapshot.negotiated_protocol_version = Some(negotiated_protocol_version);
+                snapshot.failure_stage = None;
+                snapshot.error_code = None;
+            });
+            if let Some(code) = terminal_fault(&reader_fault) {
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Initialize,
+                    code,
+                ));
+            }
+            Ok(client)
+        })();
+        match setup {
+            Ok(client) => Ok(Self {
+                client,
+                runtime,
+                backend: ProviderBackend::StreamableHttp(handle),
+                reader_fault,
+                diagnostics,
+                terminated: false,
+            }),
+            Err(error) => {
+                handle.close_best_effort(&runtime);
+                Err(error)
+            }
+        }
+    }
+
     fn spawn(
         config: &McpGatewayProviderConfig,
         timeout: Duration,
@@ -1238,7 +1463,7 @@ impl ProviderConnection {
             Ok((client, runtime, reader_fault)) => Ok(Self {
                 client,
                 runtime,
-                child,
+                backend: ProviderBackend::Stdio(child),
                 reader_fault,
                 diagnostics,
                 terminated: false,
@@ -1445,8 +1670,13 @@ impl ProviderConnection {
     // Both passive status and explicit recovery use the same process facts.
     // Never turn an observation error into evidence of EOF or confirmed exit.
     fn observe_child(&mut self) -> Option<&'static str> {
-        let observation = self.child.try_wait().map(|status| status.is_some());
-        observe_provider_child(&self.diagnostics, observation)
+        match &mut self.backend {
+            ProviderBackend::Stdio(child) => {
+                let observation = child.try_wait().map(|status| status.is_some());
+                observe_provider_child(&self.diagnostics, observation)
+            }
+            ProviderBackend::StreamableHttp(_) => terminal_fault(&self.reader_fault),
+        }
     }
 
     fn record_failure(&self, stage: ProviderFailureStage, code: &'static str, fatal: bool) {
@@ -1464,13 +1694,23 @@ impl ProviderConnection {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retiring = true;
-        // ManagedChild remains the sole process-tree owner. Termination and
-        // reaping share one bounded deadline; the RMCP service/runtime are
-        // dropped immediately afterward and never outlive this child.
-        let exited = terminate_owned_provider_child(&mut self.child);
-        update_provider_diagnostics(&self.diagnostics, |snapshot| {
-            retire_provider_snapshot(snapshot, exited);
-        });
+        match &mut self.backend {
+            ProviderBackend::Stdio(child) => {
+                // ManagedChild remains the sole process-tree owner. Termination and
+                // reaping share one bounded deadline; the RMCP service/runtime are
+                // dropped immediately afterward and never outlive this child.
+                let exited = terminate_owned_provider_child(child);
+                update_provider_diagnostics(&self.diagnostics, |snapshot| {
+                    retire_provider_snapshot(snapshot, exited);
+                });
+            }
+            ProviderBackend::StreamableHttp(handle) => {
+                handle.close_best_effort(&self.runtime);
+                update_provider_diagnostics(&self.diagnostics, |snapshot| {
+                    retire_provider_snapshot(snapshot, true);
+                });
+            }
+        }
     }
 }
 
@@ -1642,10 +1882,14 @@ fn reader_fault_code(fault: ReaderFault) -> &'static str {
         ReaderFault::Stdin => "provider_stdin_failed",
         ReaderFault::NotificationFlood => "provider_notification_flood",
         ReaderFault::UnsupportedProtocolVersion => "provider_protocol_version_unsupported",
+        ReaderFault::TlsFailed => "provider_tls_failed",
+        ReaderFault::RedirectBlocked => "provider_redirect_blocked",
+        ReaderFault::HttpAuthFailed => "provider_http_auth_failed",
+        ReaderFault::HttpError => "provider_http_error",
     }
 }
 
-fn remember_terminal_fault(fault: &Mutex<TerminalObservation>, reason: ReaderFault) {
+pub(crate) fn remember_terminal_fault(fault: &Mutex<TerminalObservation>, reason: ReaderFault) {
     let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
     if !slot.retiring && slot.first.is_none() {
         slot.first = Some((slot.stage, reader_fault_code(reason)));
@@ -1654,7 +1898,7 @@ fn remember_terminal_fault(fault: &Mutex<TerminalObservation>, reason: ReaderFau
 
 // Local cancellation of an unfinished handshake is not a remote EOF.
 // If serve succeeds, any earlier service termination is promoted instead.
-fn remember_service_end(fault: &Mutex<TerminalObservation>) {
+pub(crate) fn remember_service_end(fault: &Mutex<TerminalObservation>) {
     let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
     slot.service_ended = true;
     if !slot.retiring && slot.service_started && slot.first.is_none() {
@@ -1662,7 +1906,7 @@ fn remember_service_end(fault: &Mutex<TerminalObservation>) {
     }
 }
 
-fn mark_service_started(fault: &Mutex<TerminalObservation>) {
+pub(crate) fn mark_service_started(fault: &Mutex<TerminalObservation>) {
     let mut slot = fault.lock().unwrap_or_else(|p| p.into_inner());
     slot.service_started = true;
     if !slot.retiring && slot.service_ended && slot.first.is_none() {
@@ -1829,13 +2073,13 @@ where
     result
 }
 #[derive(Default)]
-struct UnsolicitedWindow {
+pub(crate) struct UnsolicitedWindow {
     start: Option<Instant>,
     count: usize,
 }
 
 impl UnsolicitedWindow {
-    fn exceeded(&mut self, now: Instant) -> bool {
+    pub(crate) fn exceeded(&mut self, now: Instant) -> bool {
         if self
             .start
             .is_none_or(|start| now.duration_since(start) >= MCP_GATEWAY_UNSOLICITED_WINDOW)
@@ -1847,7 +2091,7 @@ impl UnsolicitedWindow {
         self.count > MCP_GATEWAY_MAX_IGNORED_NOTIFICATIONS
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.start = None;
         self.count = 0;
     }
@@ -1911,7 +2155,7 @@ fn provider_stdout_reader(
     }
 }
 
-fn validate_initialize_response_version(
+pub(crate) fn validate_initialize_response_version(
     value: &Value,
     initialize_request_id: &Mutex<Option<RequestId>>,
 ) -> Result<(), ReaderFault> {
@@ -2023,7 +2267,7 @@ fn drain_provider_stderr(mut stderr: impl Read) -> (u64, u64, bool) {
         }
     }
 }
-fn provider_request_id(message: &Value) -> Option<Value> {
+pub(crate) fn provider_request_id(message: &Value) -> Option<Value> {
     let object = message.as_object()?;
     if object.get("jsonrpc")?.as_str()? != "2.0"
         || object.contains_key("result")
@@ -2081,7 +2325,7 @@ fn read_bounded_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, Reade
     Ok(Some(line))
 }
 
-fn is_provider_notification(message: &Value) -> bool {
+pub(crate) fn is_provider_notification(message: &Value) -> bool {
     let Some(object) = message.as_object() else {
         return false;
     };

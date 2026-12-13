@@ -368,9 +368,9 @@ validate macOS; it is not evidence that every startup failure is resolved.
 See the [ACP run contract](agent/acp-coding-agent-run.md#6-runner-owned-acp-provider-configuration)
 for lifecycle and configuration boundaries.
 
-## Local MCP providers
+## Local and remote MCP providers
 
-The Runner can directly host persistent stdio MCP providers for WebCodex's built-in MCP gateway:
+The Runner can host persistent MCP providers for WebCodex's built-in MCP gateway over either local **stdio** (`transport = "stdio"`, default) or native remote **Streamable HTTP** (`transport = "streamable_http"`):
 
 ```toml
 [mcp]
@@ -384,7 +384,35 @@ executable = "/absolute/path/to/github-mcp-server"
 args = ["stdio"]
 env_from_env = { GITHUB_PERSONAL_ACCESS_TOKEN = "GITHUB_PERSONAL_ACCESS_TOKEN" }
 timeout_secs = 30
+
+[[mcp.providers]]
+id = "context7-remote"
+name = "Context7"
+transport = "streamable_http"
+url = "https://mcp.context7.com/mcp"
+# Optional: inject secret auth headers solely from Runner process env vars
+# (never put plaintext API keys or tokens in runner.toml):
+bearer_token_env = "CONTEXT7_API_KEY"
+# Or custom headers: headers_from_env = { CONTEXT7_API_KEY = "CONTEXT7_API_KEY" }
+timeout_secs = 30
 ```
+
+For Context7 over local stdio instead of remote Streamable HTTP, pin a concrete `@upstash/context7-mcp@<version>` package rather than `@latest` for reproducible starts, map only the required runtime variables (`PATH`, writable `npm_config_cache`, and optional `CONTEXT7_API_KEY` via `env_from_env`), and set `timeout_secs = 60` if cold `npx` package extraction is expected.
+
+### Remote Streamable HTTP transport (`transport = "streamable_http"`)
+
+Remote providers use an explicit `transport = "streamable_http"` entry and a static `https://` `url`. Never place a URL in `executable`, and do not mix stdio fields (`executable`, `args`, `cwd`, `env_from_env`) with Streamable HTTP fields (`url`, `bearer_token_env`, `headers_from_env`).
+
+The Runner enforces fail-closed network and secret boundaries for every Streamable HTTP provider:
+
+- **HTTPS and TLS**: only `https://` URLs without embedded credentials or fragments are accepted; TLS certificate verification via `rustls` + WebPKI roots is always enabled.
+- **No redirects**: HTTP `3xx` redirects are rejected (`provider_redirect_blocked`) and never followed.
+- **SSRF and DNS-rebinding defense**: localhost, `.local`, `.internal`, `.arpa`, and all non-public IPv4/IPv6 ranges (loopback, RFC 1918 private, link-local/IMDS `169.254.0.0/16`, CGNAT `100.64.0.0/10`, RFC 2544 `198.18.0.0/15`, ULA, etc.) are rejected both statically and after DNS resolution. Verified public IPs are pinned for the session with proxies disabled (`.no_proxy()`). Note: hosts using TUN fake-IP DNS (`198.18.0.0/15`) will intentionally fail closed with `provider_endpoint_blocked` unless DNS resolves the endpoint to its real public IP.
+- **Secret-only header injection**: `bearer_token_env` formats `Authorization: Bearer <value>` and `headers_from_env` maps non-reserved HTTP header names from Runner process environment variables at connection setup. WebCodex-sensitive env vars (`WEBCODEX_*`, `AUTHORIZATION`) are blocked, reserved transport headers cannot be overridden, and resolved values are never serialized, advertised, logged, or returned in diagnostics.
+- **Protocol and replay safety**: supports `application/json` and bounded `text/event-stream` (SSE) responses, `202 Accepted` notifications, optional `Mcp-Session-Id` tracking with best-effort `DELETE` on retirement, and `MCP-Protocol-Version` headers. Failures are isolated per provider, and any disconnect, timeout, or HTTP error after an effectful `tools/call` is sent returns `OutcomeUnknown` and retires the connection without automatic replay.
+- **Diagnostics**: remote HTTP providers report `transport = "streamable_http"` and `process_alive = false` (no local child process) when the Server negotiates `mcp_gateway_remote_diagnostics`; older Servers omit diagnostics for remote providers while keeping coarse status, `tools/list`, and `tools/call` working.
+
+### Local stdio transport (`transport = "stdio"`)
 
 The official GitHub MCP Server native binary uses the `stdio` subcommand and reads a PAT from `GITHUB_PERSONAL_ACCESS_TOKEN`; `GITHUB_TOKEN` is not its documented PAT variable. `env_from_env` maps the child-process variable on the left to a source variable in the Runner process on the right. That source must exist in the Runner process environment or Provider startup fails before the child is launched. The example maps the same name on both sides and never places the token value in `runner.toml` or command-line arguments. Add `--read-only` to `args` for a read-only deployment; `--tools=get_me` is useful for a narrowly scoped identity smoke test.
 
@@ -400,19 +428,20 @@ A provider connection starts on first real interaction and is reused while healt
 
 ### Provider-side gateway V1 compatibility
 
-The built-in Runner-to-provider gateway is intentionally a bounded stdio tool subset, not a transparent bridge to every MCP feature:
+The built-in Runner-to-provider gateway is intentionally a bounded tool subset (over stdio or Streamable HTTP), not a transparent bridge to every MCP feature:
 
-- provider-side tool behavior is based on MCP `2025-06-18`;
-- `tools/list` and `tools/call` are supported;
+- provider-side protocol negotiation requests MCP `2025-11-25` and accepts negotiated `2025-11-25`, `2025-06-18`, and `2025-03-26`; unsupported or no-initialize protocol versions are rejected before `notifications/initialized`;
+- `tools/list` (including bounded `nextCursor` pagination up to 8 pages) and `tools/call` are supported;
 - provider-originated ping requests (numeric or string IDs) receive empty JSON-RPC results even while idle; notifications receive no replies, with bounded flood protection;
 - well-formed unsupported provider callbacks receive JSON-RPC -32601 without granting sampling, roots, or elicitation capabilities; invalid messages and unknown response IDs remain fatal;
-- list pagination and end-to-end progress/cancellation forwarding are not supported;
+- end-to-end progress/cancellation forwarding is not supported;
 - `tools/list` keeps the 1 MiB catalog and 128-tool caps; the 4096-node JSON budget applies separately to each tool and the response envelope, while existing depth and per-schema limits remain in effect;
 - tool results support text plus standard bounded image content blocks, preserving provider content order; image data must be standard Base64 with MIME `image/png`, `image/jpeg`, or `image/webp`, and all image blocks in one result share a 4 MiB decoded-data cap;
 - `resource_link` content blocks preserve the provider URI, name, and optional resource metadata in that same order, within the existing 512 KiB non-image result budget and JSON structure limits; links are forwarded as data, without fetching their targets or adding downstream `resources/read` support;
-- `resource_link` in Runner-to-Server tool results is a separate rolling-wire capability (`mcp_gateway_resource_links`); a new Server opts in only for a Runner advertising it, and a new Runner treats an old Server's unmarked `tools/call` as legacy, returning a completed unsupported-content error rather than an undecodable wire payload;
+- bounded embedded `resource` content blocks (text or Base64 blob up to 512 KiB decoded) are preserved in order when negotiated via `mcp_gateway_embedded_resources`;
+- `resource_link`, embedded resources, passive provider diagnostics, and remote Streamable HTTP diagnostics are each gated by independent rolling-wire capabilities (`mcp_gateway_resource_links`, `mcp_gateway_embedded_resources`, `mcp_gateway_provider_diagnostics`, `mcp_gateway_remote_diagnostics`) so older Servers never receive undecodable wire shapes;
 - bounded `structuredContent` is preserved independently of image content;
-- audio, embedded resource, and unknown content block types remain unsupported.
+- audio and unknown content block types remain unsupported.
 
 Unsupported protocol/content shapes fail closed instead of being silently translated. This remains a bounded MCP tool subset, not a transparent media/resource bridge.
 

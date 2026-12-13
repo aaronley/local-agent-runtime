@@ -20,6 +20,7 @@ pub(crate) mod job_manager;
 pub(crate) mod lsp;
 pub(crate) mod managed_ssh;
 pub(crate) mod mcp_gateway;
+pub(crate) mod mcp_gateway_http;
 pub(crate) mod output;
 pub(crate) mod output_text;
 pub(crate) mod patches;

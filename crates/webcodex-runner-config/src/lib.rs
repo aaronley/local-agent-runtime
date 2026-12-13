@@ -421,6 +421,7 @@ pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, 
             // only by the running binary that implements their bounded wire paths.
             mcp_gateway_embedded_resources: false,
             mcp_gateway_provider_diagnostics: false,
+            mcp_gateway_remote_diagnostics: false,
             // Managed SSH resource lifecycle is likewise a running-binary
             // capability and is never implied by generated static SSH config.
             managed_ssh_resources: false,

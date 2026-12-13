@@ -7,6 +7,7 @@ fn mcp_gateway_register_request_projects_bounded_provider_inventory_without_loca
     cfg.mcp_gateway.providers = vec![webcodex_runner::config::McpGatewayProviderConfig {
         id: "local-tools".to_string(),
         name: "Local tools".to_string(),
+        transport: webcodex_core::mcp_gateway::McpGatewayTransportKind::Stdio,
         executable: "/private/operator/bin/local-tools-mcp".to_string(),
         args: vec!["--secret-profile".to_string()],
         cwd: Some("/private/operator/provider-workdir".to_string()),
@@ -14,6 +15,9 @@ fn mcp_gateway_register_request_projects_bounded_provider_inventory_without_loca
             "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
             "OPERATOR_GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
         )]),
+        url: None,
+        bearer_token_env: None,
+        headers_from_env: std::collections::BTreeMap::new(),
         timeout_secs: Some(5),
     }];
 
@@ -33,6 +37,38 @@ fn mcp_gateway_register_request_projects_bounded_provider_inventory_without_loca
     assert!(!serialized.contains("/private/operator/provider-workdir"));
     assert!(!serialized.contains("GITHUB_PERSONAL_ACCESS_TOKEN"));
     assert!(!serialized.contains("OPERATOR_GITHUB_PERSONAL_ACCESS_TOKEN"));
+
+    cfg.mcp_gateway
+        .providers
+        .push(webcodex_runner::config::McpGatewayProviderConfig {
+            id: "context7-remote".to_string(),
+            name: "Context7 Remote".to_string(),
+            transport: webcodex_core::mcp_gateway::McpGatewayTransportKind::StreamableHttp,
+            executable: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env_from_env: std::collections::BTreeMap::new(),
+            url: Some("https://mcp.context7.com/mcp?tenant=private-tenant".to_string()),
+            bearer_token_env: Some("OPERATOR_CONTEXT7_API_KEY".to_string()),
+            headers_from_env: std::collections::BTreeMap::from([(
+                "X-Context7-Key".to_string(),
+                "OPERATOR_CUSTOM_HEADER_KEY".to_string(),
+            )]),
+            timeout_secs: Some(30),
+        });
+    let body2 = build_register_request(&cfg, "runner-instance", 0);
+    let providers2 = body2
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.mcp_gateway_providers.as_ref())
+        .expect("MCP provider inventory");
+    assert_eq!(providers2.len(), 2);
+    let serialized2 = serde_json::to_string(providers2).unwrap();
+    assert!(!serialized2.contains("mcp.context7.com"));
+    assert!(!serialized2.contains("private-tenant"));
+    assert!(!serialized2.contains("OPERATOR_CONTEXT7_API_KEY"));
+    assert!(!serialized2.contains("OPERATOR_CUSTOM_HEADER_KEY"));
+    assert!(!serialized2.contains("X-Context7-Key"));
     assert!(!serialized.contains("timeout_secs"));
 }
 

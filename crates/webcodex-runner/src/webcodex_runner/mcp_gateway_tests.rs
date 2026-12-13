@@ -125,10 +125,14 @@ impl Fixture {
             providers: vec![McpGatewayProviderConfig {
                 id: "fake".to_string(),
                 name: "Fake provider".to_string(),
+                transport: McpGatewayTransportKind::Stdio,
                 executable: fake.path.to_string_lossy().to_string(),
                 args,
                 cwd,
                 env_from_env,
+                url: None,
+                bearer_token_env: None,
+                headers_from_env: BTreeMap::new(),
                 timeout_secs: provider_timeout_secs,
             }],
         });
@@ -153,6 +157,7 @@ impl Fixture {
             provider_id: provider.provider_id.clone(),
             provider_instance_id: provider.provider_instance_id.clone(),
             include_diagnostics: true,
+            allow_remote_diagnostics: false,
         })
     }
 
@@ -458,6 +463,7 @@ fn replacement_config(
         providers: vec![McpGatewayProviderConfig {
             id: id.to_string(),
             name: name.to_string(),
+            transport: McpGatewayTransportKind::Stdio,
             executable: fixture._fake.path.to_string_lossy().into_owned(),
             args: vec![
                 scenario.to_string(),
@@ -465,6 +471,9 @@ fn replacement_config(
             ],
             cwd: None,
             env_from_env: BTreeMap::new(),
+            url: None,
+            bearer_token_env: None,
+            headers_from_env: BTreeMap::new(),
             timeout_secs: None,
         }],
     }

@@ -228,7 +228,8 @@ impl Default for AcpConfig {
 }
 
 use webcodex_core::mcp_gateway::{
-    MCP_GATEWAY_DEFAULT_DESCRIPTION_BYTES, MCP_GATEWAY_MAX_ENV_MAPPINGS,
+    McpGatewayTransportKind, MCP_GATEWAY_DEFAULT_DESCRIPTION_BYTES, MCP_GATEWAY_MAX_ENV_MAPPINGS,
+    MCP_GATEWAY_MAX_HEADER_MAPPINGS,
 };
 const MCP_GATEWAY_MAX_ENV_NAME_BYTES: usize = 256;
 pub(crate) const MCP_GATEWAY_MAX_CWD_BYTES: usize = 4_096;
@@ -249,18 +250,36 @@ pub(crate) struct McpGatewayConfig {
 pub(crate) struct McpGatewayProviderConfig {
     pub(crate) id: String,
     pub(crate) name: String,
+    /// Explicit transport kind. Defaults to `stdio` for existing configs.
+    #[serde(default)]
+    pub(crate) transport: McpGatewayTransportKind,
+    /// Absolute host-local executable for `transport = "stdio"`.
+    #[serde(default)]
     pub(crate) executable: String,
     #[serde(default)]
     pub(crate) args: Vec<String>,
     /// Optional host-local working directory used exactly as `Command::current_dir`.
     #[serde(default)]
     pub(crate) cwd: Option<String>,
-    /// Explicit provider-env-key -> Runner-process-env-key mapping. Values are
-    /// resolved only immediately before spawn and are never advertised. On
-    /// Windows, the Runner separately supplies only the non-secret SYSTEMROOT
+    /// Explicit provider-env-key -> Runner-process-env-key mapping for `stdio`.
+    /// Values are resolved only immediately before spawn and are never advertised.
+    /// On Windows, the Runner separately supplies only the non-secret SYSTEMROOT
     /// bootstrap unless the operator explicitly maps that destination.
     #[serde(default)]
     pub(crate) env_from_env: BTreeMap<String, String>,
+    /// Static HTTPS endpoint URL for `transport = "streamable_http"`.
+    #[serde(default)]
+    pub(crate) url: Option<String>,
+    /// Optional Runner-process environment variable name holding a Bearer token
+    /// sent as `Authorization: Bearer <value>` for `transport = "streamable_http"`.
+    /// Plaintext tokens are never placed in `runner.toml`.
+    #[serde(default)]
+    pub(crate) bearer_token_env: Option<String>,
+    /// Explicit HTTP-header-name -> Runner-process-env-key mapping for
+    /// `transport = "streamable_http"`. Values are resolved only at connection
+    /// setup and are never advertised, logged, or stored in config.
+    #[serde(default)]
+    pub(crate) headers_from_env: BTreeMap<String, String>,
     /// Optional per-provider request deadline. When absent, inherit
     /// `mcp.request_timeout_secs`.
     #[serde(default)]
@@ -2104,84 +2123,164 @@ fn validate_mcp_gateway_config(config: &McpGatewayConfig) -> Result<(), String> 
         if !ids.insert(provider.id.as_str()) {
             return Err("mcp provider ids must be unique".to_string());
         }
-        if provider.executable.is_empty()
-            || provider.executable.len() > 1_024
-            || provider.executable.contains('\0')
-            || !Path::new(&provider.executable).is_absolute()
-        {
-            return Err(format!(
-                "mcp provider '{}' executable must be an absolute path of at most 1024 bytes",
-                provider.id
-            ));
-        }
-        if provider.args.len() > 64 {
-            return Err(format!(
-                "mcp provider '{}' args may contain at most 64 entries",
-                provider.id
-            ));
-        }
-        let mut total = 0usize;
-        for argument in &provider.args {
-            if argument.len() > 4_096 || argument.contains('\0') {
-                return Err(format!(
-                    "mcp provider '{}' contains an invalid argument",
-                    provider.id
-                ));
+        match provider.transport {
+            McpGatewayTransportKind::Stdio => {
+                if provider.url.is_some()
+                    || provider.bearer_token_env.is_some()
+                    || !provider.headers_from_env.is_empty()
+                {
+                    return Err(format!(
+                        "mcp stdio provider '{}' may not set streamable_http url, bearer_token_env, or headers_from_env",
+                        provider.id
+                    ));
+                }
+                if provider.executable.is_empty()
+                    || provider.executable.len() > 1_024
+                    || provider.executable.contains('\0')
+                    || !Path::new(&provider.executable).is_absolute()
+                {
+                    return Err(format!(
+                        "mcp provider '{}' executable must be an absolute path of at most 1024 bytes",
+                        provider.id
+                    ));
+                }
+                if provider.args.len() > 64 {
+                    return Err(format!(
+                        "mcp provider '{}' args may contain at most 64 entries",
+                        provider.id
+                    ));
+                }
+                let mut total = 0usize;
+                for argument in &provider.args {
+                    if argument.len() > 4_096 || argument.contains('\0') {
+                        return Err(format!(
+                            "mcp provider '{}' contains an invalid argument",
+                            provider.id
+                        ));
+                    }
+                    total = total.saturating_add(argument.len()).saturating_add(1);
+                }
+                if total > 16 * 1024 {
+                    return Err(format!(
+                        "mcp provider '{}' args exceed 16384 bytes",
+                        provider.id
+                    ));
+                }
+                if let Some(cwd) = provider.cwd.as_deref() {
+                    if cwd.is_empty()
+                        || cwd.len() > MCP_GATEWAY_MAX_CWD_BYTES
+                        || cwd.contains('\0')
+                        || !Path::new(cwd).is_absolute()
+                    {
+                        return Err(format!(
+                            "mcp provider '{}' cwd must be an absolute path of at most {MCP_GATEWAY_MAX_CWD_BYTES} bytes",
+                            provider.id
+                        ));
+                    }
+                }
+                if provider.env_from_env.len() > MCP_GATEWAY_MAX_ENV_MAPPINGS {
+                    return Err(format!(
+                        "mcp provider '{}' env_from_env may contain at most {MCP_GATEWAY_MAX_ENV_MAPPINGS} entries",
+                        provider.id
+                    ));
+                }
+                let mut destinations: Vec<&str> = Vec::with_capacity(provider.env_from_env.len());
+                for (destination, source) in &provider.env_from_env {
+                    if validate_mcp_gateway_env_name(destination).is_err()
+                        || validate_mcp_gateway_env_name(source).is_err()
+                    {
+                        return Err(format!(
+                            "mcp provider '{}' env_from_env contains an invalid environment variable name",
+                            provider.id
+                        ));
+                    }
+                    if super::shell::is_sensitive_env_key(destination)
+                        || super::shell::is_sensitive_env_key(source)
+                    {
+                        return Err(format!(
+                            "mcp provider '{}' env_from_env may not map WebCodex-sensitive environment variables",
+                            provider.id
+                        ));
+                    }
+                    if destinations
+                        .iter()
+                        .any(|existing| super::shell::env_keys_equal(existing, destination))
+                    {
+                        return Err(format!(
+                            "mcp provider '{}' env_from_env contains conflicting destination names for this platform",
+                            provider.id
+                        ));
+                    }
+                    destinations.push(destination);
+                }
             }
-            total = total.saturating_add(argument.len()).saturating_add(1);
-        }
-        if total > 16 * 1024 {
-            return Err(format!(
-                "mcp provider '{}' args exceed 16384 bytes",
-                provider.id
-            ));
-        }
-        if let Some(cwd) = provider.cwd.as_deref() {
-            if cwd.is_empty()
-                || cwd.len() > MCP_GATEWAY_MAX_CWD_BYTES
-                || cwd.contains('\0')
-                || !Path::new(cwd).is_absolute()
-            {
-                return Err(format!(
-                    "mcp provider '{}' cwd must be an absolute path of at most {MCP_GATEWAY_MAX_CWD_BYTES} bytes",
-                    provider.id
-                ));
+            McpGatewayTransportKind::StreamableHttp => {
+                if !provider.executable.is_empty()
+                    || !provider.args.is_empty()
+                    || provider.cwd.is_some()
+                    || !provider.env_from_env.is_empty()
+                {
+                    return Err(format!(
+                        "mcp streamable_http provider '{}' may not set stdio executable, args, cwd, or env_from_env",
+                        provider.id
+                    ));
+                }
+                let Some(url) = provider.url.as_deref() else {
+                    return Err(format!(
+                        "mcp streamable_http provider '{}' requires an https url",
+                        provider.id
+                    ));
+                };
+                super::mcp_gateway_http::validate_streamable_http_url_static(url).map_err(
+                    |error| format!("mcp streamable_http provider '{}' {error}", provider.id),
+                )?;
+                if let Some(source) = provider.bearer_token_env.as_deref() {
+                    if validate_mcp_gateway_env_name(source).is_err() {
+                        return Err(format!(
+                            "mcp provider '{}' bearer_token_env contains an invalid environment variable name",
+                            provider.id
+                        ));
+                    }
+                    if super::shell::is_sensitive_env_key(source) {
+                        return Err(format!(
+                            "mcp provider '{}' bearer_token_env may not map WebCodex-sensitive environment variables",
+                            provider.id
+                        ));
+                    }
+                }
+                if provider.headers_from_env.len() > MCP_GATEWAY_MAX_HEADER_MAPPINGS {
+                    return Err(format!(
+                        "mcp provider '{}' headers_from_env may contain at most {MCP_GATEWAY_MAX_HEADER_MAPPINGS} entries",
+                        provider.id
+                    ));
+                }
+                let mut seen_headers = HashSet::new();
+                for (header_name, source) in &provider.headers_from_env {
+                    let parsed = super::mcp_gateway_http::validate_streamable_http_header_name(
+                        header_name,
+                        provider.bearer_token_env.is_some(),
+                    )
+                    .map_err(|error| format!("mcp provider '{}' {error}", provider.id))?;
+                    if !seen_headers.insert(parsed) {
+                        return Err(format!(
+                            "mcp provider '{}' headers_from_env contains duplicate header names",
+                            provider.id
+                        ));
+                    }
+                    if validate_mcp_gateway_env_name(source).is_err() {
+                        return Err(format!(
+                            "mcp provider '{}' headers_from_env contains an invalid environment variable name",
+                            provider.id
+                        ));
+                    }
+                    if super::shell::is_sensitive_env_key(source) {
+                        return Err(format!(
+                            "mcp provider '{}' headers_from_env may not map WebCodex-sensitive environment variables",
+                            provider.id
+                        ));
+                    }
+                }
             }
-        }
-        if provider.env_from_env.len() > MCP_GATEWAY_MAX_ENV_MAPPINGS {
-            return Err(format!(
-                "mcp provider '{}' env_from_env may contain at most {MCP_GATEWAY_MAX_ENV_MAPPINGS} entries",
-                provider.id
-            ));
-        }
-        let mut destinations: Vec<&str> = Vec::with_capacity(provider.env_from_env.len());
-        for (destination, source) in &provider.env_from_env {
-            if validate_mcp_gateway_env_name(destination).is_err()
-                || validate_mcp_gateway_env_name(source).is_err()
-            {
-                return Err(format!(
-                    "mcp provider '{}' env_from_env contains an invalid environment variable name",
-                    provider.id
-                ));
-            }
-            if super::shell::is_sensitive_env_key(destination)
-                || super::shell::is_sensitive_env_key(source)
-            {
-                return Err(format!(
-                    "mcp provider '{}' env_from_env may not map WebCodex-sensitive environment variables",
-                    provider.id
-                ));
-            }
-            if destinations
-                .iter()
-                .any(|existing| super::shell::env_keys_equal(existing, destination))
-            {
-                return Err(format!(
-                    "mcp provider '{}' env_from_env contains conflicting destination names for this platform",
-                    provider.id
-                ));
-            }
-            destinations.push(destination);
         }
     }
     Ok(())
@@ -2411,6 +2510,7 @@ mod mcp_gateway_config_tests {
         McpGatewayProviderConfig {
             id: "provider".to_string(),
             name: "Provider".to_string(),
+            transport: McpGatewayTransportKind::Stdio,
             executable: std::env::current_exe()
                 .unwrap()
                 .to_string_lossy()
@@ -2418,6 +2518,9 @@ mod mcp_gateway_config_tests {
             args: Vec::new(),
             cwd: None,
             env_from_env: BTreeMap::new(),
+            url: None,
+            bearer_token_env: None,
+            headers_from_env: BTreeMap::new(),
             timeout_secs: None,
         }
     }
@@ -2569,6 +2672,122 @@ mod mcp_gateway_config_tests {
                 .contains("conflicting destination names"));
         } else {
             validate(case_pair).unwrap();
+        }
+    }
+
+    #[test]
+    fn mcp_gateway_streamable_http_config_validates_url_secrets_and_transport_isolation() {
+        let valid: McpGatewayConfig = toml::from_str(
+            r#"
+request_timeout_secs = 30
+[[providers]]
+id = "context7-remote"
+name = "Context7 Remote"
+transport = "streamable_http"
+url = "https://mcp.context7.com/mcp"
+bearer_token_env = "CONTEXT7_API_KEY"
+headers_from_env = { X-Context7-Workspace = "CONTEXT7_WORKSPACE" }
+timeout_secs = 30
+"#,
+        )
+        .unwrap();
+        validate_mcp_gateway_config(&valid).unwrap();
+
+        // URL placed in stdio executable must fail closed.
+        let url_as_exec: McpGatewayConfig = toml::from_str(
+            r#"
+[[providers]]
+id = "bad-stdio"
+name = "Bad Stdio"
+executable = "https://mcp.context7.com/mcp"
+"#,
+        )
+        .unwrap();
+        assert!(validate_mcp_gateway_config(&url_as_exec)
+            .unwrap_err()
+            .contains("executable must be an absolute path"));
+
+        // Mixing streamable_http and stdio fields must fail closed.
+        let mixed: McpGatewayConfig = toml::from_str(
+            r#"
+[[providers]]
+id = "mixed"
+name = "Mixed"
+transport = "streamable_http"
+url = "https://mcp.context7.com/mcp"
+executable = "/usr/bin/env"
+"#,
+        )
+        .unwrap();
+        assert!(validate_mcp_gateway_config(&mixed)
+            .unwrap_err()
+            .contains("may not set stdio"));
+
+        // Non-HTTPS and private/loopback/RFC2544 URLs must fail closed.
+        for bad_url in [
+            "http://mcp.context7.com/mcp",
+            "https://127.0.0.1/mcp",
+            "https://localhost/mcp",
+            "https://169.254.169.254/mcp",
+            "https://198.18.0.237/mcp",
+            "https://user:secret@mcp.context7.com/mcp",
+        ] {
+            let cfg: McpGatewayConfig = toml::from_str(&format!(
+                r#"
+[[providers]]
+id = "bad-url"
+name = "Bad URL"
+transport = "streamable_http"
+url = "{bad_url}"
+"#
+            ))
+            .unwrap();
+            assert!(
+                validate_mcp_gateway_config(&cfg).is_err(),
+                "expected config rejection for {bad_url}"
+            );
+        }
+
+        // Sensitive WebCodex env vars cannot be mapped into HTTP auth headers.
+        let sensitive_bearer: McpGatewayConfig = toml::from_str(
+            r#"
+[[providers]]
+id = "bad-bearer"
+name = "Bad Bearer"
+transport = "streamable_http"
+url = "https://mcp.context7.com/mcp"
+bearer_token_env = "WEBCODEX_TOKEN"
+"#,
+        )
+        .unwrap();
+        assert!(validate_mcp_gateway_config(&sensitive_bearer)
+            .unwrap_err()
+            .contains("WebCodex-sensitive"));
+
+        // Reserved headers and Authorization conflicts must fail closed.
+        for bad_headers in [
+            r#"headers_from_env = { Host = "HOST_ENV" }"#,
+            r#"headers_from_env = { Mcp-Session-Id = "SID_ENV" }"#,
+            r#"bearer_token_env = "CTX_KEY"
+headers_from_env = { Authorization = "OTHER_AUTH" }"#,
+            r#"headers_from_env = { X-Key = "A", x-key = "B" }"#,
+            r#"headers_from_env = { X-Key = "WEBCODEX_PAT" }"#,
+        ] {
+            let cfg: McpGatewayConfig = toml::from_str(&format!(
+                r#"
+[[providers]]
+id = "bad-hdr"
+name = "Bad Header"
+transport = "streamable_http"
+url = "https://mcp.context7.com/mcp"
+{bad_headers}
+"#
+            ))
+            .unwrap();
+            assert!(
+                validate_mcp_gateway_config(&cfg).is_err(),
+                "expected config rejection for {bad_headers}"
+            );
         }
     }
 }

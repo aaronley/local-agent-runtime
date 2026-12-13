@@ -85,6 +85,7 @@ struct ResolvedProvider {
     allow_resource_links: bool,
     allow_embedded_resources: bool,
     include_diagnostics: bool,
+    allow_remote_diagnostics: bool,
 }
 
 #[derive(Debug)]
@@ -305,6 +306,7 @@ async fn status(
             provider_id: provider.provider_id.clone(),
             provider_instance_id: provider.provider_instance_id.clone(),
             include_diagnostics: provider.include_diagnostics,
+            allow_remote_diagnostics: provider.allow_remote_diagnostics,
         },
         auth,
     )
@@ -371,9 +373,15 @@ fn safe_bridge_error_code(code: &str) -> &str {
         | "provider_cancelled"
         | "provider_cwd_invalid"
         | "provider_cwd_unavailable"
+        | "provider_dns_failed"
+        | "provider_endpoint_blocked"
         | "provider_env_forbidden"
         | "provider_env_missing"
         | "provider_eof"
+        | "provider_header_invalid"
+        | "provider_http_auth_failed"
+        | "provider_http_client_unavailable"
+        | "provider_http_error"
         | "provider_initialize_invalid"
         | "provider_malformed_json"
         | "provider_message_too_large"
@@ -382,6 +390,7 @@ fn safe_bridge_error_code(code: &str) -> &str {
         | "provider_protocol_error"
         | "provider_protocol_version_unsupported"
         | "provider_reader_unavailable"
+        | "provider_redirect_blocked"
         | "provider_rpc_error"
         | "provider_runtime_unavailable"
         | "provider_schema_changed"
@@ -390,6 +399,7 @@ fn safe_bridge_error_code(code: &str) -> &str {
         | "provider_stdio_unavailable"
         | "provider_stdout_failed"
         | "provider_timeout"
+        | "provider_tls_failed"
         | "provider_tool_missing"
         | "provider_unavailable"
         | "provider_writer_unavailable"
@@ -630,6 +640,9 @@ async fn visible_provider_candidates(
                     include_diagnostics: client
                         .capabilities
                         .supports(RunnerCapabilityId::McpGatewayProviderDiagnostics),
+                    allow_remote_diagnostics: client
+                        .capabilities
+                        .supports(RunnerCapabilityId::McpGatewayRemoteDiagnostics),
                 });
         }
     }
@@ -1123,6 +1136,7 @@ mod tests {
             provider_id: "fake".into(),
             provider_instance_id: "synthetic".into(),
             include_diagnostics: true,
+            allow_remote_diagnostics: false,
         };
         let mut diagnostic = McpGatewayProviderDiagnostics {
             phase: Phase::Ready,
@@ -1204,6 +1218,19 @@ mod tests {
         assert_eq!(public["failure_stage"], "unknown");
         assert_eq!(public["error_code"], "unknown");
         assert!(public.get("negotiated_protocol_version").is_none());
+
+        for remote_code in [
+            "provider_endpoint_blocked",
+            "provider_dns_failed",
+            "provider_tls_failed",
+            "provider_redirect_blocked",
+            "provider_http_auth_failed",
+            "provider_http_error",
+            "provider_header_invalid",
+            "provider_http_client_unavailable",
+        ] {
+            assert_eq!(safe_bridge_error_code(remote_code), remote_code);
+        }
     }
 
     #[test]
@@ -1259,6 +1286,7 @@ mod tests {
             allow_resource_links: false,
             allow_embedded_resources: false,
             include_diagnostics: false,
+            allow_remote_diagnostics: false,
         };
         let candidates = BTreeMap::from([
             (

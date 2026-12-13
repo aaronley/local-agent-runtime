@@ -337,6 +337,7 @@ pub(crate) fn runner_register_capabilities(cfg: &RunnerConfig) -> RunnerCapabili
     capabilities.set(RunnerCapabilityId::McpGatewayResourceLinks, true);
     capabilities.set(RunnerCapabilityId::McpGatewayEmbeddedResources, true);
     capabilities.set(RunnerCapabilityId::McpGatewayProviderDiagnostics, true);
+    capabilities.set(RunnerCapabilityId::McpGatewayRemoteDiagnostics, true);
     // `job_state_reconciliation` is on by default. A hidden, test/ops-only env
     // knob lets an E2E exercise the valid generation-2 no-reconciliation mode
     // (it then has no job inventory and a disconnect falls straight to `lost`).

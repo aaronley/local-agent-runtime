@@ -308,9 +308,9 @@ Linux 等价复现中，`codex-acp` **2.1.1** 搭配包内 Codex **0.159.3**，�
 启动失败均已解决。生命周期与配置边界见
 [ACP run contract](agent/acp-coding-agent-run.md#6-runner-owned-acp-provider-configuration)。
 
-## 本地 MCP provider
+## 本地与远程 MCP provider
 
-Runner 可以直接托管供 WebCodex 内建 MCP gateway 使用的 persistent stdio MCP provider：
+Runner 可为 WebCodex 内建 MCP gateway 托管持久化 MCP provider，支持本地 **stdio**（`transport = "stdio"`，默认）以及原生远程 **Streamable HTTP**（`transport = "streamable_http"`）：
 
 ```toml
 [mcp]
@@ -324,7 +324,34 @@ executable = "/absolute/path/to/github-mcp-server"
 args = ["stdio"]
 env_from_env = { GITHUB_PERSONAL_ACCESS_TOKEN = "GITHUB_PERSONAL_ACCESS_TOKEN" }
 timeout_secs = 30
+
+[[mcp.providers]]
+id = "context7-remote"
+name = "Context7"
+transport = "streamable_http"
+url = "https://mcp.context7.com/mcp"
+# 可选：仅通过 Runner 进程环境变量名注入认证 Header（严禁在 runner.toml 中写明文密钥）：
+bearer_token_env = "CONTEXT7_API_KEY"
+# 或自定义 Header：headers_from_env = { CONTEXT7_API_KEY = "CONTEXT7_API_KEY" }
+timeout_secs = 30
 ```
+
+如果通过本地 stdio 运行 Context7，建议固定 `@upstash/context7-mcp@<version>` 而非 `@latest` 以保证可复现启动，仅通过 `env_from_env` 显式映射必需变量（`PATH`、可写 `npm_config_cache` 及可选的 `CONTEXT7_API_KEY`）；若存在冷启动 `npx` 解包场景，建议设置 `timeout_secs = 60`。
+
+### 远程 Streamable HTTP 传输（`transport = "streamable_http"`）
+
+远程 provider 必须使用显式 `transport = "streamable_http"` 和静态 `https://` `url`。严禁把 URL 填入 `executable`，也不允许混用 stdio 字段（`executable`、`args`、`cwd`、`env_from_env`）与 Streamable HTTP 字段（`url`、`bearer_token_env`、`headers_from_env`）。
+
+Runner 对每个 Streamable HTTP provider 强制执行 fail-closed 网络与凭据边界：
+
+- **强制 HTTPS 与 TLS 校验**：仅接受不含内嵌凭据和 fragment 的 `https://` URL，始终启用 `rustls` + WebPKI 根证书校验。
+- **默认拒绝重定向**：HTTP `3xx` 重定向直接拒绝（`provider_redirect_blocked`），绝不跟随。
+- **SSRF 与 DNS Rebinding 防护**：静态校验与 DNS 解析阶段均拦截 `localhost`、`.local`、`.internal`、`.arpa` 以及所有非公网 IPv4/IPv6 网段（回环、RFC 1918 私网、`169.254.0.0/16` 链路本地/云元数据、`100.64.0.0/10` CGNAT、`198.18.0.0/15` RFC 2544、IPv6 ULA 等）；验证通过的公网 IP 会绑定到会话级连接（`resolve_to_addrs` + `.no_proxy()`）。注意：若宿主机开启 TUN fake-IP DNS（`198.18.0.0/15`），端点会按安全策略主动拒绝并返回 `provider_endpoint_blocked`，需让该域名解析到真实公网 IP 后直连。
+- **仅通过受控环境变量注入密钥 Header**：`bearer_token_env` 自动格式化为 `Authorization: Bearer <value>`，`headers_from_env` 从 Runner 进程环境按名读取非保留 Header 值；屏蔽 WebCodex 敏感变量（`WEBCODEX_*`、`AUTHORIZATION`）与传输保留头，解析后的值绝不序列化、不广播、不记录日志、不进入诊断或模型上下文。
+- **协议与禁重放语义**：支持 `application/json` 与有界 `text/event-stream`（SSE）响应、`202 Accepted` 通知、可选 `Mcp-Session-Id` 会话追踪及退休时 best-effort `DELETE`、`MCP-Protocol-Version` 请求头。单 provider 故障相互隔离；effectful `tools/call` 发送后遇到断线、超时或 HTTP 错误一律返回 `OutcomeUnknown` 并退休连接，绝不自动重放。
+- **诊断兼容性**：当 Server 协商 `mcp_gateway_remote_diagnostics` 能力时，远程 HTTP provider 如实上报 `transport = "streamable_http"` 与 `process_alive = false`（无本地子进程）；旧版 Server 下省略远程 provider 诊断详情，同时保持粗粒度状态、`tools/list` 与 `tools/call` 正常工作。
+
+### 本地 stdio 传输（`transport = "stdio"`）
 
 GitHub 官方 MCP Server 原生二进制使用 `stdio` 子命令，并从 `GITHUB_PERSONAL_ACCESS_TOKEN` 读取 PAT；`GITHUB_TOKEN` 不是其文档规定的 PAT 环境变量。`env_from_env` 左侧是子进程接收的变量名，右侧是 Runner 进程中的源变量名。源变量必须真实存在于 Runner 进程环境中，否则 Provider 会在启动子进程前失败。示例在两侧使用相同变量名，PAT 明文不会写入 `runner.toml` 或命令行。只读部署可在 `args` 中追加 `--read-only`；`--tools=get_me` 可用于限制范围的身份验证冒烟测试。
 
@@ -340,19 +367,20 @@ provider connection 在第一次真实交互时启动，并在健康时复用。
 
 ### Provider-side gateway V1 compatibility
 
-Runner 到 configured local provider 的内建 gateway 有意限制为 bounded stdio tool subset，并不是所有 MCP feature 的透明 bridge：
+Runner 到 configured provider 的内建 gateway 有意限制为 bounded tool subset（支持 stdio 或 Streamable HTTP），并不是所有 MCP feature 的透明 bridge：
 
-- provider-side tool 行为基于 MCP `2025-06-18`；
-- 支持 `tools/list` 与 `tools/call`；
+- provider 侧协议协商默认请求 MCP `2025-11-25`，兼容协商结果 `2025-11-25`、`2025-06-18` 与 `2025-03-26`；不支持或无 `initialize` 的协议版本会在 `notifications/initialized` 之前拒绝；
+- 支持 `tools/list`（含最多 8 页的有界 `nextCursor` 分页）与 `tools/call`；
 - Provider 主动发起的 ping（数字或字符串 ID）即使在空闲期间也会收到空 JSON-RPC result；Notification 不回复，并有洪泛限制；
 - 合法但未支持的 Provider callback 返回 JSON-RPC -32601，不授予 sampling、roots 或 elicitation 能力；畸形消息与未知响应 ID 仍属于致命协议错误；
-- 不支持 list pagination 以及端到端 progress/cancellation 转发；
+- 不支持端到端 progress/cancellation 转发；
 - `tools/list` 保持目录 1 MiB、128 个工具的上限；4096 个 JSON 节点的预算分别应用于每个工具和响应外层字段，并保留现有深度及单个 schema 限制；
 - tool result 支持 text 以及标准的有界 image content block，并保持 provider `content` 原始顺序；image `data` 必须是 standard Base64，MIME 仅支持 `image/png`、`image/jpeg`、`image/webp`，单个 result 内全部 image block 合计 decoded data 上限为 4 MiB；
 - `resource_link` content block 按原始顺序保留 provider URI、名称和可选资源元数据，沿用现有 512 KiB 非图片结果预算及 JSON 结构限制；链接作为数据转发，网关不读取链接目标，也不增加下游 `resources/read` 支持；
-- Runner→Server 的 `resource_link` 结果需要独立的滚动升级能力标记 `mcp_gateway_resource_links`：新 Server 仅对声明支持的 Runner 开启，新 Runner 对旧 Server 未标记的 `tools/call` 保持旧行为，返回已完成的内容不支持错误，而不是传输旧 Server 无法解析的结果；
+- 协商 `mcp_gateway_embedded_resources` 后按原始顺序保留有界嵌入式 `resource`（文本或解码后不超过 512 KiB 的 Base64 blob）；
+- `resource_link`、嵌入式资源、被动诊断快照以及远程 Streamable HTTP 诊断分别由独立滚动升级能力标记门控（`mcp_gateway_resource_links`、`mcp_gateway_embedded_resources`、`mcp_gateway_provider_diagnostics`、`mcp_gateway_remote_diagnostics`），避免向旧 Server 返回无法解析的线格式；
 - 有界 `structuredContent` 与 image content 独立原样保留；
-- audio、嵌入式 resource 以及未知 content block type 仍不支持。
+- audio 以及未知 content block type 仍不支持。
 
 不支持的 protocol/content shape 会 fail closed，而不是静默转换；该 gateway 仍是 bounded MCP tool subset，不是透明的 media/resource bridge。
 

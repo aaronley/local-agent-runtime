@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 pub const MCP_GATEWAY_MAX_PROVIDERS: usize = 8;
 pub const MCP_GATEWAY_MAX_ENV_MAPPINGS: usize = 64;
+pub const MCP_GATEWAY_MAX_HEADER_MAPPINGS: usize = 16;
+pub const MCP_GATEWAY_MAX_URL_BYTES: usize = 2 * 1024;
 pub const MCP_GATEWAY_MAX_PROVIDER_ID_BYTES: usize = 64;
 pub const MCP_GATEWAY_MAX_PROVIDER_NAME_BYTES: usize = 128;
 pub const MCP_GATEWAY_MAX_TOOL_COUNT: usize = 128;
@@ -67,6 +69,11 @@ pub enum McpGatewayRequest {
         /// An older Server does not request the additive diagnostics response field.
         #[serde(default, skip_serializing_if = "is_false")]
         include_diagnostics: bool,
+        /// An older Server cannot validate remote HTTP diagnostics (where
+        /// `process_alive` is false while `transport_connected` is true, or
+        /// `transport` is present). Keep this independently negotiated.
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_remote_diagnostics: bool,
     },
     ToolsList {
         provider_id: String,
@@ -131,6 +138,14 @@ pub enum McpGatewayProviderState {
     Busy,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpGatewayTransportKind {
+    #[default]
+    Stdio,
+    StreamableHttp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpGatewayProviderPhase {
@@ -150,6 +165,8 @@ pub enum McpGatewayProviderPhase {
 #[serde(deny_unknown_fields)]
 pub struct McpGatewayProviderDiagnostics {
     pub phase: McpGatewayProviderPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<McpGatewayTransportKind>,
     pub process_alive: bool,
     pub transport_connected: bool,
     pub protocol_initialized: bool,
@@ -198,6 +215,7 @@ impl Default for McpGatewayProviderDiagnostics {
     fn default() -> Self {
         Self {
             phase: McpGatewayProviderPhase::Configured,
+            transport: None,
             process_alive: false,
             transport_connected: false,
             protocol_initialized: false,
@@ -579,12 +597,18 @@ pub fn validate_response_for_request(
         (
             McpGatewayRequest::ProviderStatus {
                 include_diagnostics,
+                allow_remote_diagnostics,
                 ..
             },
             Some(McpGatewayResponsePayload::ProviderStatus { diagnostics, .. }),
         ) => {
             if diagnostics.is_some() && !include_diagnostics {
                 return Err("provider diagnostics were not negotiated".to_string());
+            }
+            if diagnostics.as_ref().is_some_and(|d| d.transport.is_some())
+                && !allow_remote_diagnostics
+            {
+                return Err("remote provider diagnostics were not negotiated".to_string());
             }
             Ok(())
         }
@@ -994,7 +1018,14 @@ pub fn is_supported_diagnostic_protocol_version(version: &str) -> bool {
 fn validate_provider_diagnostics(
     diagnostics: &McpGatewayProviderDiagnostics,
 ) -> Result<(), String> {
-    if diagnostics.transport_connected && !diagnostics.process_alive {
+    let is_remote_http = diagnostics.transport == Some(McpGatewayTransportKind::StreamableHttp);
+    if is_remote_http {
+        if diagnostics.process_alive {
+            return Err(
+                "remote HTTP provider diagnostics must not report a live local process".to_string(),
+            );
+        }
+    } else if diagnostics.transport_connected && !diagnostics.process_alive {
         return Err(
             "provider diagnostics report a connected transport without a live process".to_string(),
         );
@@ -1015,13 +1046,24 @@ fn validate_provider_diagnostics(
         let t = diagnostics.transport_connected;
         let i = diagnostics.protocol_initialized;
         let d = diagnostics.tools_discovered;
-        let valid = match diagnostics.phase {
-            Configured | Spawning => !p && !t && !i && !d,
-            Spawned => p && !t && !i && !d,
-            Initializing => p && t && !i && !d,
-            Initialized | Listing => p && t && i && !d,
-            Ready | Calling => p && t && i && d,
-            Failed | Retired => !t && !i && !d,
+        let valid = if is_remote_http {
+            match diagnostics.phase {
+                Configured | Spawning => !p && !t && !i && !d,
+                Spawned => false,
+                Initializing => !p && t && !i && !d,
+                Initialized | Listing => !p && t && i && !d,
+                Ready | Calling => !p && t && i && d,
+                Failed | Retired => !p && !t && !i && !d,
+            }
+        } else {
+            match diagnostics.phase {
+                Configured | Spawning => !p && !t && !i && !d,
+                Spawned => p && !t && !i && !d,
+                Initializing => p && t && !i && !d,
+                Initialized | Listing => p && t && i && !d,
+                Ready | Calling => p && t && i && d,
+                Failed | Retired => !t && !i && !d,
+            }
         };
         let generation_valid = if generation == 0 {
             matches!(diagnostics.phase, Configured | Retired)
@@ -1072,7 +1114,20 @@ fn validate_provider_diagnostics(
                     | "provider_notification_flood"
                     | "provider_protocol_version_unsupported"
             )
-        );
+        ) || (is_remote_http
+            && matches!(
+                code,
+                Some(
+                    "provider_endpoint_blocked"
+                        | "provider_dns_failed"
+                        | "provider_tls_failed"
+                        | "provider_redirect_blocked"
+                        | "provider_http_auth_failed"
+                        | "provider_http_error"
+                        | "provider_header_invalid"
+                        | "provider_http_client_unavailable"
+                )
+            ));
         let list_rejection = stage == Some("tools_list")
             && matches!(
                 code,
@@ -1300,6 +1355,7 @@ mod tests {
             provider_id: "provider".into(),
             provider_instance_id: "instance".into(),
             include_diagnostics: false,
+            allow_remote_diagnostics: false,
         };
         let call = |links, resources| McpGatewayRequest::ToolsCall {
             provider_id: "provider".into(),
@@ -1347,8 +1403,52 @@ mod tests {
             provider_id: "provider".into(),
             provider_instance_id: "instance".into(),
             include_diagnostics: true,
+            allow_remote_diagnostics: false,
         };
         assert!(validate_response_for_request(&status_with, &diagnostics).is_ok());
+
+        let remote_diagnostics =
+            McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                state: McpGatewayProviderState::Healthy,
+                diagnostics: Some(McpGatewayProviderDiagnostics {
+                    phase: McpGatewayProviderPhase::Ready,
+                    transport: Some(McpGatewayTransportKind::StreamableHttp),
+                    process_alive: false,
+                    transport_connected: true,
+                    protocol_initialized: true,
+                    tools_discovered: true,
+                    negotiated_protocol_version: Some("2025-11-25".into()),
+                    connection_generation: Some(1),
+                    ..Default::default()
+                }),
+            });
+        // Older Server without remote diagnostics opt-in must reject remote transport diagnostics.
+        assert!(validate_response_for_request(&status_with, &remote_diagnostics).is_err());
+        let status_with_remote = McpGatewayRequest::ProviderStatus {
+            provider_id: "provider".into(),
+            provider_instance_id: "instance".into(),
+            include_diagnostics: true,
+            allow_remote_diagnostics: true,
+        };
+        assert!(validate_response_for_request(&status_with_remote, &remote_diagnostics).is_ok());
+
+        // Remote HTTP diagnostics must never claim process_alive = true.
+        let invalid_remote =
+            McpGatewayResponse::success(McpGatewayResponsePayload::ProviderStatus {
+                state: McpGatewayProviderState::Healthy,
+                diagnostics: Some(McpGatewayProviderDiagnostics {
+                    phase: McpGatewayProviderPhase::Ready,
+                    transport: Some(McpGatewayTransportKind::StreamableHttp),
+                    process_alive: true,
+                    transport_connected: true,
+                    protocol_initialized: true,
+                    tools_discovered: true,
+                    negotiated_protocol_version: Some("2025-11-25".into()),
+                    connection_generation: Some(1),
+                    ..Default::default()
+                }),
+            });
+        assert!(validate_response_for_request(&status_with_remote, &invalid_remote).is_err());
 
         let link = result(
             json!({"content":[{"type":"resource_link","uri":"file:///synthetic.txt","name":"synthetic.txt"}],"isError":false}),
@@ -1646,6 +1746,7 @@ mod tests {
             provider_id: "provider".to_string(),
             provider_instance_id: "instance".to_string(),
             include_diagnostics: false,
+            allow_remote_diagnostics: false,
         };
         validate_request(&request).unwrap();
         let encoded = serde_json::to_value(&request).unwrap();
@@ -2151,6 +2252,7 @@ mod tests {
     fn provider_diagnostics_discard_bounded_legacy_stderr() {
         let diagnostics = McpGatewayProviderDiagnostics {
             phase: McpGatewayProviderPhase::Ready,
+            transport: None,
             process_alive: true,
             transport_connected: true,
             protocol_initialized: true,

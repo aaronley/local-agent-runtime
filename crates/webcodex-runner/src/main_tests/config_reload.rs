@@ -482,6 +482,7 @@ fn mcp_provider_config_is_hot_reloadable_with_exact_identity_replacement() {
             provider_id: "hot-mcp".to_string(),
             provider_instance_id: first_instance,
             include_diagnostics: false,
+            allow_remote_diagnostics: false,
         },
     );
     assert_eq!(

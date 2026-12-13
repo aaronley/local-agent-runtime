@@ -62,6 +62,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+rcgen = "0.13"
+
 # Windows-native process liveness probe for MCP tests (OpenProcess +
 # GetExitCodeProcess), the same probe approach webcodex-process already uses.
 [target.'cfg(windows)'.dev-dependencies]
