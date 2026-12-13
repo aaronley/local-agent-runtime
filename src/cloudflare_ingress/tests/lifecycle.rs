@@ -187,8 +187,8 @@ fn issue_public_tokens(
         redirect_uri: CALLBACK.into(),
         scopes: scopes.into(),
         resource: Some(format!("{}/mcp", entry.origin)),
-        code_challenge: None,
-        code_challenge_method: None,
+        code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
+        code_challenge_method: Some("S256".into()),
         shared_key_hash: None,
         created_at: now,
         expires_at: now + 600,
@@ -910,4 +910,311 @@ async fn disconnect_after_effectful_tool_call_preserves_outcome_unknown_without_
         .status_code,
         Some(StatusCode::OK)
     );
+}
+
+#[tokio::test]
+async fn reusable_dcr_survives_named_restart_and_invalidates_on_quick_epoch_rotation() {
+    let _env = AuthEnvGuard::auth_required();
+    let mut fixture = Fixture::new();
+    let mut config = (*fixture.control.config).clone();
+    config.oauth2.dcr_refresh_token_policy = crate::models::RefreshTokenPolicy::Reusable;
+    Arc::get_mut(&mut fixture.control).unwrap().config = Arc::new(config);
+    let control = &fixture.control;
+
+    let config_id = "00000000-0000-4000-8000-000000000055";
+    upsert_named_profile(&control.root, NAMED_ORIGIN_1, config_id, 1);
+    let catalog_path = control.root.join("tunnel.json");
+    let mut profiles: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+    for item in &mut profiles {
+        item["oauth_dynamic_registration_enabled"] = json!(true);
+    }
+    private_file(&catalog_path, &serde_json::to_vec(&profiles).unwrap());
+    sync_materializations(&control.root);
+
+    let service = public_service(
+        control,
+        Arc::new(crate::tool_runtime::ToolRuntime::new_for_tests()),
+    );
+
+    // 1) Named: DCR with Reusable policy keeps the same refresh token across repeated
+    // refreshes AND across a normal Named restart with unchanged origin/owner/incarnation.
+    let (named_gen1, named_entry1) = activate_profile_fixture(control, "named", 1, NAMED_ORIGIN_1);
+    let mut reg_resp = TestClient::post(&format!("{NAMED_ORIGIN_1}/oauth/register"))
+        .json(&json!({
+            "redirect_uris": [CALLBACK],
+            "client_name": "Gemini Named Reusable",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "client_secret_post",
+            "scope": "runtime:read"
+        }))
+        .send(&service)
+        .await;
+    assert_eq!(reg_resp.status_code, Some(StatusCode::CREATED));
+    let reg: Value = reg_resp.take_json().await.unwrap();
+    let named_client_id = reg["client_id"].as_str().unwrap().to_owned();
+    let named_client_secret = reg["client_secret"].as_str().unwrap().to_owned();
+
+    let now = chrono::Utc::now().timestamp();
+    let named_refresh = generate_oauth_refresh_token();
+    let named_code = generate_oauth_authorization_code();
+    let named_access_init = generate_oauth_access_token();
+    let code_rec = OAuthAuthorizationCodeRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        code_hash: hash_token(&named_code),
+        client_id: named_client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: named_entry1.owner_user_id.clone(),
+        user_id: Some(named_entry1.owner_user_id.clone()),
+        redirect_uri: CALLBACK.into(),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{NAMED_ORIGIN_1}/mcp")),
+        code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
+        code_challenge_method: Some("S256".into()),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 600,
+        used_at: None,
+        revoked_at: None,
+        admin_authority: false,
+    };
+    assert!(control
+        .db
+        .insert_public_ingress_oauth_authorization_code(
+            &code_rec,
+            &code_rec.code_hash,
+            &named_entry1.fence()
+        )
+        .unwrap());
+    let access_rec = OAuthAccessTokenRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&named_access_init),
+        client_id: named_client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: named_entry1.owner_user_id.clone(),
+        user_id: Some(named_entry1.owner_user_id.clone()),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{NAMED_ORIGIN_1}/mcp")),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+        admin_authority: false,
+    };
+    let refresh_rec = OAuthRefreshTokenRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&named_refresh),
+        client_id: named_client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: named_entry1.owner_user_id.clone(),
+        user_id: Some(named_entry1.owner_user_id.clone()),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{NAMED_ORIGIN_1}/mcp")),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 7200,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+        admin_authority: false,
+    };
+    assert!(control
+        .db
+        .exchange_oauth_authorization_code_for_tokens(
+            Some(&named_entry1.fence()),
+            &code_rec.code_hash,
+            now,
+            &access_rec,
+            Some(&refresh_rec),
+        )
+        .unwrap()
+        .is_some());
+
+    let mut r1 = refresh_request(
+        NAMED_ORIGIN_1,
+        &named_client_id,
+        &named_client_secret,
+        &named_refresh,
+    )
+    .send(&service)
+    .await;
+    assert_eq!(r1.status_code, Some(StatusCode::OK));
+    let r1_json: Value = r1.take_json().await.unwrap();
+    assert_eq!(r1_json["refresh_token"], named_refresh);
+
+    // Normal Named restart preserves epoch and reusable refresh token.
+    control
+        .stop(
+            "named",
+            &control.instance_id,
+            named_gen1.process_generation,
+            None,
+        )
+        .unwrap();
+    let (named_gen2, named_entry2) = activate_profile_fixture(control, "named", 1, NAMED_ORIGIN_1);
+    assert_eq!(named_entry2.auth_epoch, named_entry1.auth_epoch);
+
+    let mut r2 = refresh_request(
+        NAMED_ORIGIN_1,
+        &named_client_id,
+        &named_client_secret,
+        &named_refresh,
+    )
+    .send(&service)
+    .await;
+    assert_eq!(r2.status_code, Some(StatusCode::OK));
+    let r2_json: Value = r2.take_json().await.unwrap();
+    assert_eq!(r2_json["refresh_token"], named_refresh);
+    assert_eq!(
+        mcp_request(
+            NAMED_ORIGIN_1,
+            r2_json["access_token"].as_str().unwrap(),
+            "tools/list",
+            json!({})
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::OK)
+    );
+    control
+        .stop(
+            "named",
+            &control.instance_id,
+            named_gen2.process_generation,
+            None,
+        )
+        .unwrap();
+
+    // 2) Quick: even with Reusable policy, stopping/restarting Quick rotates auth_epoch
+    // and invalidates both the old access token and the old reusable refresh token.
+    let (quick_gen1, quick_entry1) = activate_quick_fixture(control, QUICK_ORIGIN_1);
+    let mut qreg_resp = TestClient::post(&format!("{QUICK_ORIGIN_1}/oauth/register"))
+        .json(&json!({
+            "redirect_uris": [CALLBACK],
+            "client_name": "Gemini Quick Reusable",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "client_secret_post",
+            "scope": "runtime:read"
+        }))
+        .send(&service)
+        .await;
+    assert_eq!(qreg_resp.status_code, Some(StatusCode::CREATED));
+    let qreg: Value = qreg_resp.take_json().await.unwrap();
+    let q_client_id = qreg["client_id"].as_str().unwrap().to_owned();
+    let q_client_secret = qreg["client_secret"].as_str().unwrap().to_owned();
+
+    let q_refresh = generate_oauth_refresh_token();
+    let q_code = generate_oauth_authorization_code();
+    let q_access = generate_oauth_access_token();
+    let q_code_rec = OAuthAuthorizationCodeRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        code_hash: hash_token(&q_code),
+        client_id: q_client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: quick_entry1.owner_user_id.clone(),
+        user_id: Some(quick_entry1.owner_user_id.clone()),
+        redirect_uri: CALLBACK.into(),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{QUICK_ORIGIN_1}/mcp")),
+        code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
+        code_challenge_method: Some("S256".into()),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 600,
+        used_at: None,
+        revoked_at: None,
+        admin_authority: false,
+    };
+    assert!(control
+        .db
+        .insert_public_ingress_oauth_authorization_code(
+            &q_code_rec,
+            &q_code_rec.code_hash,
+            &quick_entry1.fence()
+        )
+        .unwrap());
+    let q_access_rec = OAuthAccessTokenRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&q_access),
+        client_id: q_client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: quick_entry1.owner_user_id.clone(),
+        user_id: Some(quick_entry1.owner_user_id.clone()),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{QUICK_ORIGIN_1}/mcp")),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+        admin_authority: false,
+    };
+    let q_refresh_rec = OAuthRefreshTokenRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&q_refresh),
+        client_id: q_client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: quick_entry1.owner_user_id.clone(),
+        user_id: Some(quick_entry1.owner_user_id.clone()),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{QUICK_ORIGIN_1}/mcp")),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 7200,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+        admin_authority: false,
+    };
+    assert!(control
+        .db
+        .exchange_oauth_authorization_code_for_tokens(
+            Some(&quick_entry1.fence()),
+            &q_code_rec.code_hash,
+            now,
+            &q_access_rec,
+            Some(&q_refresh_rec),
+        )
+        .unwrap()
+        .is_some());
+
+    let mut qr1 = refresh_request(QUICK_ORIGIN_1, &q_client_id, &q_client_secret, &q_refresh)
+        .send(&service)
+        .await;
+    assert_eq!(qr1.status_code, Some(StatusCode::OK));
+    let qr1_json: Value = qr1.take_json().await.unwrap();
+    assert_eq!(qr1_json["refresh_token"], q_refresh);
+
+    control
+        .stop(
+            "quick",
+            &control.instance_id,
+            quick_gen1.process_generation,
+            None,
+        )
+        .unwrap();
+    let (_quick_gen2, quick_entry2) = activate_quick_fixture(control, QUICK_ORIGIN_2);
+    assert!(quick_entry2.auth_epoch > quick_entry1.auth_epoch);
+
+    assert_eq!(
+        mcp_request(
+            QUICK_ORIGIN_2,
+            qr1_json["access_token"].as_str().unwrap(),
+            "tools/list",
+            json!({})
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    let mut rejected_refresh =
+        refresh_request(QUICK_ORIGIN_2, &q_client_id, &q_client_secret, &q_refresh)
+            .send(&service)
+            .await;
+    assert_eq!(rejected_refresh.status_code, Some(StatusCode::UNAUTHORIZED));
+    let rejected_body: Value = rejected_refresh.take_json().await.unwrap();
+    assert_eq!(rejected_body["error"], "invalid_client");
 }

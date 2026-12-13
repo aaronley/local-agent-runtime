@@ -2347,3 +2347,205 @@ fn batched_purge_is_bounded_per_table_and_never_touches_live_rows() {
     assert!(db.get_api_key_by_hash("hash-live").unwrap().is_some());
     assert_eq!(db.purge_stale_auth_rows(now).unwrap(), 0);
 }
+
+#[test]
+fn unbound_oauth_issuance_rejects_disabled_user_and_revoked_client_atomically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open(&tmp.path().join("oauth.db")).unwrap();
+    let user = oauth_seed_user(&db, "alice");
+    let (client, _) = oauth_seed_client(&db, &user, "Persistent Client");
+    let now = chrono::Utc::now().timestamp();
+
+    let code = OAuthAuthorizationCodeRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        code_hash: "code-hash-disabled-user".to_string(),
+        client_id: client.client_id.clone(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: user.id.clone(),
+        user_id: Some(user.id.clone()),
+        redirect_uri: "https://client.example/callback".to_string(),
+        scopes: "runtime:read".to_string(),
+        code_challenge: None,
+        code_challenge_method: None,
+        resource: None,
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 600,
+        used_at: None,
+        revoked_at: None,
+    };
+    db.insert_oauth_authorization_code(&code, &code.code_hash)
+        .unwrap();
+
+    let refresh = OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: "refresh-hash-disabled-user".to_string(),
+        client_id: client.client_id.clone(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: user.id.clone(),
+        user_id: Some(user.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: None,
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    };
+    db.insert_oauth_refresh_token(&refresh).unwrap();
+
+    let make_access = |tag: &str| OAuthAccessTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: format!("access-hash-{tag}"),
+        client_id: client.client_id.clone(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: user.id.clone(),
+        user_id: Some(user.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: None,
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+    };
+    let make_rotated = |tag: &str| OAuthRefreshTokenRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: format!("rotated-hash-{tag}"),
+        rotated_from_id: Some(refresh.id.clone()),
+        ..refresh.clone()
+    };
+
+    // Disabling the owner user blocks authorization_code exchange, reusable
+    // refresh, and rotating refresh with zero minted access tokens or expiry mutation.
+    db.set_user_disabled(&user.id, true, now).unwrap();
+    assert!(db
+        .exchange_oauth_authorization_code_for_tokens(
+            None,
+            &code.code_hash,
+            now + 5,
+            &make_access("disabled-code"),
+            None::<&OAuthRefreshTokenRecord>,
+        )
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        db.reuse_oauth_refresh_token(
+            None,
+            &refresh.token_hash,
+            &client.client_id,
+            now + 5,
+            86_400,
+            &make_access("disabled-reuse"),
+        )
+        .unwrap(),
+        ReusableRefreshResult::Revoked
+    ));
+    assert!(matches!(
+        db.rotate_oauth_refresh_token(
+            None,
+            &refresh.token_hash,
+            &client.client_id,
+            now + 5,
+            &make_access("disabled-rotate"),
+            &make_rotated("disabled"),
+        )
+        .unwrap(),
+        RotateResult::Revoked
+    ));
+    let untouched = db
+        .get_oauth_refresh_token_by_hash(&refresh.token_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(untouched.expires_at, refresh.expires_at);
+    assert_eq!(untouched.last_used_at, None);
+    let access_count: i64 = db
+        .conn_for_tests()
+        .query_row("SELECT COUNT(*) FROM oauth_access_tokens", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(access_count, 0);
+
+    // Re-enable user, then revoke the client row directly (simulating a TOCTOU
+    // race where client authentication preceded revocation): both refresh paths fail closed.
+    db.set_user_disabled(&user.id, false, now + 10).unwrap();
+    db.conn_for_tests()
+        .execute(
+            "UPDATE oauth_clients SET revoked_at = ?2 WHERE client_id = ?1",
+            rusqlite::params![client.client_id, now + 10],
+        )
+        .unwrap();
+    assert!(matches!(
+        db.reuse_oauth_refresh_token(
+            None,
+            &refresh.token_hash,
+            &client.client_id,
+            now + 15,
+            86_400,
+            &make_access("revoked-client-reuse"),
+        )
+        .unwrap(),
+        ReusableRefreshResult::Revoked
+    ));
+    assert!(matches!(
+        db.rotate_oauth_refresh_token(
+            None,
+            &refresh.token_hash,
+            &client.client_id,
+            now + 15,
+            &make_access("revoked-client-rotate"),
+            &make_rotated("revoked-client"),
+        )
+        .unwrap(),
+        RotateResult::Revoked
+    ));
+}
+
+#[test]
+fn legacy_dynamic_registration_row_in_sqlite_defaults_to_rotating_after_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-dcr.db");
+    let now = chrono::Utc::now().timestamp();
+    let client_id = "wc_client_legacy_dcr";
+    {
+        let db = Database::open(&db_path).unwrap();
+        let user = oauth_seed_user(&db, "legacy-owner");
+        db.conn_for_tests()
+            .execute(
+                "INSERT INTO oauth_clients (
+                    id, client_id, client_secret_hash, name, owner_user_id,
+                    redirect_uris, allowed_scopes, created_at, dynamic_registration
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    client_id,
+                    "hashed-secret",
+                    "Legacy DCR App",
+                    user.id,
+                    "https://client.example/callback",
+                    "runtime:read",
+                    now,
+                    r#"{"issuer":"https://legacy.example","auth_method":"client_secret_basic","refresh":true}"#,
+                ],
+            )
+            .unwrap();
+    }
+    let reopened = Database::open(&db_path).unwrap();
+    let loaded = reopened
+        .get_oauth_client_by_client_id(client_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded
+            .dynamic_registration
+            .as_ref()
+            .unwrap()
+            .refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
+    );
+}

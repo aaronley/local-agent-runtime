@@ -33,6 +33,38 @@ struct TokenRequest {
     resource: Option<String>,
 }
 
+fn audit_refresh_token_grant(
+    client_id: &str,
+    policy: RefreshTokenPolicy,
+    public_ingress: bool,
+    outcome: &'static str,
+    success: bool,
+) {
+    let policy = match policy {
+        RefreshTokenPolicy::Rotating => "rotating",
+        RefreshTokenPolicy::Reusable => "reusable",
+    };
+    if success {
+        tracing::info!(
+            target: "webcodex::oauth_audit",
+            client_id = %client_id,
+            policy,
+            public_ingress,
+            outcome,
+            "OAuth refresh token grant completed"
+        );
+    } else {
+        tracing::warn!(
+            target: "webcodex::oauth_audit",
+            client_id = %client_id,
+            policy,
+            public_ingress,
+            outcome,
+            "OAuth refresh token grant rejected"
+        );
+    }
+}
+
 fn refresh_token_expires_at(
     policy: RefreshTokenPolicy,
     created_at: i64,
@@ -93,15 +125,28 @@ pub(crate) async fn oauth_token(
             "scope narrowing is not supported for refresh_token grant yet",
         ));
     }
-    let (db, client) = authenticate_token_client(
+    let ingress = crate::public_ingress_auth::entry(depot).map(|entry| entry.fence());
+    let (db, client) = match authenticate_token_client(
         req,
         depot,
         &config,
         form.client_id.as_deref(),
         form.client_secret.as_deref(),
-    )?;
+    ) {
+        Ok(authenticated) => authenticated,
+        Err(error) => {
+            if grant_type == "refresh_token" {
+                tracing::warn!(
+                    target: "webcodex::oauth_audit",
+                    public_ingress = ingress.is_some(),
+                    outcome = "client_authentication_failed",
+                    "OAuth refresh token grant rejected"
+                );
+            }
+            return Err(error);
+        }
+    };
     let now = chrono::Utc::now().timestamp();
-    let ingress = crate::public_ingress_auth::entry(depot).map(|entry| entry.fence());
     let body = if grant_type == "authorization_code" {
         handle_authorization_code_grant(&config, &db, &client, &form, now, ingress.as_ref())?
     } else if client
@@ -109,6 +154,18 @@ pub(crate) async fn oauth_token(
         .as_ref()
         .is_some_and(|d| !d.refresh)
     {
+        let policy = client
+            .dynamic_registration
+            .as_ref()
+            .map(|registration| registration.refresh_token_policy)
+            .unwrap_or_default();
+        audit_refresh_token_grant(
+            &client.client_id,
+            policy,
+            ingress.is_some(),
+            "unauthorized_client",
+            false,
+        );
         return Err(OAuthTokenError::new(
             StatusCode::BAD_REQUEST,
             "unauthorized_client",
@@ -332,6 +389,12 @@ fn handle_refresh_token_grant(
     ingress: Option<&webcodex_store::PublicIngressFence>,
 ) -> Result<serde_json::Value, OAuthTokenError> {
     let plaintext_rt = required_token_parameter(form.refresh_token.as_deref(), "refresh_token")?;
+    let policy = client
+        .dynamic_registration
+        .as_ref()
+        .map(|registration| registration.refresh_token_policy)
+        .unwrap_or_default();
+    let public_ingress = ingress.is_some();
 
     let rt_hash = hash_token(plaintext_rt);
     let at_expires_at = now + config.oauth2.access_token_ttl_secs;
@@ -353,12 +416,16 @@ fn handle_refresh_token_grant(
         None => {
             // Preserve the existing diagnostic lookup without rotating or
             // changing the refresh token when its metadata is unavailable.
-            let description = match db.get_oauth_refresh_token_by_hash_for_rotate(&rt_hash) {
-                Ok(Some(rt)) if rt.revoked_at.is_some() => "refresh token has been revoked",
-                Ok(Some(rt)) if rt.is_expired(now) => "refresh token has expired",
-                Ok(Some(_)) => "refresh token client_id mismatch",
-                _ => "refresh token is invalid",
-            };
+            let (outcome, description) =
+                match db.get_oauth_refresh_token_by_hash_for_rotate(&rt_hash) {
+                    Ok(Some(rt)) if rt.revoked_at.is_some() => {
+                        ("revoked", "refresh token has been revoked")
+                    }
+                    Ok(Some(rt)) if rt.is_expired(now) => ("expired", "refresh token has expired"),
+                    Ok(Some(_)) => ("client_mismatch", "refresh token client_id mismatch"),
+                    _ => ("not_found", "refresh token is invalid"),
+                };
+            audit_refresh_token_grant(&client.client_id, policy, public_ingress, outcome, false);
             return Err(OAuthTokenError::invalid_grant(description));
         }
     };
@@ -370,6 +437,13 @@ fn handle_refresh_token_grant(
     )
     .is_err()
     {
+        audit_refresh_token_grant(
+            &client.client_id,
+            policy,
+            public_ingress,
+            "inactive_subject",
+            false,
+        );
         return Err(OAuthTokenError::invalid_grant(
             "refresh token is no longer active",
         ));
@@ -383,6 +457,13 @@ fn handle_refresh_token_grant(
                         && client.owner_project_grant_id.as_deref() == Some(grant_id)
                 });
         if !owner_matches {
+            audit_refresh_token_grant(
+                &client.client_id,
+                policy,
+                public_ingress,
+                "client_mismatch",
+                false,
+            );
             return Err(OAuthTokenError::invalid_grant(
                 "refresh token does not belong to this client",
             ));
@@ -394,7 +475,16 @@ fn handle_refresh_token_grant(
         form.resource.as_deref(),
         old_rt_metadata.resource.as_deref(),
     )
-    .map_err(|()| OAuthTokenError::invalid_target("resource does not match refresh token"))?;
+    .map_err(|()| {
+        audit_refresh_token_grant(
+            &client.client_id,
+            policy,
+            public_ingress,
+            "invalid_target",
+            false,
+        );
+        OAuthTokenError::invalid_target("resource does not match refresh token")
+    })?;
 
     let at_record = OAuthAccessTokenRecord {
         admin_authority: old_rt_metadata.admin_authority,
@@ -413,13 +503,7 @@ fn handle_refresh_token_grant(
         last_used_at: None,
     };
 
-    if client
-        .dynamic_registration
-        .as_ref()
-        .is_some_and(|registration| {
-            registration.refresh_token_policy == RefreshTokenPolicy::Reusable
-        })
-    {
+    if policy == RefreshTokenPolicy::Reusable {
         return match db.reuse_oauth_refresh_token(
             ingress,
             &rt_hash,
@@ -428,25 +512,75 @@ fn handle_refresh_token_grant(
             config.oauth2.refresh_token_ttl_secs,
             &at_record,
         ) {
-            Ok(crate::ReusableRefreshResult::Reused(refresh_token)) => Ok(token_response(
-                config,
-                new_access_token,
-                Some(plaintext_rt.to_owned()),
-                &refresh_token.scopes,
-            )),
+            Ok(crate::ReusableRefreshResult::Reused(refresh_token)) => {
+                audit_refresh_token_grant(
+                    &client.client_id,
+                    policy,
+                    public_ingress,
+                    "reused",
+                    true,
+                );
+                Ok(token_response(
+                    config,
+                    new_access_token,
+                    Some(plaintext_rt.to_owned()),
+                    &refresh_token.scopes,
+                ))
+            }
             Ok(crate::ReusableRefreshResult::NotFound) => {
+                audit_refresh_token_grant(
+                    &client.client_id,
+                    policy,
+                    public_ingress,
+                    "not_found",
+                    false,
+                );
                 Err(OAuthTokenError::invalid_grant("refresh token is invalid"))
             }
-            Ok(crate::ReusableRefreshResult::Revoked) => Err(OAuthTokenError::invalid_grant(
-                "refresh token has been revoked",
-            )),
+            Ok(crate::ReusableRefreshResult::Revoked) => {
+                audit_refresh_token_grant(
+                    &client.client_id,
+                    policy,
+                    public_ingress,
+                    "revoked",
+                    false,
+                );
+                Err(OAuthTokenError::invalid_grant(
+                    "refresh token has been revoked",
+                ))
+            }
             Ok(crate::ReusableRefreshResult::Expired) => {
+                audit_refresh_token_grant(
+                    &client.client_id,
+                    policy,
+                    public_ingress,
+                    "expired",
+                    false,
+                );
                 Err(OAuthTokenError::invalid_grant("refresh token has expired"))
             }
-            Ok(crate::ReusableRefreshResult::ClientMismatch) => Err(
-                OAuthTokenError::invalid_grant("refresh token does not belong to this client"),
-            ),
-            Err(_) => Err(OAuthTokenError::server_error("internal error")),
+            Ok(crate::ReusableRefreshResult::ClientMismatch) => {
+                audit_refresh_token_grant(
+                    &client.client_id,
+                    policy,
+                    public_ingress,
+                    "client_mismatch",
+                    false,
+                );
+                Err(OAuthTokenError::invalid_grant(
+                    "refresh token does not belong to this client",
+                ))
+            }
+            Err(_) => {
+                audit_refresh_token_grant(
+                    &client.client_id,
+                    policy,
+                    public_ingress,
+                    "server_error",
+                    false,
+                );
+                Err(OAuthTokenError::server_error("internal error"))
+            }
         };
     }
 
@@ -485,30 +619,56 @@ fn handle_refresh_token_grant(
         &at_record,
         &new_rt_record,
     ) {
-        Ok(crate::RotateResult::Rotated(old_rt)) => Ok(token_response(
-            config,
-            new_access_token,
-            Some(new_refresh_token),
-            &old_rt.scopes,
-        )),
+        Ok(crate::RotateResult::Rotated(old_rt)) => {
+            audit_refresh_token_grant(&client.client_id, policy, public_ingress, "rotated", true);
+            Ok(token_response(
+                config,
+                new_access_token,
+                Some(new_refresh_token),
+                &old_rt.scopes,
+            ))
+        }
         Ok(crate::RotateResult::NotFound) => {
-            return Err(OAuthTokenError::invalid_grant("refresh token is invalid"));
+            audit_refresh_token_grant(
+                &client.client_id,
+                policy,
+                public_ingress,
+                "not_found",
+                false,
+            );
+            Err(OAuthTokenError::invalid_grant("refresh token is invalid"))
         }
         Ok(crate::RotateResult::Revoked) => {
-            return Err(OAuthTokenError::invalid_grant(
+            audit_refresh_token_grant(&client.client_id, policy, public_ingress, "revoked", false);
+            Err(OAuthTokenError::invalid_grant(
                 "refresh token has been revoked",
-            ));
+            ))
         }
         Ok(crate::RotateResult::Expired) => {
-            return Err(OAuthTokenError::invalid_grant("refresh token has expired"));
+            audit_refresh_token_grant(&client.client_id, policy, public_ingress, "expired", false);
+            Err(OAuthTokenError::invalid_grant("refresh token has expired"))
         }
         Ok(crate::RotateResult::ClientMismatch) => {
-            return Err(OAuthTokenError::invalid_grant(
+            audit_refresh_token_grant(
+                &client.client_id,
+                policy,
+                public_ingress,
+                "client_mismatch",
+                false,
+            );
+            Err(OAuthTokenError::invalid_grant(
                 "refresh token does not belong to this client",
-            ));
+            ))
         }
         Err(_) => {
-            return Err(OAuthTokenError::server_error("internal error"));
+            audit_refresh_token_grant(
+                &client.client_id,
+                policy,
+                public_ingress,
+                "server_error",
+                false,
+            );
+            Err(OAuthTokenError::server_error("internal error"))
         }
     }
 }

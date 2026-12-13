@@ -816,3 +816,375 @@ fn dynamic_registration_capacity_is_atomic_and_reclaims_only_idle_clients() {
             .is_some());
     }
 }
+
+#[tokio::test]
+async fn reusable_dcr_policy_survives_server_restart_rejects_disabled_owner_scope_widening_and_never_stores_plaintext(
+) {
+    let _env = crate::auth::AuthEnvGuard::auth_required();
+    let (tmp, db) = test_db();
+    let db_path = tmp.path().join("oauth.db");
+    let owner = seed_user(&db, "restart-owner");
+    let config_reusable =
+        dcr_config_with_policy(&owner, crate::models::RefreshTokenPolicy::Reusable);
+    let service = Service::new(build_router(config_reusable.clone(), db.clone()));
+
+    let reg = register(
+        &service,
+        json!({
+            "redirect_uris": [CALLBACK],
+            "client_name": "Gemini Persistent Linking restart fixture",
+            "grant_types": ["authorization_code", "refresh_token"]
+        }),
+    )
+    .await;
+    let client_id = reg["client_id"].as_str().unwrap().to_owned();
+    let client_secret = reg["client_secret"].as_str().unwrap().to_owned();
+
+    let now = chrono::Utc::now().timestamp();
+    let refresh_token = crate::auth::generate_oauth_refresh_token();
+    let record = crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&refresh_token),
+        client_id: client_id.clone(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: Some("https://webcodex.example/mcp".to_string()),
+        shared_key_hash: None,
+        created_at: now - 3600,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    };
+    db.insert_oauth_refresh_token(&record).unwrap();
+
+    // Scope widening must fail without mutating the refresh token.
+    let counts_before = oauth_token_counts(&db);
+    let mut widen = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("scope", "runtime:read admin"),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(widen.status_code, Some(StatusCode::BAD_REQUEST));
+    let widen_text = widen.take_string().await.unwrap();
+    assert!(!widen_text.contains(&refresh_token));
+    assert!(!widen_text.contains(&client_secret));
+    assert_eq!(oauth_token_counts(&db), counts_before);
+
+    // Simulate response loss on first refresh followed by retry with the exact same refresh token.
+    let mut first = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(first.status_code, Some(StatusCode::OK));
+    let first_json: Value = first.take_json().await.unwrap();
+    let access_one = first_json["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(first_json["refresh_token"], refresh_token);
+
+    let mut retry_after_loss = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(retry_after_loss.status_code, Some(StatusCode::OK));
+    let retry_json: Value = retry_after_loss.take_json().await.unwrap();
+    let access_two = retry_json["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(retry_json["refresh_token"], refresh_token);
+    assert_ne!(access_one, access_two);
+    assert!(crate::auth::OAuth2Verifier
+        .verify(&config_reusable, Some(&db), &access_two)
+        .await
+        .is_ok());
+
+    // Simulate Server restart with default Rotating policy config: persisted reusable
+    // client keeps Reusable semantics, while newly registered clients default to Rotating.
+    drop(service);
+    drop(db);
+    let reopened = Arc::new(crate::Database::open(&db_path).unwrap());
+    let config_default_rotating = dcr_config(&owner);
+    let restarted_service = Service::new(build_router(
+        config_default_rotating.clone(),
+        reopened.clone(),
+    ));
+
+    let mut after_restart = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&restarted_service)
+    .await;
+    assert_eq!(after_restart.status_code, Some(StatusCode::OK));
+    let after_restart_json: Value = after_restart.take_json().await.unwrap();
+    let access_three = after_restart_json["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(after_restart_json["refresh_token"], refresh_token);
+    assert!(crate::auth::OAuth2Verifier
+        .verify(&config_default_rotating, Some(&reopened), &access_three)
+        .await
+        .is_ok());
+
+    // Wrong issuer config rejects the client registered under another issuer.
+    let mut wrong_issuer = (*config_default_rotating).clone();
+    wrong_issuer.oauth2.issuer = Some("https://different-issuer.example".to_string());
+    let wrong_issuer_service = Service::new(build_router(Arc::new(wrong_issuer), reopened.clone()));
+    let rejected_issuer = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&wrong_issuer_service)
+    .await;
+    assert_eq!(rejected_issuer.status_code, Some(StatusCode::UNAUTHORIZED));
+
+    // A new registration after restart follows the default Rotating policy.
+    let post_restart_reg = register(
+        &restarted_service,
+        json!({
+            "redirect_uris": [CALLBACK],
+            "client_name": "Default rotating after restart",
+            "grant_types": ["authorization_code", "refresh_token"]
+        }),
+    )
+    .await;
+    let new_client = reopened
+        .get_oauth_client_by_client_id(post_restart_reg["client_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        new_client
+            .dynamic_registration
+            .as_ref()
+            .unwrap()
+            .refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
+    );
+
+    // Verify no plaintext secrets or tokens exist anywhere in SQLite OAuth tables.
+    {
+        let conn = reopened.conn_for_tests();
+        for secret in [
+            &refresh_token,
+            &client_secret,
+            &access_one,
+            &access_two,
+            &access_three,
+        ] {
+            let hits: i64 = conn
+                .query_row(
+                    "SELECT
+                        (SELECT COUNT(*) FROM oauth_clients WHERE client_secret_hash = ?1 OR dynamic_registration LIKE '%' || ?1 || '%')
+                        + (SELECT COUNT(*) FROM oauth_access_tokens WHERE token_hash = ?1)
+                        + (SELECT COUNT(*) FROM oauth_refresh_tokens WHERE token_hash = ?1)",
+                    [secret],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                hits, 0,
+                "plaintext OAuth material must never be stored in SQLite"
+            );
+        }
+    }
+
+    // Disabling the owner rejects reusable refresh with zero new tokens and zero expiry extension.
+    let counts_before_disable = oauth_token_counts(&reopened);
+    let expires_before_disable = reopened
+        .get_oauth_refresh_token_by_hash(&hash_token(&refresh_token))
+        .unwrap()
+        .unwrap()
+        .expires_at;
+    reopened
+        .set_user_disabled(&owner.id, true, chrono::Utc::now().timestamp())
+        .unwrap();
+    let mut disabled_resp = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&restarted_service)
+    .await;
+    assert_eq!(disabled_resp.status_code, Some(StatusCode::BAD_REQUEST));
+    let disabled_body: Value = disabled_resp.take_json().await.unwrap();
+    assert_eq!(disabled_body["error"], "invalid_grant");
+    assert!(!disabled_body.to_string().contains(&refresh_token));
+    assert_eq!(oauth_token_counts(&reopened), counts_before_disable);
+    assert_eq!(
+        reopened
+            .get_oauth_refresh_token_by_hash(&hash_token(&refresh_token))
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        expires_before_disable
+    );
+
+    // Re-enabling owner restores access; revoking the client permanently rejects refresh.
+    reopened
+        .set_user_disabled(&owner.id, false, chrono::Utc::now().timestamp())
+        .unwrap();
+    reopened
+        .revoke_oauth_client_by_client_id(&client_id, chrono::Utc::now().timestamp())
+        .unwrap();
+    let revoked_client_resp = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&restarted_service)
+    .await;
+    assert_eq!(
+        revoked_client_resp.status_code,
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(oauth_token_counts(&reopened), counts_before_disable);
+}
+
+#[tokio::test]
+async fn legacy_sqlite_dcr_row_migrates_to_rotating_and_response_loss_retry_fails_closed() {
+    let _env = crate::auth::AuthEnvGuard::auth_required();
+    let (tmp, db) = test_db();
+    let db_path = tmp.path().join("oauth.db");
+    let owner = seed_user(&db, "legacy-migration-owner");
+    let now = chrono::Utc::now().timestamp();
+    let client_id = crate::auth::generate_oauth_client_id();
+    let client_secret = crate::auth::generate_oauth_client_secret();
+    let refresh_token = crate::auth::generate_oauth_refresh_token();
+
+    // Write a pre-LAR-01 DCR row without `refresh_token_policy` directly into SQLite.
+    db.conn_for_tests()
+        .execute(
+            "INSERT INTO oauth_clients (
+                id, client_id, client_secret_hash, name, owner_user_id,
+                redirect_uris, allowed_scopes, created_at, dynamic_registration
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                client_id,
+                hash_token(&client_secret),
+                "Legacy DCR Client",
+                owner.id,
+                CALLBACK,
+                "runtime:read",
+                now,
+                json!({
+                    "issuer": ISSUER,
+                    "auth_method": "client_secret_basic",
+                    "refresh": true
+                })
+                .to_string(),
+            ],
+        )
+        .unwrap();
+    db.insert_oauth_refresh_token(&crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&refresh_token),
+        client_id: client_id.clone(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: None,
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    })
+    .unwrap();
+    drop(db);
+
+    // Reopen through full DB initialization even when server config enables Reusable for NEW clients.
+    let reopened = Arc::new(crate::Database::open(&db_path).unwrap());
+    let config = dcr_config_with_policy(&owner, crate::models::RefreshTokenPolicy::Reusable);
+    let service = Service::new(build_router(config, reopened.clone()));
+
+    let loaded = reopened
+        .get_oauth_client_by_client_id(&client_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded
+            .dynamic_registration
+            .as_ref()
+            .unwrap()
+            .refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
+    );
+
+    // First refresh rotates the token (suppose client lost this HTTP response).
+    let mut first = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(first.status_code, Some(StatusCode::OK));
+    let first_json: Value = first.take_json().await.unwrap();
+    let rotated_refresh = first_json["refresh_token"].as_str().unwrap().to_owned();
+    assert_ne!(rotated_refresh, refresh_token);
+
+    // Retrying with the already-consumed old refresh token fails closed without revoking the successor.
+    let retry_old = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(retry_old.status_code, Some(StatusCode::BAD_REQUEST));
+
+    let next_with_successor = post_form(
+        TOKEN,
+        form_body(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &rotated_refresh),
+        ]),
+    )
+    .basic_auth(&client_id, Some(&client_secret))
+    .send(&service)
+    .await;
+    assert_eq!(next_with_successor.status_code, Some(StatusCode::OK));
+}

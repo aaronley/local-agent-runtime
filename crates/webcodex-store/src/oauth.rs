@@ -1385,6 +1385,41 @@ fn insert_authorization_code(
     Ok(())
 }
 
+fn unbound_grant_subject_is_active(
+    conn: &Connection,
+    client_id: &str,
+    user_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    let client_active: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM oauth_clients c
+            WHERE c.client_id = ?1
+              AND c.revoked_at IS NULL
+              AND (
+                  c.owner_user_id IS NULL
+                  OR EXISTS(
+                      SELECT 1 FROM users u
+                      WHERE u.id = c.owner_user_id AND u.disabled = 0
+                  )
+              )
+        )",
+        [client_id],
+        |row| row.get(0),
+    )?;
+    if !client_active {
+        return Ok(false);
+    }
+    let Some(user_id) = user_id else {
+        return Ok(true);
+    };
+    let user_active: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND disabled = 0)",
+        [user_id],
+        |row| row.get(0),
+    )?;
+    Ok(user_active)
+}
+
 fn validate_issuance_binding(
     conn: &Connection,
     binding: Option<&GrantBinding>,
@@ -1400,7 +1435,27 @@ fn validate_issuance_binding(
         if let Some(refresh) = refresh {
             public_ingress::require_unbound_client(conn, &refresh.client_id)?;
         }
-        return Ok(true);
+        if access.client_id != source_client_id
+            || refresh.is_some_and(|r| r.client_id != source_client_id)
+        {
+            return Ok(false);
+        }
+        return Ok(
+            unbound_grant_subject_is_active(conn, source_client_id, source_user_id)?
+                && unbound_grant_subject_is_active(
+                    conn,
+                    &access.client_id,
+                    access.user_id.as_deref(),
+                )?
+                && match refresh {
+                    Some(refresh) => unbound_grant_subject_is_active(
+                        conn,
+                        &refresh.client_id,
+                        refresh.user_id.as_deref(),
+                    )?,
+                    None => true,
+                },
+        );
     };
     if access.client_id != source_client_id
         || refresh.is_some_and(|r| r.client_id != source_client_id)
