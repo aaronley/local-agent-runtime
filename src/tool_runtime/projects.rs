@@ -1881,10 +1881,13 @@ mod tests {
             Some(&auth),
             &root_canonical.to_string_lossy()
         ));
-        // A `..`-laden spelling resolves to the same canonical directory.
+        // Use the ordinary fixture path: Windows canonical paths have a
+        // verbatim prefix, which does not normalize mixed separators or "..".
+        // Keep the actual filesystem authorization assertion unchanged.
+        let alias = base.join("nested").join("..").join("magpie");
         assert!(authorized_project_root_scope_admits(
             Some(&auth),
-            &format!("{}/nested/../magpie", root_canonical.display())
+            &alias.to_string_lossy()
         ));
 
         std::fs::remove_dir_all(&base).ok();

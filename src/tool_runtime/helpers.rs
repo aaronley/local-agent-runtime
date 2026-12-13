@@ -314,6 +314,15 @@ pub(crate) fn project_relative_file_path(
             tail.join("/")
         });
     }
+    // The registered Runner path, not the Server host OS, defines syntax.
+    if project.path.starts_with('/') && path.starts_with('/') {
+        let tail = posix_runner_descendant_tail(&project.path, path)?;
+        return Ok(if tail.is_empty() {
+            ".".into()
+        } else {
+            tail.join("/")
+        });
+    }
     let requested = Path::new(path);
     if requested.is_absolute() {
         if requested
@@ -353,6 +362,15 @@ pub(crate) fn project_relative_runner_cwd(
         };
     }
 
+    if proj.path.starts_with('/') {
+        let tail = posix_runner_descendant_tail(&proj.path, resolved)?;
+        return Ok(if tail.is_empty() {
+            ".".into()
+        } else {
+            tail.join("/")
+        });
+    }
+
     let root = proj.root();
     let resolved = Path::new(resolved);
     let relative = resolved
@@ -377,6 +395,29 @@ pub(crate) fn resolve_runner_cwd(
 ) -> Result<String, String> {
     if let Some(root) = parse_windows_runner_absolute_path(&proj.path)? {
         return resolve_windows_runner_cwd(&root, cwd);
+    }
+
+    if proj.path.starts_with('/') {
+        // Validate even the registered root before constructing a path. Do
+        // not consult the Server filesystem for a remote Runner.
+        posix_runner_absolute_components(&proj.path)?;
+        let Some(cwd) = cwd
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty() && *cwd != ".")
+        else {
+            return Ok(proj.path.clone());
+        };
+        if cwd.starts_with('/') {
+            posix_runner_descendant_tail(&proj.path, cwd)?;
+            return Ok(cwd.to_string());
+        }
+        if parse_windows_runner_absolute_path(cwd)?.is_some() {
+            return Err("cwd is outside project directory".into());
+        }
+        validate_project_relative_path(cwd)?;
+        let joined = format!("{}/{}", proj.path.trim_end_matches('/'), cwd);
+        posix_runner_descendant_tail(&proj.path, &joined)?;
+        return Ok(joined);
     }
 
     let root = proj.root();
@@ -405,6 +446,36 @@ pub(crate) fn resolve_runner_cwd(
         return Err("cwd is outside project directory".to_string());
     }
     Ok(requested.to_string_lossy().to_string())
+}
+
+// Remote POSIX paths must have case-sensitive slash-delimited components
+// even when the Server is Windows. This is a lexical fence only: the Runner
+// still performs filesystem canonicalization and protected-path checks.
+fn posix_runner_absolute_components(path: &str) -> Result<Vec<&str>, String> {
+    if !path.starts_with('/') || path.contains('\0') {
+        return Err("path must be an absolute POSIX Runner path".into());
+    }
+    let mut components = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => return Err("path cannot contain parent traversal".into()),
+            component => components.push(component),
+        }
+    }
+    Ok(components)
+}
+
+fn posix_runner_descendant_tail<'a>(
+    root: &str,
+    requested: &'a str,
+) -> Result<Vec<&'a str>, String> {
+    let root = posix_runner_absolute_components(root)?;
+    let requested = posix_runner_absolute_components(requested)?;
+    if !requested.starts_with(&root) {
+        return Err("path is outside project directory".into());
+    }
+    Ok(requested[root.len()..].to_vec())
 }
 
 /// Pure lexical model of a Runner-owned Windows local-disk path.
@@ -904,6 +975,40 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn posix_runner_absolute_paths_and_cwd_are_host_independent() {
+        let project = windows_project("/repo");
+        for (input, expected) in [
+            ("/repo", "."),
+            ("/repo/./src//a.rs", "src/a.rs"),
+            ("/repo/ spaced name ", " spaced name "),
+        ] {
+            assert_eq!(
+                project_relative_file_path(&project, input).unwrap(),
+                expected
+            );
+            assert_eq!(
+                project_relative_runner_cwd(&project, input).unwrap(),
+                expected
+            );
+        }
+        for denied in ["/repo-other/a", "/REPO/a", "/repo/../secret", "/outside/a"] {
+            assert!(project_relative_file_path(&project, denied).is_err());
+            assert!(project_relative_runner_cwd(&project, denied).is_err());
+            assert!(resolve_runner_cwd(&project, Some(denied)).is_err());
+        }
+        assert_eq!(
+            resolve_runner_cwd(&project, Some("src/a")).unwrap(),
+            "/repo/src/a"
+        );
+        assert_eq!(
+            resolve_runner_cwd(&project, Some("/repo/src/a")).unwrap(),
+            "/repo/src/a"
+        );
+        assert!(resolve_runner_cwd(&project, Some(r"C:\repo\src")).is_err());
+        assert!(project_relative_file_path(&windows_project(r"C:\repo"), "/repo/a").is_err());
     }
 
     #[test]
