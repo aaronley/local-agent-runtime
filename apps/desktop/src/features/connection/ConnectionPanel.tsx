@@ -145,6 +145,24 @@ export function ConnectionPanel({ state, onState, onSettings, initialClient, cha
       setServerAction(null);
     }
   };
+  const resumeServices = async () => {
+    if (!environmentId || !persistentLocal || submitting.current || state.current_operation) return;
+    submitting.current = true;
+    setBusyId("__server__");
+    setServerAction("start");
+    setFailed(null);
+    setSaved(false);
+    try {
+      onState(await desktopApi.resumeSavedRuntime());
+    } catch (value) {
+      setFailed(normalizeDesktopError(value));
+    } finally {
+      submitting.current = false;
+      setBusyId(null);
+      setServerAction(null);
+    }
+  };
+  const canResumeMissingService = persistentLocal && failed?.code === "service_missingprerequisite";
   const diagnostics = () => onSettings("diagnostics");
   const remote = state.topology?.server.kind === "remote" || state.environment_setup?.mode === "join";
   let preparation;
@@ -184,7 +202,10 @@ export function ConnectionPanel({ state, onState, onSettings, initialClient, cha
           onRefresh: () => void desktopApi.refresh().then(onState).catch(value => setFailed(normalizeDesktopError(value))),
           onCheckConnection: () => void desktopApi.refresh().then(onState).catch(value => setFailed(normalizeDesktopError(value))),
         }}
-        extraActions={autoProxyRecovery ? <p className="field-help">{c("currentProxyHint")}</p> : undefined}
+        extraActions={canResumeMissingService || autoProxyRecovery ? <>
+          {canResumeMissingService && <button type="button" className="primary-button" disabled={disabled} onClick={() => void resumeServices()}>{t("error.btn.startRuntime")}</button>}
+          {autoProxyRecovery && <p className="field-help">{c("currentProxyHint")}</p>}
+        </> : undefined}
       />
       {failed.code === "tunnel_revision_stale" && <p className="field-help">{c("staleConnection")}</p>}
       {failed.code === "cloudflare_selection_conflict" && <p className="field-help">{c("otherCloudflareActive")}</p>}

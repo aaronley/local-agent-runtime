@@ -6,7 +6,7 @@ import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { LocalServicesPanel } from "./LocalServicesPanel";
 import type { DesktopState } from "../../models/topology";
 
-const api = vi.hoisted(() => ({ diagnostics: vi.fn(), environmentServiceAction: vi.fn(), repairEnvironmentUserCredential: vi.fn() }));
+const api = vi.hoisted(() => ({ diagnostics: vi.fn(), environmentServiceAction: vi.fn(), repairEnvironmentUserCredential: vi.fn(), resumeSavedRuntime: vi.fn() }));
 vi.mock("../../lib/desktop-api", () => ({ desktopApi: api }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
 
@@ -33,6 +33,7 @@ beforeEach(() => {
   api.diagnostics.mockResolvedValue(snapshot);
   api.environmentServiceAction.mockResolvedValue(baseState);
   api.repairEnvironmentUserCredential.mockResolvedValue(baseState);
+  api.resumeSavedRuntime.mockResolvedValue(baseState);
 });
 
 describe("persistent local services", () => {
@@ -144,6 +145,27 @@ describe("persistent local services", () => {
     fireEvent.click(screen.getByRole("button", { name: "Restart Local Server" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("service_start_failed");
     expect(screen.queryByText("private host detail")).not.toBeInTheDocument();
+  });
+
+  it("offers one-click saved runtime resume when a local service is not installed, but never on ownership conflict", async () => {
+    const onState = vi.fn();
+    const stoppedServer = {
+      ...baseState,
+      readiness: { ...baseState.readiness, server: "stopped" as const },
+    } as DesktopState;
+    api.environmentServiceAction.mockRejectedValueOnce({ code: "service_missingprerequisite", message: "service is not installed", next_action: "Resume" });
+    render(wrap(<LocalServicesPanel state={stoppedServer} onState={onState} />));
+    fireEvent.click(screen.getByRole("button", { name: "Start Local Server" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("service_missingprerequisite");
+    const resumeButton = screen.getByRole("button", { name: "Start local services" });
+    fireEvent.click(resumeButton);
+    await waitFor(() => expect(api.resumeSavedRuntime).toHaveBeenCalledOnce());
+    await waitFor(() => expect(onState).toHaveBeenCalledWith(baseState));
+
+    api.environmentServiceAction.mockRejectedValueOnce({ code: "service_foreignservice", message: "foreign service", next_action: "Inspect" });
+    fireEvent.click(screen.getByRole("button", { name: "Start Local Server" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("service_foreignservice");
+    expect(screen.queryByRole("button", { name: "Start local services" })).not.toBeInTheDocument();
   });
 
   it("allows saved Server user credential recovery for a persistent environment and clears the password before a failed call", async () => {

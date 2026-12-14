@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { desktopApi } from "../../lib/desktop-api";
 import { desktopIdentity } from "../../lib/desktop-observation";
+import { useLocale } from "../../i18n/locale";
 import { useProduct } from "../../i18n/product";
 import { useShellText } from "../../i18n/runtime-shell";
 import { normalizeDesktopError } from "../../i18n/presentation";
@@ -15,6 +16,7 @@ export function LocalServicesPanel(props: Props) {
 }
 
 function LocalServiceControls({ state, onState }: Props) {
+  const { t } = useLocale();
   const p = useProduct(); const s = useShellText();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<DesktopError | null>(null);
@@ -31,6 +33,20 @@ function LocalServiceControls({ state, onState }: Props) {
     } catch (value) { if (alive.current) setError(normalizeDesktopError(value)); }
     finally { actionInFlight.current = false; if (alive.current) setBusy(false); }
   };
+  const resumeServices = async () => {
+    if (!environmentId || disabled || actionInFlight.current) return;
+    actionInFlight.current = true; setBusy(true); setError(null);
+    try {
+      const next = await desktopApi.resumeSavedRuntime();
+      if (alive.current) onState(next);
+    } catch (value) { if (alive.current) setError(normalizeDesktopError(value)); }
+    finally { actionInFlight.current = false; if (alive.current) setBusy(false); }
+  };
+  const canResumeMissingService = Boolean(
+    environmentId
+      && state.topology?.server?.kind === "local"
+      && error?.code === "service_missingprerequisite",
+  );
   return <div className="service-status-list" data-testid={environmentId ? "persistent-services" : undefined}>
     {(["server", "runner"] as const).filter(component => component === "server" || state.topology?.runner?.kind === "local").map(component => {
       const local = state.topology?.[component]?.kind === "local";
@@ -60,6 +76,9 @@ function LocalServiceControls({ state, onState }: Props) {
             ? () => void act("runner", "repair_credential")
             : undefined,
         }}
+        extraActions={canResumeMissingService
+          ? <button type="button" className="primary-button" disabled={disabled} onClick={() => void resumeServices()}>{t("error.btn.startRuntime")}</button>
+          : undefined}
       />
     )}
   </div>;

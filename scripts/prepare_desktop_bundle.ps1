@@ -20,6 +20,20 @@ function Resolve-InputPath([string]$Path) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
+function Get-Sha256Hex([string]$LiteralPath) {
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "").ToLowerInvariant())
+        } finally {
+            $sha.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
     throw "invalid Desktop bundle version '$Version'"
 }
@@ -71,11 +85,11 @@ try {
             throw "unexpected $name.exe identity: '$line' (expected '$expected')"
         }
 
-        $sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sourceHash = Get-Sha256Hex $source
         $destination = Join-Path $runtimeDir "$name.exe"
         Copy-Item -LiteralPath $source -Destination $destination
         $destinationItem = Get-Item -LiteralPath $destination
-        $destinationHash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+        $destinationHash = Get-Sha256Hex $destination
         if ($destinationItem.Length -ne $sourceItem.Length -or $destinationHash -ne $sourceHash) {
             throw "staged Desktop runtime byte verification failed for $name.exe"
         }

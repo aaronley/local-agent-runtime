@@ -64,6 +64,24 @@ it("does not offer Start Runtime or Select Runtime folder on service ownership c
   expect(screen.getByRole("button", { name: "Inspect conflicting services" })).toBeEnabled();
 });
 
+it("offers Start local services recovery on Home when a saved local service is not installed", async () => {
+  const ready = { ...stopped, persistent_environment: "env-a", runtime_error: null, readiness: { ...stopped.readiness, server: "ready", runner: "ready", runtime_ready: true } } as DesktopState;
+  api.resumeSavedRuntime.mockResolvedValueOnce(ready);
+  const { onState } = show({
+    ...stopped,
+    persistent_environment: "env-a",
+    topology: { server: { kind: "local" }, runner: { kind: "local" } } as DesktopState["topology"],
+    runtime_error: {
+      code: "service_missingprerequisite",
+      message: "service is not installed",
+      next_action: "Resume saved setup.",
+    },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Start local services" }));
+  await waitFor(() => expect(api.resumeSavedRuntime).toHaveBeenCalledOnce());
+  await waitFor(() => expect(onState).toHaveBeenCalledWith(ready));
+});
+
 it("clears stale local banner error when environment identity changes", async () => {
   const serverErr = { code: "server_unreachable", message: "Unreachable", next_action: "Retry" };
   api.resumeSavedRuntime.mockRejectedValueOnce(serverErr);

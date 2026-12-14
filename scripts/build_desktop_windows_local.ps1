@@ -23,6 +23,20 @@ function Require-Command([string]$Name) {
     }
 }
 
+function Get-Sha256Hex([string]$LiteralPath) {
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "").ToLowerInvariant())
+        } finally {
+            $sha.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 $Root = Split-Path -Parent $PSScriptRoot
 $OutputDir = Join-Path $Root "target\desktop-local-dist"
 $StageDir = Join-Path $Root ("target\desktop-local-stage." + [guid]::NewGuid().ToString("N"))
@@ -149,7 +163,7 @@ try {
     $OutputInstaller = Join-Path $OutputDir "webcodex-desktop-local-$SourceLabel-v$Version-$Platform-setup.exe"
     Copy-Item -LiteralPath $Installers[0].FullName -Destination $OutputInstaller -Force
 
-    $Hash = (Get-FileHash -LiteralPath $OutputInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Hash = Get-Sha256Hex $OutputInstaller
     $ChecksumPath = "$OutputInstaller.sha256"
     [System.IO.File]::WriteAllText(
         $ChecksumPath,

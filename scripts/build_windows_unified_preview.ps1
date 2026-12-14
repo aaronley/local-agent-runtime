@@ -15,6 +15,20 @@ function Assert-Success([string]$Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step failed (exit $LASTEXITCODE)" }
 }
 
+function Get-Sha256Hex([string]$LiteralPath) {
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return ([System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "").ToLowerInvariant())
+        } finally {
+            $sha.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 try {
     Set-Location $Root
     $Dirty = @(& git.exe status --porcelain --untracked-files=all)
@@ -163,7 +177,7 @@ try {
         $Actual = Join-Path $InnerExtracted "webcodex-runtime\$Name.exe"
         $Initial = Join-Path $BinaryDir "$Name.exe"
         if (!(Test-Path -LiteralPath $Actual -PathType Leaf)) { throw "Inner installer omits $Name.exe" }
-        if ((Get-FileHash -LiteralPath $Actual -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Initial -Algorithm SHA256).Hash) {
+        if ((Get-Sha256Hex $Actual) -ne (Get-Sha256Hex $Initial)) {
             throw "Inner installer altered the $Name runtime executable"
         }
         Copy-Item -LiteralPath $Actual -Destination (Join-Path $FinalBinaryDir "$Name.exe")
@@ -186,7 +200,7 @@ try {
     $Manifest = Get-Content -LiteralPath (Join-Path $FinalCandidate 'source-manifest.json') -Raw | ConvertFrom-Json
     foreach ($Name in @('webcodex', 'webcodex-server', 'webcodex-runner', 'webcodex-desktop')) {
         $Expected = $Manifest.artifacts.$Name.sha256
-        $Actual = (Get-FileHash -LiteralPath (Join-Path $FinalBinaryDir "$Name.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+        $Actual = Get-Sha256Hex (Join-Path $FinalBinaryDir "$Name.exe")
         if ($Expected -ne $Actual) { throw "Final manifest does not match packaged $Name" }
     }
     Write-Host "Inner NSIS payload: all four component SHA-256 digests agree with final manifest"
@@ -194,7 +208,7 @@ try {
     $Output = Join-Path $OutRoot ("webcodex-unified-LOCAL-PREVIEW-$Short-v$Version-win32-x64.exe")
     & $Python "$PSScriptRoot\build_windows_unified_bootstrap.py" --local-preview --candidate-dir $FinalCandidate --inner-installer $Inner --platform $Platform --makensis $Makensis --output $Output
     Assert-Success "outer guarded Preview bootstrap"
-    $Hash = (Get-FileHash -LiteralPath $Output -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Hash = Get-Sha256Hex $Output
     [System.IO.File]::WriteAllText("$Output.sha256", "$Hash  $(Split-Path -Leaf $Output)" + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
     Write-Host "PREVIEW_BUILD_OK: $Output"
     Write-Host "SHA256: $Hash"

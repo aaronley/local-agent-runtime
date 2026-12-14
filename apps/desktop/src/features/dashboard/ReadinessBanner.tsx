@@ -129,6 +129,11 @@ export function ReadinessBanner({
         onOpenSetup: onSetup,
         onRestoreConfiguration: onDiagnostics,
       }}
+      extraActions={failure.code === "service_missingprerequisite"
+        && Boolean(state.persistent_environment)
+        && state.topology?.server.kind !== "remote"
+        ? <button type="button" className="primary-button" disabled={disabled} onClick={() => void run(desktopApi.resumeSavedRuntime)}>{t("error.btn.startRuntime")}</button>
+        : undefined}
     />)}
   </section>;
 }
