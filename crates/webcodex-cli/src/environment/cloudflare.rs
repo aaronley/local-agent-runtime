@@ -585,6 +585,11 @@ fn format_safe_status(provider: Option<&TunnelProvider>, status: &SafeStatus) ->
         (true, "disconnected") => {
             "Forwarding is temporarily disconnected within the same generation. Waiting for network recovery preserves the current temporary origin and OAuth grants without re-authorizing or replaying Jobs. Stopping or starting a new run will rotate the origin and invalidate current grants.".into()
         }
+        (true, "stopped" | "error")
+            if status.reason_code.as_deref() == Some("cloudflare_quick_rate_limited") =>
+        {
+            "Cloudflare Quick Tunnel (trycloudflare.com) rate-limited this exit IP (HTTP 429). Switch to a different network/proxy exit IP and retry, or use --provider cloudflare_named for reliable long-lived connections.".into()
+        }
         (true, "stopped" | "error") => {
             "Quick Tunnel is not running and any previous Quick authorization is invalid. Starting a new run will issue a new temporary origin—update the MCP URL and authorize again. For long-lived connections, use --provider cloudflare_named.".into()
         }

@@ -107,7 +107,13 @@ pub async fn run_cloudflare_tunnel_with_stop(
             TunnelProvider::CloudflareQuick => {
                 CloudflareTransport::start_quick(&binary, &profile.local_target, deadline)
                     .await
-                    .map_err(|_| "cloudflare_start_failed".to_owned())?
+                    .map_err(|error| {
+                        if error.code == "cloudflare_quick_rate_limited" {
+                            error.code.to_owned()
+                        } else {
+                            "cloudflare_start_failed".to_owned()
+                        }
+                    })?
             }
             _ => return Err("cloudflare_provider_invalid".to_owned()),
         };

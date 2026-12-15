@@ -29,6 +29,16 @@ function Get-Sha256Hex([string]$LiteralPath) {
     }
 }
 
+function Set-InstallerMediumIntegrity([string]$LiteralPath) {
+    $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+    if (Test-Path -LiteralPath $icacls -PathType Leaf) {
+        & $icacls $LiteralPath /setintegritylevel M | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not set Medium integrity level on $LiteralPath (icacls exit $LASTEXITCODE)."
+        }
+    }
+}
+
 try {
     Set-Location $Root
     $Dirty = @(& git.exe status --porcelain --untracked-files=all)
@@ -208,6 +218,7 @@ try {
     $Output = Join-Path $OutRoot ("webcodex-unified-LOCAL-PREVIEW-$Short-v$Version-win32-x64.exe")
     & $Python "$PSScriptRoot\build_windows_unified_bootstrap.py" --local-preview --candidate-dir $FinalCandidate --inner-installer $Inner --platform $Platform --makensis $Makensis --output $Output
     Assert-Success "outer guarded Preview bootstrap"
+    Set-InstallerMediumIntegrity $Output
     $Hash = Get-Sha256Hex $Output
     [System.IO.File]::WriteAllText("$Output.sha256", "$Hash  $(Split-Path -Leaf $Output)" + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
     Write-Host "PREVIEW_BUILD_OK: $Output"

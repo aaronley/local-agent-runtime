@@ -423,4 +423,18 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     expect(screen.getByText(/update the MCP URL in your client and authorize again/)).toBeInTheDocument();
   });
 
+  it("explains HTTP 429 Quick Tunnel rate limiting with exit-IP switch and Named Tunnel guidance", async () => {
+    api.cloudflareConnection.mockResolvedValue({
+      ...status,
+      lifecycle: "error",
+      public_origin: null,
+      reason_code: "cloudflare_quick_rate_limited",
+      process_generation: 8,
+      registration_available: false,
+    });
+    render(card());
+    expect(await screen.findByText(/rate-limited this exit IP \(HTTP 429\).*Cloudflare Named Tunnel/)).toBeInTheDocument();
+    expect(screen.getByText("cloudflare_quick_rate_limited")).toBeInTheDocument();
+  });
+
 });

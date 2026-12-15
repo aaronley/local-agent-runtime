@@ -254,6 +254,7 @@ impl ErrorDiagnostic {
             "cloudflare_download_failed"
             | "cloudflare_network_unavailable"
             | "cloudflare_start_failed"
+            | "cloudflare_quick_rate_limited"
             | "cloudflare_binary_unavailable"
             | "cloudflare_discovery_unavailable"
             | "cloudflare_forwarding_timeout"

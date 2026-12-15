@@ -14,4 +14,5 @@ export const cloudflarePreparationMessages: Record<string, MessageKey> = {
   cloudflare_verification_failed: "gemini.verifyFailure",
   cloudflare_extraction_failed: "gemini.extractFailure",
   cloudflare_start_failed: "gemini.startFailure",
+  cloudflare_quick_rate_limited: "gemini.quickRateLimitedFailure",
 };

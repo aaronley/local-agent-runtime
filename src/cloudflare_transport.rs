@@ -27,6 +27,7 @@ const MIN_VERSION: (u32, u32, u32) = (2025, 4, 0);
 struct Signals {
     quick_url: Option<String>,
     connected: bool,
+    quick_rate_limited: bool,
     readers_finished: usize,
     version: Option<(u32, u32, u32)>,
 }
@@ -177,6 +178,15 @@ impl CloudflareTransport {
             }
             if !self.is_alive()? {
                 self.stop().await?;
+                if !named
+                    && self
+                        .output
+                        .facts
+                        .lock()
+                        .is_ok_and(|facts| facts.quick_rate_limited)
+                {
+                    return Err(quick_rate_limited_error());
+                }
                 return Err(transport_error(
                     "Cloudflare exited before connector readiness",
                 ));
@@ -311,6 +321,7 @@ fn spawn_reader<R: Read + Send + 'static>(
                         facts.quick_url = super::share_service::parse_quick_tunnel_url(line);
                     }
                     facts.connected |= line.contains("Registered tunnel connection");
+                    facts.quick_rate_limited |= is_quick_rate_limit_line(line);
                     if facts.version.is_none() {
                         facts.version = parse_version(line);
                     }
@@ -513,6 +524,25 @@ fn validate_ingress(ingress: &str) -> Result<(), ProductError> {
 fn token_error() -> ProductError {
     transport_error(
         "Cloudflare tunnel token file is missing or is not protected authentication material",
+    )
+}
+
+fn is_quick_rate_limit_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("429 too many requests")
+        || lower.contains("failed to parse quick tunnel id")
+        || (lower.contains("quick tunnel") && lower.contains("429"))
+        || lower.contains("status code: 429")
+        || lower.contains("http 429")
+}
+
+fn quick_rate_limited_error() -> ProductError {
+    ProductError::new(
+        "cloudflare_quick_rate_limited",
+        "Cloudflare Quick Tunnel was rate-limited by trycloudflare.com (HTTP 429)",
+        Some(
+            "Switch to a different network/proxy exit IP and retry, or configure a Cloudflare Named Tunnel for reliable long-lived access.",
+        ),
     )
 }
 

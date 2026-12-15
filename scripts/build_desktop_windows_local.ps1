@@ -37,6 +37,20 @@ function Get-Sha256Hex([string]$LiteralPath) {
     }
 }
 
+function Set-InstallerMediumIntegrity([string]$LiteralPath) {
+    # Workspaces under a low-integrity sandbox directory inherit NTFS Low
+    # Mandatory Level onto built `.exe` files, blocking NSIS `%TEMP%` writes
+    # when double-clicked directly from Explorer. An explicit Medium label
+    # changes NTFS metadata only and preserves all file bytes and SHA-256.
+    $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+    if (Test-Path -LiteralPath $icacls -PathType Leaf) {
+        & $icacls $LiteralPath /setintegritylevel M | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not set Medium integrity level on $LiteralPath (icacls exit $LASTEXITCODE)."
+        }
+    }
+}
+
 $Root = Split-Path -Parent $PSScriptRoot
 $OutputDir = Join-Path $Root "target\desktop-local-dist"
 $StageDir = Join-Path $Root ("target\desktop-local-stage." + [guid]::NewGuid().ToString("N"))
@@ -162,6 +176,7 @@ try {
     $SourceLabel = if ($GitDirty) { "dirty-$ShortSource" } else { $ShortSource }
     $OutputInstaller = Join-Path $OutputDir "webcodex-desktop-local-$SourceLabel-v$Version-$Platform-setup.exe"
     Copy-Item -LiteralPath $Installers[0].FullName -Destination $OutputInstaller -Force
+    Set-InstallerMediumIntegrity $OutputInstaller
 
     $Hash = Get-Sha256Hex $OutputInstaller
     $ChecksumPath = "$OutputInstaller.sha256"

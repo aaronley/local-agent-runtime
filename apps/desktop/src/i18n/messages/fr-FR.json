@@ -101,6 +101,7 @@
   "gemini.platformFailure": "Installation automatique indisponible sur ce processeur. Installez un cloudflared compatible.",
   "gemini.extractFailure": "Extraction de l’archive vérifiée impossible. Vérifiez tar puis reconnectez-vous.",
   "gemini.startFailure": "Cloudflare n’a pas pu ouvrir la connexion. Vérifiez ses paramètres puis réessayez.",
+  "gemini.quickRateLimitedFailure": "Cloudflare Quick Tunnel (trycloudflare.com) a limité cette IP de sortie (HTTP 429). Changez de nœud de sortie réseau/proxy puis réessayez, ou utilisez un Cloudflare Named Tunnel.",
   "appLink.off": "Non connecté",
   "appLink.check": "Vérifier la connexion",
   "appLink.ready": "Connexion prête",

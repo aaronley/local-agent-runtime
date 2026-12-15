@@ -438,6 +438,24 @@ fn human_status_guidance_distinguishes_quick_vs_named_and_disconnected_vs_ended(
     assert!(quick_exited_text.contains("update the MCP URL and authorize again"));
     assert!(quick_exited_text.contains("cloudflare_process_exited"));
 
+    let quick_rate_limited = json!({
+        "profile_id": "trial",
+        "server_instance_id": "server-one",
+        "process_generation": 5,
+        "lifecycle": "error",
+        "public_origin": null,
+        "oauth_configured": true,
+        "observed_authorization": false,
+        "configured_revision": 2,
+        "applied_revision": null,
+        "local_target": "http://127.0.0.1:34567",
+        "reason_code": "cloudflare_quick_rate_limited"
+    });
+    let quick_rate_limited_text = render(Some(&quick_provider), quick_rate_limited, false).unwrap();
+    assert!(quick_rate_limited_text.contains("cloudflare_quick_rate_limited"));
+    assert!(quick_rate_limited_text.contains("HTTP 429"));
+    assert!(quick_rate_limited_text.contains("--provider cloudflare_named"));
+
     let named_running = json!({
         "profile_id": "personal",
         "server_instance_id": "server-one",

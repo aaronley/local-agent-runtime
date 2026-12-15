@@ -101,6 +101,7 @@
   "gemini.platformFailure": "이 프로세서는 자동 설치를 지원하지 않습니다. 호환되는 cloudflared를 설치하세요.",
   "gemini.extractFailure": "검증된 파일을 풀 수 없습니다. tar 설치를 확인하고 다시 연결하세요.",
   "gemini.startFailure": "Cloudflare 연결을 시작하지 못했습니다. 설정을 확인하고 다시 연결하세요.",
+  "gemini.quickRateLimitedFailure": "현재 출구 IP가 Cloudflare Quick Tunnel(trycloudflare.com)에서 요청 제한(HTTP 429)을 받았습니다. 네트워크/프록시 출구 노드를 변경해 다시 시도하거나 Cloudflare Named Tunnel을 사용하세요.",
   "appLink.off": "연결 안 됨",
   "appLink.check": "연결 확인",
   "appLink.ready": "연결 준비됨",

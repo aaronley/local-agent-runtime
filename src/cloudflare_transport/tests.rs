@@ -29,6 +29,40 @@ fn cloudflare_output_discards_oversized_lines_and_keeps_draining() {
 }
 
 #[test]
+fn cloudflare_quick_rate_limit_detection_is_bounded_and_specific() {
+    for rate_limited in [
+        "failed to parse quick Tunnel ID: invalid UUID length: 0",
+        "ERR failed to request quick Tunnel: 429 Too Many Requests",
+        "ERR error creating quick tunnel: status code: 429",
+        "trycloudflare.com returned HTTP 429",
+    ] {
+        assert!(
+            is_quick_rate_limit_line(rate_limited),
+            "expected rate-limit detection for: {rate_limited}"
+        );
+    }
+    for normal in [
+        "INF Requesting new quick Tunnel on trycloudflare.com...",
+        "INF Registered tunnel connection connIndex=0",
+        "ERR failed to connect: dial tcp timeout",
+        "INF cloudflared version 2026.8.3 (built 2026-08-31T02:48 UTC)",
+        "4294967295",
+    ] {
+        assert!(
+            !is_quick_rate_limit_line(normal),
+            "unexpected rate-limit false positive for: {normal}"
+        );
+    }
+    let error = quick_rate_limited_error();
+    assert_eq!(error.code, "cloudflare_quick_rate_limited");
+    assert!(error.message.contains("429"));
+    assert!(error
+        .next_action
+        .as_deref()
+        .is_some_and(|hint| hint.contains("Named Tunnel")));
+}
+
+#[test]
 fn cloudflare_output_bounds_unterminated_and_invalid_utf8_lines() {
     let mut bytes = vec![0xff, b'\n'];
     bytes.extend_from_slice(&vec![b'x'; MAX_LINE_BYTES]);

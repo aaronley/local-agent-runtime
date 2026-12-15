@@ -101,6 +101,7 @@
   "gemini.platformFailure": "このプロセッサーは自動導入の対象外です。互換性のある cloudflared を導入してください。",
   "gemini.extractFailure": "検証済みアーカイブを展開できません。tar を確認して再接続してください。",
   "gemini.startFailure": "Cloudflare が接続を開始できません。設定を確認して再接続してください。",
+  "gemini.quickRateLimitedFailure": "現在の出口 IP が Cloudflare Quick Tunnel（trycloudflare.com）でレート制限されました（HTTP 429）。ネットワーク/プロキシの出口ノードを切り替えて再試行するか、Cloudflare Named Tunnel をご利用ください。",
   "appLink.off": "未接続",
   "appLink.check": "接続を確認",
   "appLink.ready": "接続準備完了",

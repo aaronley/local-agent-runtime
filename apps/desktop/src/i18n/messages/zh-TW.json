@@ -90,6 +90,7 @@
   "gemini.platformFailure": "此處理器沒有支援的自動安裝套件。請安裝相容的 cloudflared 後重新連線。",
   "gemini.extractFailure": "無法解壓縮已驗證的元件。請檢查 tar 後重新連線。",
   "gemini.startFailure": "Cloudflare 未能啟動公開連線。請檢查設定後重試。",
+  "gemini.quickRateLimitedFailure": "目前出口 IP 請求 Cloudflare 臨時 Tunnel（trycloudflare.com）遭到限流（HTTP 429）。請切換代理或網路出口節點後重試，或改用 Cloudflare 固定 Tunnel（Named Tunnel）。",
   "appLink.off": "未連線",
   "appLink.check": "檢查連線",
   "appLink.ready": "連線已就緒",

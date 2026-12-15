@@ -558,7 +558,7 @@ function classifyRule(error: DesktopError, diag: {
   if (Object.hasOwn(cloudflarePreparationMessages, code)) {
     return {titleKey: "error.tunnelTitle", actionKey: cloudflarePreparationMessages[code], component: "tunnel",
       recoveryKind: "user_action", safeAction: code === "cloudflare_proxy_invalid" ? "open_network_settings" : "check_connection",
-      secondaryAction: "open_diagnostics", retryAllowed: ["cloudflare_network_unavailable", "cloudflare_download_failed", "cloudflare_start_failed"].includes(code)};
+      secondaryAction: "open_diagnostics", retryAllowed: ["cloudflare_network_unavailable", "cloudflare_download_failed", "cloudflare_start_failed", "cloudflare_quick_rate_limited"].includes(code)};
   }
   // Tunnel config specialized messages (preserving existing contract)
   if (code === "tunnel_config_apply_failed" || code === "tunnel_apply_failed") {
