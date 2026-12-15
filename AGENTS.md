@@ -8,6 +8,8 @@ WebCodex is actively developed. Features, fixes, and reliability work are welcom
 
 本项目以 [《GPT 通用项目卓越开发与交付规范 v2.0》](docs/DEVELOPMENT_GOVERNANCE.md) 为唯一通用开发治理规范。所有参与本项目的 GPT Agent 必须完整读取并遵循该规范。现有项目专用技术、安全、验收合同与用户授权边界保持有效。
 
+多模型协同开发（**Gemini 4 Neon High 主控 + OpenCode DeepSeek-V4.1-Flash Max 子 Agent 执行**）的角色分工、派单契约、KV Cache 会话复用、熔断规则与终审边界遵循 [`docs/agent/multi-model-dev-workflow.md`](docs/agent/multi-model-dev-workflow.md)。
+
 ## 1. Product and authority invariants
 
 - Protect real authority boundaries: credentials, public entry points, destructive actions, execution targets, process ownership, history, and published artifacts. Model new credential audiences, scopes, identities, leases, and replaceable targets explicitly; stale requests must not retarget or gain authority.
@@ -70,4 +72,5 @@ Route detailed decisions to the owning document instead of restating those contr
 - Current durable Agent/Conversation/Wake implementation contract: [`docs/architecture/durable-agent-conversation.md`](docs/architecture/durable-agent-conversation.md)
 - Authority boundaries: [`docs/agent/permission-model.md`](docs/agent/permission-model.md)
 - Architecture decisions: [`docs/agent/architecture-decisions.md`](docs/agent/architecture-decisions.md)
+- Multi-model collaborative development (`Neon High` + `OpenCode DeepSeek-V4.1-Flash Max`): [`docs/agent/multi-model-dev-workflow.md`](docs/agent/multi-model-dev-workflow.md)
 - Release/recovery/deployment: [`docs/agent/release-process.md`](docs/agent/release-process.md) and [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)
