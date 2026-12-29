@@ -274,9 +274,13 @@ http_headers = { "X-WebCodex-MCP-Surface" = "cli", "X-WebCodex-MCP-Profile" = "d
 
 常规自托管 Server 有公网 HTTPS 地址后，管理员可以启用 [OAuth 动态客户端注册](DEPLOYMENT.zh-CN.md#动态客户端注册)。在 Gemini 打开 **设置 → Gemini Apps Developer Mode → Create new**，输入公网 `https://your-domain.example/mcp`，将高级设置中的客户端 ID 和密钥留空。跳转到 WebCodex 登录页后，在该页输入指定用户的 PAT，核对回调地址和申请的权限，再确认授权。Gemini 会在 **Available actions** 中显示发现的工具。[Google 自定义应用接入说明](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
 
+Desktop 提供 **Tailscale Funnel** 作为 Gemini 推荐的固定 HTTPS 方案。它不需要 Cloudflare 账号、域名或令牌，使用本机 Tailscale HTTPS 地址 `https://<node>.<tailnet>.ts.net[:port]`，端口为 443、8443 或 10000。Server 运行期间 WebCodex 以前台子进程方式托管独立的 `tailscale funnel` 会话，绝不调用 `tailscale funnel reset`，也不覆盖已被占用的端口规则。同一地址、端口、所有者和 Profile 保持不变时，正常重启后仍保留有效 OAuth 授权（过期和撤销仍适用）。Cloudflare Named 与 Quick 仍作为备选。
+
 ### Desktop Cloudflare 配置
 
-在 Desktop 使用 **连接 → 连接 Gemini** 可快速体验短期 Quick 连接（用于短期开发、试用与诊断，无需 Cloudflare 账号），长期连接推荐选择 **使用固定地址**（Cloudflare Named Tunnel）。普通用户请按[桌面连接步骤](desktop-guide.zh-CN.md#连接-gemini-网页版)完成 Gemini 首次授权。以下 CLI 步骤供隔离环境诊断。
+在 Desktop 使用 **连接 → 连接 Gemini**。推荐选择 **使用 Tailscale Funnel 连接**；**其他连接方式**中提供 Cloudflare Quick 快速体验（用于短期开发、试用与诊断，无需 Cloudflare 账号）以及**使用固定地址**（Cloudflare Named Tunnel）。普通用户请按[桌面连接步骤](desktop-guide.zh-CN.md#连接-gemini-网页版)完成 Gemini 首次授权。以下 CLI 步骤供隔离环境诊断。
+
+在隔离环境诊断 Tailscale Funnel 时，先运行 `webcodex environment tailscale-preflight --json`，再用 `webcodex environment configure-tunnel` 加上 `--provider tailscale_funnel`（可配合 `--funnel-port 443|8443|10000`、`--public-origin` 和 `--dcr-refresh-policy rotating|reusable`）。省略 `--public-origin` 时会根据只读预检推导推荐地址。参见 [CLI](CLI.zh-CN.md#环境配置)。
 
 在独立测试环境中准备 Desktop 持久化 Environment，启用私有 Server 认证，连接属于托管用户的 Runner，并创建 Cloudflare Quick 或 Named Profile。新建时可在本地 `webcodex environment configure-tunnel` 命令中加上 `--oauth-dcr true`。若已通过 Desktop 保存 Profile，请使用其实际 ID 和当前修订号。将 `TEST_ENVIRONMENT` 设为测试 Environment 目录，以下命令中的 `trial` 替换为实际 Profile ID，`N` 替换为 `configured_revision` 或首次保存返回的修订号。
 
@@ -294,7 +298,7 @@ Quick 每次重建都要重新注册并授权，主机名变化时还需更新 M
 
 注册请求上限为 16 KiB，每个入口在**当前授权 epoch** 内最多有 16 个动态客户端，全库跨 epoch 最多保留 128 个。Quick 重连会轮换 epoch，释放新连接的入口配额，但旧注册和 Token 不会重新生效；历史注册仍占用全库配额。满额时可回收已撤销或已满 24 小时、且相关授权记录已清理的注册，否则返回 HTTP 429 和 `temporarily_unavailable`。匿名调用方共享入口配额，单个调用方可能占满该入口的名额。转发 IP 请求头不影响配额。
 
-手动 Cloudflare OAuth 与临时 OAuth Project Share 仍在 Gemini **Additional settings** 中使用预先配置的客户端凭据。OpenAI Secure MCP Tunnel 客户端沿用专用连接上的受保护本地凭据注入；Cloudflare Tunnel Token 供 cloudflared 使用。在 WebCodex 登录页仅输入 Owner 的用户 PAT。WebCodex 默认轮换刷新令牌。要支持 Google Persistent Linking，请在所属 Server 启动前设置 `WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY=reusable`。该设置作用于该 Server 的所有新 DCR 注册，包括 Desktop Cloudflare 监听器，但不会改变已有注册或手动配置的 OAuth 客户端。已有 Gemini DCR 客户端需撤销并重新注册才能采用新策略。滑动闲置期限沿用 `WEBCODEX_OAUTH2_REFRESH_TOKEN_TTL_SECS`（默认 30 天），绝对有效期为首次签发后 365 天。[Google OAuth 指南](https://developers.google.com/connected-apps/mcp/oauth)
+手动 Cloudflare OAuth 与临时 OAuth Project Share 仍在 Gemini **Additional settings** 中使用预先配置的客户端凭据。OpenAI Secure MCP Tunnel 客户端沿用专用连接上的受保护本地凭据注入；Cloudflare Tunnel Token 供 cloudflared 使用。在 WebCodex 登录页仅输入 Owner 的用户 PAT。WebCodex 默认轮换刷新令牌。`reusable` 仅适用于机密 DCR 客户端（`client_secret_basic` / `client_secret_post`）；公共（`none`）客户端始终轮换。Server 级 `WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY` 未设置或为 `rotating` 时，每个公网入口 Profile 可通过 `webcodex environment configure-tunnel` 的 `--dcr-refresh-policy reusable` 或 Desktop 的**保持 Gemini 登录状态（可复用的机密客户端刷新）**独立启用 `reusable`；Desktop 的 Gemini 配置会为新 Profile 自动启用。在所属 Server 启动前设置 `WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY=reusable` 仍作为全局开关作用于该 Server 的所有机密 DCR 注册（向后兼容）。已有注册继续使用各自存储的策略，手动配置的 OAuth 客户端仍然轮换。已有 Gemini DCR 客户端需撤销并重新注册才能采用新策略。滑动闲置期限沿用 `WEBCODEX_OAUTH2_REFRESH_TOKEN_TTL_SECS`（默认 30 天），绝对有效期为首次签发后 365 天。[Google OAuth 指南](https://developers.google.com/connected-apps/mcp/oauth)
 
 ## Claude 与其他 MCP client
 

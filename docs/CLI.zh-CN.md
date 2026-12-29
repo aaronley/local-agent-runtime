@@ -43,11 +43,14 @@ LaunchAgent 与 Windows 用户计划任务需要该用户保持登录。旧服�
 | `add-project PATH` | 复用已有 Runner 身份；查看端需先完成 Runner 接入。 |
 | `status --json` / `doctor --json` | 查看已保存配置、Server 连通性、Runner/项目就绪状态和结构化诊断。 |
 | `start COMPONENT` / `stop COMPONENT` / `restart COMPONENT` | 显式控制环境所拥有的 `server`、`runner` 或 standalone `tunnel`；命名 standalone Tunnel 使用 `--profile NAME`。 |
-| `configure-tunnel [PROFILE] --host embedded\|standalone [--credentials-file PATH]` | 创建时直接选择由 Server 托管或独立服务托管。凭据只允许隐藏输入或受保护文件。 |
+| `configure-tunnel [PROFILE] --provider openai\|cloudflare_named\|cloudflare_quick\|tailscale_funnel` | 创建或编辑由 Server 托管或独立服务托管的命名 Profile。`--funnel-port 443\|8443\|10000` 与可选 `--public-origin https://<node>.<tailnet>.ts.net[:port]` 仅用于 `tailscale_funnel`；省略 `--public-origin` 时根据只读预检推导推荐地址。`--dcr-refresh-policy rotating\|reusable` 适用于任意公网入口提供方。凭据只允许隐藏输入或受保护文件；Tailscale Funnel 不需要凭据。 |
+| `tailscale-preflight [--json]` | 只读 Tailscale Funnel 就绪检查：安装、登录/连通、HTTPS 证书、tailnet Funnel 能力、允许/已占用端口、推荐端口/地址和原因码。不保存凭据。 |
 | `tunnel-status [PROFILE]` | 查看精确 profile 身份、owner、就绪状态，以及是否需要显式重启 Server。 |
 | `tunnel-host PROFILE --host embedded\|standalone` | 仅在旧 owner 已干净停止、standalone 服务已卸载后，显式转移已有 profile 的 owner。 |
 | `repair-user-credential [--token-file PATH]` | 核实并替换已保存用户凭据，不配对 Runner 或改变服务状态。 |
 | `repair-credential runner` | 通过隐藏输入修复 Windows SCM 账户凭据。 |
+
+Tailscale Funnel Profile 默认由嵌入式 Server 托管，并在 Server 运行期间以前台子进程方式托管独立的 `tailscale funnel` 会话；WebCodex 绝不调用 `tailscale funnel reset`，也不覆盖已被占用的端口规则。`--dcr-refresh-policy` 默认为 `rotating`，仅对机密 DCR 客户端（`client_secret_basic` / `client_secret_post`）生效；公共（`none`）客户端始终轮换。Tailscale 地址、端口、所有者和 Profile 保持不变时，正常重启后保留有效 OAuth 授权。
 
 完整命名空间（含 Tunnel profile 和安装器升级/恢复）见 `webcodex environment --help`。早于 v0.4.6 的安装须先经过[兼容策略](compatibility-policy.md)规定的 v0.4.6 桥接；v0.5 不提供已移除的 pre-Environment Linux 迁移命令。公开环境命令支持 `--json` 和 `--environment-dir PATH`。不要将 token、配对码或服务密码放入命令行参数。配对兑换结果不确定时，先阅读恢复诊断，再显式通过 `resume --new-pairing-code --code-stdin` 提供替换码，不自动重放旧码。
 

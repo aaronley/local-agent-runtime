@@ -86,17 +86,23 @@ ChatGPT 在不同工作目录之间切换时，不需要先停止 Runtime 或 Op
 
 ## 连接 Gemini 网页版
 
-打开**连接 → 连接 Gemini**。ChatGPT（OpenAI Secure Tunnel）与 Gemini（Cloudflare + OAuth）可以同时连接到同一个本机 WebCodex Server，互不冲突。如果检测到本机已有 WebCodex，点击**检查并继续**。Desktop 会先核对进程归属、项目清单、原有配置和运行中的作业，再记录迁移。阅读服务切换的影响后，再点击**确认保存并切换服务**。中断的迁移沿用原恢复记录；若上次失败的迁移未留下已安装的后台服务，可选择**清理未完成记录并重新检查**。新电脑选择**准备这台电脑 → 开始使用**。两种流程完成后都会回到 Gemini。如果本机连接的是远程 Server，请在运行该 Server 的电脑上配置 Gemini，或向管理员索取 MCP 地址。
+Desktop 需要先建立并验证 Tailscale Funnel 或 Cloudflare HTTPS 隧道。**Tailscale Funnel** 是推荐的固定 HTTPS 方案：无需 Cloudflare 账号、域名或令牌，只需安装并登录 Tailscale，启用 HTTPS 证书并在 tailnet 中允许 Funnel。它使用本机的 `https://<node>.<tailnet>.ts.net[:port]` 地址，端口为 443、8443 或 10000。若端口 443 已被其他 Tailscale Funnel 服务占用，Desktop 会显示冲突并提供可用端口，不会更改现有规则。只有验证通过后，卡片才会显示确切的 **public MCP address**（例如 `https://<node>.<tailnet>.ts.net/mcp` 或 `https://实际随机域名.trycloudflare.com/mcp`）。若卡片提示 **No verified public MCP address yet**，请先按其原因启动或恢复连接。**不要填写 `http://127.0.0.1:<本机端口>` 或无关的 Server 首页地址。** Gemini DCR 不需要高级设置中的手动 OAuth 客户端凭据。
 
-1. 点击**连接 Gemini**。Desktop 复用选定的 Cloudflare 连接，或创建 Quick 连接，启用应用注册并启动。首次交互式启动可下载固定版本的组件并校验 SHA-256。等待卡片显示已验证的地址。旧版 Server 首次加载专用入口时可能需要明确确认一次重启。
+打开**连接 → 连接 Gemini**。ChatGPT（OpenAI Secure Tunnel）与 Gemini（Tailscale Funnel 或 Cloudflare + OAuth）可以同时连接到同一个本机 WebCodex Server，互不冲突。如果检测到本机已有 WebCodex，点击**检查并继续**。Desktop 会先核对进程归属、项目清单、原有配置和运行中的作业，再记录迁移。阅读服务切换的影响后，再点击**确认保存并切换服务**。中断的迁移沿用原恢复记录；若上次失败的迁移未留下已安装的后台服务，可选择**清理未完成记录并重新检查**。新电脑选择**准备这台电脑 → 开始使用**。两种流程完成后都会回到 Gemini。如果本机连接的是远程 Server，请在运行该 Server 的电脑上配置 Gemini，或向管理员索取 MCP 地址。
+
+1. 在推荐的 Tailscale 卡片中点击**使用 Tailscale Funnel 连接**，或展开**其他连接方式**选择**快速体验**（Cloudflare Quick）或**使用固定地址**（Cloudflare Named）。Desktop 会检查 Tailscale 预检，或复用选定的 Cloudflare 连接、创建 Quick 连接；同时启用应用注册和机密客户端可复用刷新策略并启动。Cloudflare 首次交互式启动可下载固定版本的组件并校验 SHA-256。等待卡片显示已验证的地址。旧版 Server 首次加载专用入口时可能需要明确确认一次重启。
 2. 只有卡片显示 **Gemini MCP 地址（复制完整网址）** 后，才点击 **复制 MCP 地址** 和 **打开 Gemini**。Quick 地址形如 `https://实际随机域名.trycloudflare.com/mcp`，Named 地址形如 `https://你的固定域名/mcp`。**不要填写高级设置中的 `http://127.0.0.1:端口` 本机转发目标，也不能直接填写另一台 Server 的首页地址。**在 Gemini 网页的 **Settings → Connected Apps → Custom apps** 中添加地址并点击 **Next**。部分界面将 Connected Apps 放在 Personal Intelligence 下。浏览器跳转到 WebCodex 后，核对地址，在 Desktop 点击**复制 WebCodex 登录凭据**并确认剪贴板操作，仅把凭据粘贴到该 WebCodex 登录页。这是连接所有者的用户凭据；查看请求的权限后再授权。Gemini 的表单只需 MCP 地址。
 3. 在 Gemini 对话中输入 `@` 并选择刚添加的应用，试着说“查看 WebCodex Runtime 状态”。Desktop 会分别显示已观察到的 OAuth 使用和本次连接中成功的 MCP 工具调用。之后直接在对话中使用工具；Gemini 可能要求确认写入操作。[Google 的自定义应用指南](https://support.google.com/gemini/answer/17209137)
 
-**长期连接**可选择**其他 Cloudflare 连接 → 使用固定地址**。选择已有 Named 连接即可复用其凭据。首次配置时填写 Cloudflare Tunnel ID、固定 HTTPS 地址和 Tunnel 令牌，选择随 Server 运行或独立服务及自动启动。在 Cloudflare 中把固定主机名转发到**高级连接设置**中显示的本机转发目标。一个 Server 只允许一个活动的 Cloudflare 连接。切换时先停止正在使用的连接，并在编辑配置时明确选择哪个随服务启动。
+**长期连接**推荐 **Tailscale Funnel**。Server 运行期间，Desktop 持续提供 Gemini 专用的公共 MCP 端点；同一地址、端口、所有者和 Profile 保持不变时，正常重启后仍保留有效授权（过期和撤销仍适用）。如需 Cloudflare 备选方案，可选择**其他连接方式 → 使用固定地址**。选择已有 Named 连接即可复用其凭据。首次配置时填写 Cloudflare Tunnel ID、固定 HTTPS 地址和 Tunnel 令牌，选择随 Server 运行或独立服务及自动启动。在 Cloudflare 中把固定主机名转发到**高级连接设置**中显示的本机转发目标。一个 Server 只允许一个活动的 Cloudflare 连接。切换时先停止正在使用的连接，并在编辑配置时明确选择哪个随服务启动。
+
+Desktop 的 Gemini 配置和新建公网入口 Profile 默认启用**保持 Gemini 登录状态（可复用的机密客户端刷新）**。这让 Gemini 在正常重启后保持机密客户端登录，而不是每次刷新都轮换刷新令牌；公共 DCR 客户端无论此设置如何都会轮换。在连接编辑器中启用**允许自动注册 OAuth 客户端**时，可以修改该选项。
 
 | 遇到的情况 | 如何继续 |
 | --- | --- |
 | 所有者或 Runner 不可用 | 打开 Runtime 设置，检查本机 Server 和同一用户的 Runner。若提示缺少 `cloudflared`，点击**连接 Gemini**可自动下载校验版本，离线环境也可手动安装 2025.4.0 或更高版本后再启动连接。 |
+| Tailscale Funnel 尚未就绪 | 安装并登录 Tailscale、启用 HTTPS 证书并在 tailnet ACL 中允许 Funnel 后，点击**重新检查**。 |
+| Tailscale 端口冲突 | 选择卡片中提供的可用端口（例如 8443 或 10000）。现有的 443 规则不会被更改。 |
 | 暂时无法读取 Gemini 登录所需的信息 | 保持连接运行，WebCodex 会自动重新检查公网登录元数据。 |
 | 地址尚未出现或固定地址无法连接 | 等待启动及公网验证完成。Named 请核对 Cloudflare 主机名路由和本机转发目标，修正后重新连接。复制失败时，可手动选中卡片中的地址复制。 |
 | 看不到 Custom apps | 根据 [Google 官方文档](https://support.google.com/gemini/answer/17209137)，Gemini 自定义应用目前要求用户位于美国、年满 18 岁、使用个人 Google 账号及英语，并开启 Gemini 历史记录。有用户反馈，在其他地区、使用非英语界面也能使用此功能。实际可用性请以当前账号显示的功能为准。 |
