@@ -162,6 +162,7 @@ fn desktop_builder() -> tauri::Builder<tauri::Wry> {
             commands::runner_capability_authorization,
             commands::tunnel_profile_action,
             commands::cloudflare_connection,
+            commands::tailscale_funnel_preflight,
             commands::connect_gemini,
             commands::inspect_project,
             commands::inspect_project_access,

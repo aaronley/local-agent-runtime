@@ -508,5 +508,8 @@
   "error.diag.originPartial": "字段不完整的内部错误",
   "error.diag.originIpc": "Desktop IPC 通信",
   "error.diag.originUnknown": "未识别异常（已隐藏原始文本）",
-  "error.diag.retryBlocked": "在确认真实状态之前已禁止自动重试。"
+  "error.diag.retryBlocked": "在确认真实状态之前已禁止自动重试。",
+  "error.tailscaleTitle": "Tailscale Funnel 尚未就绪",
+  "error.tailscaleAction": "请在 Tailscale 管理控制台检查安装、登录状态、HTTPS 证书和 Funnel 策略，然后重新检查。",
+  "error.stage.tailscale_preflight": "Tailscale Funnel 预检"
 }

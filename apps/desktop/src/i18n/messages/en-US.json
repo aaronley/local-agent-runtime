@@ -508,5 +508,8 @@
   "error.diag.originPartial": "Partial internal error",
   "error.diag.originIpc": "Desktop IPC transport",
   "error.diag.originUnknown": "Unverified exception",
-  "error.diag.retryBlocked": "Automatic retry is disabled until the actual state is verified."
+  "error.diag.retryBlocked": "Automatic retry is disabled until the actual state is verified.",
+  "error.tailscaleTitle": "Tailscale Funnel is not ready",
+  "error.tailscaleAction": "Check Tailscale installation, sign-in, HTTPS certificates, and Funnel policy in the Tailscale admin console, then re-check.",
+  "error.stage.tailscale_preflight": "Tailscale Funnel preflight check"
 }

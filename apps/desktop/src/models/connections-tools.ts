@@ -1,4 +1,26 @@
-export type TunnelProvider = { kind: "openai" } | { kind: "cloudflare_named"; public_origin: string; tunnel_id: string } | { kind: "cloudflare_quick" };
+export type TunnelProvider =
+  | { kind: "openai" }
+  | { kind: "cloudflare_named"; public_origin: string; tunnel_id: string }
+  | { kind: "cloudflare_quick" }
+  | { kind: "tailscale_funnel"; public_origin: string; funnel_port: number };
+export type RefreshTokenPolicy = "rotating" | "reusable";
+export type GeminiProviderPreference = "tailscale_funnel" | "cloudflare_quick" | "cloudflare_named";
+export interface TailscaleFunnelPreflight {
+  installed: boolean;
+  version: string | null;
+  running: boolean;
+  online: boolean;
+  dns_name: string | null;
+  https_cert_ready: boolean;
+  funnel_capability: boolean;
+  allowed_ports: number[];
+  occupied_ports: number[];
+  available_ports: number[];
+  recommended_port: number | null;
+  recommended_origin: string | null;
+  ready: boolean;
+  reason_code: string | null;
+}
 export interface CloudflareConnectionStatus {
   profile_id: string; configuration_id: string; server_instance_id: string; process_generation: number;
   lifecycle: "stopped" | "starting" | "running" | "disconnected" | "error";
@@ -21,6 +43,7 @@ export interface TunnelConnection {
   /** Missing on legacy native snapshots means OpenAI. */
   provider?: TunnelProvider;
   oauth_dynamic_registration_enabled?: boolean;
+  dcr_refresh_token_policy?: RefreshTokenPolicy;
   configuration_id?: string | null;
   id: string;
   name: string;
@@ -60,6 +83,7 @@ export interface TunnelProfileRequest {
   expected_target?: { environment_id: string; configuration_id: string | null };
   provider?: TunnelProvider;
   oauth_dynamic_registration_enabled?: boolean;
+  dcr_refresh_token_policy?: RefreshTokenPolicy;
   cloudflare_token?: string | null;
   id: string | null;
   name: string;

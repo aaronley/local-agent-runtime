@@ -508,5 +508,8 @@
   "error.diag.originPartial": "Unvollständiger interner Fehler",
   "error.diag.originIpc": "Desktop-IPC-Transport",
   "error.diag.originUnknown": "Unbestätigte Ausnahme",
-  "error.diag.retryBlocked": "Automatische Wiederholung ist deaktiviert, bis der Zustand geprüft wurde."
+  "error.diag.retryBlocked": "Automatische Wiederholung ist deaktiviert, bis der Zustand geprüft wurde.",
+  "error.tailscaleTitle": "Tailscale Funnel ist nicht bereit",
+  "error.tailscaleAction": "Prüfe Installation, Anmeldung, HTTPS-Zertifikate und Funnel-Richtlinie in der Tailscale-Verwaltungskonsole und prüfe dann erneut.",
+  "error.stage.tailscale_preflight": "Tailscale-Funnel-Vorabprüfung"
 }

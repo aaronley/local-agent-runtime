@@ -555,6 +555,18 @@ function classifyRule(error: DesktopError, diag: {
 }): CategoryRule {
   const code = error.code;
 
+  if (code.startsWith("tailscale_")) {
+    const manual = code === "tailscale_permission_denied" || code === "tailscale_status_invalid";
+    return {
+      titleKey: "error.tailscaleTitle",
+      actionKey: "error.tailscaleAction",
+      component: "tunnel",
+      recoveryKind: manual ? "manual_check" : "user_action",
+      safeAction: "check_connection",
+      secondaryAction: "open_diagnostics",
+      retryAllowed: !manual,
+    };
+  }
   if (Object.hasOwn(cloudflarePreparationMessages, code)) {
     return {titleKey: "error.tunnelTitle", actionKey: cloudflarePreparationMessages[code], component: "tunnel",
       recoveryKind: "user_action", safeAction: code === "cloudflare_proxy_invalid" ? "open_network_settings" : "check_connection",
@@ -1208,6 +1220,7 @@ const STAGE_KEYS: Record<string, MessageKey> = {
   runner_service_start: "error.stage.runner_service_start",
   readiness: "error.stage.readiness",
   device_invitation: "error.stage.device_invitation",
+  tailscale_preflight: "error.stage.tailscale_preflight",
   cloudflare_status: "error.stage.cloudflare_status",
   cloudflare_start: "error.stage.cloudflare_start",
   cloudflare_stop: "error.stage.cloudflare_stop",

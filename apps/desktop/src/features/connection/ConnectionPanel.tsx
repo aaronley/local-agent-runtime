@@ -79,7 +79,7 @@ export function ConnectionPanel({ state, onState, onSettings, initialClient, cha
   latest.current = state;
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const prepareGemini = async (profile: TunnelConnection | null) => {
+  const prepareGemini = async (profile: TunnelConnection | null, options?: { provider_preference?: "tailscale_funnel" | "cloudflare_quick" | "cloudflare_named"; funnel_port?: number }) => {
     if (!environmentId || !persistentLocal || !state.connections || profiles.config_error || submitting.current || state.current_operation) return;
     submitting.current = true;
     setBusyId("__gemini__");
@@ -92,6 +92,8 @@ export function ConnectionPanel({ state, onState, onSettings, initialClient, cha
         environment_id: environmentId, profile: profile ? {
           id: profile.id, configuration_id: profile.configuration_id!, revision: profile.revision,
         } : null,
+        ...(profile || !options?.provider_preference ? {} : { provider_preference: options.provider_preference }),
+        ...(profile || options?.funnel_port === undefined ? {} : { funnel_port: options.funnel_port }),
       });
       if (currentEnvironment() && next.persistent_environment === environmentId &&
           (next.state_generation ?? 0) >= (latest.current.state_generation ?? 0)) onState(next);
@@ -213,8 +215,8 @@ export function ConnectionPanel({ state, onState, onSettings, initialClient, cha
     {saved && <p role="status" className="workspace-notice">{c("saved")}</p>}
     <GeminiConnections key={environmentId} state={state} profiles={cloudflareProfiles} preparation={preparation} preparing={busyId === "__gemini__"}
       busy={disabled || !state.connections || profiles.config_error} canStart={persistentLocal && state.readiness.server === "ready" && busyId !== "__server__" && state.current_operation?.kind !== "environment_service"}
-      onPrepare={profile => void prepareGemini(profile)} onNamed={() => setEditor({profile: null, geminiNamed: true})}
-      onRepair={() => onSettings("runtime")} onRestartServer={persistentLocal && !serverRestartRequired ? () => void runServer("restart") : undefined}
+      onPrepare={(profile, options) => void prepareGemini(profile, options)} onNamed={() => setEditor({profile: null, geminiNamed: true})}
+      onRepair={() => onSettings("runtime")} onRestartServer={persistentLocal ? () => void runServer("restart") : undefined}
       onEdit={profile => setEditor({profile})} onDelete={profile => { setFailed(null); setDeleting(profile); }} />
     {state.topology?.experience !== "quick_share" && <section className="chatgpt-connection" aria-labelledby="chatgpt-heading">
       <header className="workspace-section-heading">

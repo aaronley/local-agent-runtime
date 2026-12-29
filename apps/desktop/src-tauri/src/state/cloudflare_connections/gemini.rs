@@ -2,8 +2,9 @@
 //! forwarding and OAuth discovery. Never infer success from saving the profile.
 use super::*;
 use webcodex_environment::{
-    CloudflareProfileTarget, CloudflareTunnelProfileRequest, EnvironmentStore, NativeEnvironment,
-    TunnelHostMode, TunnelProfileSnapshot,
+    canonical_tailscale_origin, CloudflareProfileTarget, CloudflareTunnelProfileRequest,
+    EnvironmentStore, NativeEnvironment, RefreshTokenPolicy, TailscaleFunnelPreflight,
+    TunnelHostMode, TunnelProfileSnapshot, TunnelProvider, TAILSCALE_FUNNEL_PORTS,
 };
 
 #[derive(Deserialize)]
@@ -11,6 +12,10 @@ use webcodex_environment::{
 pub struct GeminiConnectionRequest {
     environment_id: String,
     profile: Option<SelectedProfile>,
+    #[serde(default)]
+    provider_preference: Option<String>,
+    #[serde(default)]
+    funnel_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +72,10 @@ impl AppState {
                 cancel.check()?;
                 // A user-scoped standalone host has the same per-user cache.
                 // Boot and system accounts continue to use installed tools only.
-                if profile.host_mode == TunnelHostMode::Standalone && profile.autostart {
+                if !matches!(profile.provider, TunnelProvider::TailscaleFunnel { .. })
+                    && profile.host_mode == TunnelHostMode::Standalone
+                    && profile.autostart
+                {
                     let record = store
                         .load_environment()
                         .map_err(environment::desktop_error)?
@@ -127,7 +135,19 @@ async fn prepare_profile(
     }
     let catalog = webcodex_environment::tunnel_profile_snapshots(store)
         .map_err(environment::desktop_error)?;
-    let existing = match &request.profile {
+    let preference = request.provider_preference.as_deref();
+    if !matches!(
+        preference,
+        None | Some("tailscale_funnel" | "cloudflare_quick" | "cloudflare_named")
+    ) {
+        return Err(DesktopError::new(
+            "tunnel_config_invalid",
+            "This Gemini connection method is not supported",
+            "Choose Tailscale Funnel, Cloudflare Quick, or a saved Cloudflare Named connection.",
+        )
+        .with_stage("cloudflare_preflight"));
+    }
+    let selected = match &request.profile {
         Some(target) => Some(
             catalog
                 .iter()
@@ -141,18 +161,107 @@ async fn prepare_profile(
         ),
         None => None,
     };
+    let default_id = match preference {
+        Some("tailscale_funnel") => Some("gemini-tailscale"),
+        None | Some("cloudflare_quick") => Some("gemini-quick"),
+        _ => None,
+    };
+    let existing = selected.or_else(|| {
+        default_id.and_then(|id| {
+            catalog
+                .iter()
+                .find(|p| p.profile_id == id && p.provider != TunnelProvider::Openai)
+        })
+    });
+    if let Some(preference) = preference {
+        if let Some(profile) = existing {
+            if !provider_preference_matches(preference, &profile.provider) {
+                return Err(DesktopError::new(
+                    "tunnel_binding_conflict",
+                    "The selected connection uses a different connection method",
+                    "Choose the matching saved connection or add a new one.",
+                )
+                .with_component(crate::error::ErrorComponent::Tunnel)
+                .with_stage("cloudflare_preflight"));
+            }
+        } else if preference == "cloudflare_named" {
+            return Err(DesktopError::new(
+                "tunnel_profile_missing",
+                "Choose a saved Cloudflare Named connection",
+                "Select a saved Named connection, or create one under Other connection methods.",
+            )
+            .with_component(crate::error::ErrorComponent::Tunnel)
+            .with_stage("cloudflare_preflight"));
+        }
+    }
     if let Some(profile) = existing {
-        if profile.oauth_dynamic_registration_enabled {
+        let changes_port = matches!(
+            &profile.provider,
+            TunnelProvider::TailscaleFunnel { funnel_port, .. }
+                if request.funnel_port.is_some_and(|port| port != *funnel_port)
+        );
+        if profile.oauth_dynamic_registration_enabled
+            && profile.dcr_refresh_token_policy == RefreshTokenPolicy::Reusable
+            && !changes_port
+        {
             return Ok(profile.clone());
         }
     }
+    let is_tailscale = preference == Some("tailscale_funnel")
+        || existing.is_some_and(|p| matches!(p.provider, TunnelProvider::TailscaleFunnel { .. }));
+    let provider = if is_tailscale {
+        let preflight = tailscale_preflight(existing).await?;
+        if !preflight.ready {
+            return Err(tailscale_preflight_error(preflight.reason_code.as_deref()));
+        }
+        let preferred_port = request.funnel_port.or_else(|| {
+            existing.and_then(|profile| match &profile.provider {
+                TunnelProvider::TailscaleFunnel { funnel_port, .. } => Some(*funnel_port),
+                _ => None,
+            })
+        });
+        let chosen = preferred_port
+            .or(preflight.recommended_port)
+            .ok_or_else(|| tailscale_preflight_error(Some("tailscale_all_ports_occupied")))?;
+        if !TAILSCALE_FUNNEL_PORTS.contains(&chosen) {
+            return Err(tailscale_preflight_error(Some("tailscale_funnel_port")));
+        }
+        if !preflight.available_ports.contains(&chosen) {
+            let code = if !preflight.allowed_ports.contains(&chosen) {
+                "tailscale_funnel_port"
+            } else {
+                "tailscale_port_occupied"
+            };
+            return Err(tailscale_preflight_error(Some(code)));
+        }
+        let dns = preflight
+            .dns_name
+            .as_deref()
+            .ok_or_else(|| tailscale_preflight_error(Some("tailscale_origin_mismatch")))?;
+        let public_origin = canonical_tailscale_origin(dns, chosen)
+            .map_err(|_| tailscale_preflight_error(Some("tailscale_origin_mismatch")))?;
+        TunnelProvider::TailscaleFunnel {
+            public_origin,
+            funnel_port: chosen,
+        }
+    } else {
+        existing.map_or(TunnelProvider::CloudflareQuick, |p| p.provider.clone())
+    };
     let target = CloudflareProfileTarget {
         environment_id: request.environment_id.clone(),
         configuration_id: existing.and_then(|p| p.configuration_id.clone()),
     };
     // Create-only identity for the wizard default. Two concurrent first-time
-    // connects cannot create two Quick profiles or adopt an intervening record.
-    let id = existing.map_or("gemini-quick", |p| p.profile_id.as_str());
+    // connects cannot create two profiles of the same kind or adopt an intervening record.
+    let id = existing.map_or(
+        if is_tailscale {
+            "gemini-tailscale"
+        } else {
+            "gemini-quick"
+        },
+        |p| p.profile_id.as_str(),
+    );
+    let host_mode = existing.map_or(TunnelHostMode::Embedded, |p| p.host_mode);
     let native = NativeEnvironment::new().map_err(environment::desktop_error)?;
     let result = native
         .configure_cloudflare_tunnel_profile(
@@ -162,8 +271,8 @@ async fn prepare_profile(
                 expected_target: Some(&target),
                 expected_revision: existing.map(|p| p.revision),
                 name: Some(existing.map_or("Gemini", |p| p.name.as_str())),
-                provider: existing.map_or(TunnelProvider::CloudflareQuick, |p| p.provider.clone()),
-                host_mode: existing.map_or(TunnelHostMode::Embedded, |p| p.host_mode),
+                provider,
+                host_mode,
                 autostart: existing.map_or_else(
                     || {
                         !catalog
@@ -173,7 +282,7 @@ async fn prepare_profile(
                     |p| p.autostart,
                 ),
                 oauth_dynamic_registration_enabled: Some(true),
-                dcr_refresh_token_policy: None,
+                dcr_refresh_token_policy: Some(RefreshTokenPolicy::Reusable),
                 token: None,
                 ingress_port: None,
             },
@@ -181,6 +290,91 @@ async fn prepare_profile(
         .await
         .map_err(environment::desktop_error)?;
     Ok(result.profile)
+}
+
+fn provider_preference_matches(preference: &str, provider: &TunnelProvider) -> bool {
+    matches!(
+        (preference, provider),
+        ("tailscale_funnel", TunnelProvider::TailscaleFunnel { .. })
+            | ("cloudflare_quick", TunnelProvider::CloudflareQuick)
+            | ("cloudflare_named", TunnelProvider::CloudflareNamed { .. })
+    )
+}
+
+async fn tailscale_preflight(
+    existing: Option<&TunnelProfileSnapshot>,
+) -> DesktopResult<TailscaleFunnelPreflight> {
+    let target = existing
+        .and_then(|profile| profile.ingress_port)
+        .map(|port| format!("http://127.0.0.1:{port}"));
+    tokio::task::spawn_blocking(move || {
+        webcodex_environment::tailscale_funnel::preflight(target.as_deref())
+    })
+    .await
+    .map_err(|_| tailscale_preflight_error(Some("tailscale_status_invalid")))
+}
+
+fn tailscale_preflight_error(reason_code: Option<&str>) -> DesktopError {
+    let (code, message, next_action) = match reason_code {
+        Some("tailscale_not_installed") => (
+            "tailscale_not_installed",
+            "Tailscale is not installed",
+            "Install Tailscale and sign in, then re-check.",
+        ),
+        Some("tailscale_permission_denied") => (
+            "tailscale_permission_denied",
+            "Tailscale status could not be read",
+            "Check Tailscale permissions, then re-check.",
+        ),
+        Some("tailscale_logged_out") => (
+            "tailscale_logged_out",
+            "Tailscale is not signed in",
+            "Sign in to Tailscale and connect this device to your tailnet.",
+        ),
+        Some("tailscale_not_running") => (
+            "tailscale_not_running",
+            "Tailscale is not connected",
+            "Start Tailscale and connect to your tailnet, then re-check.",
+        ),
+        Some("tailscale_https_disabled") => (
+            "tailscale_https_disabled",
+            "Tailscale HTTPS certificates are disabled",
+            "Enable HTTPS certificates in your Tailscale admin console, then re-check.",
+        ),
+        Some("tailscale_funnel_unavailable") => (
+            "tailscale_funnel_unavailable",
+            "Tailscale Funnel is not available for this tailnet",
+            "Enable Funnel in your Tailscale ACL policy, then re-check.",
+        ),
+        Some("tailscale_all_ports_occupied") => (
+            "tailscale_all_ports_occupied",
+            "All Tailscale Funnel ports are in use",
+            "Free port 443, 8443, or 10000 in Tailscale, then re-check.",
+        ),
+        Some("tailscale_port_occupied") => (
+            "tailscale_port_occupied",
+            "The selected Tailscale Funnel port is already in use",
+            "Choose an available port (8443 or 10000) or free the port in Tailscale.",
+        ),
+        Some("tailscale_funnel_port") => (
+            "tailscale_funnel_port",
+            "This Tailscale Funnel port is not available",
+            "Choose port 443, 8443, or 10000.",
+        ),
+        Some("tailscale_origin_mismatch") => (
+            "tailscale_origin_mismatch",
+            "Tailscale Funnel address could not be verified",
+            "Check the Tailscale DNS name and re-check.",
+        ),
+        _ => (
+            "tailscale_status_invalid",
+            "Tailscale status could not be read",
+            "Check that Tailscale works on this device, then re-check.",
+        ),
+    };
+    DesktopError::new(code, message, next_action)
+        .with_component(crate::error::ErrorComponent::Tunnel)
+        .with_stage("tailscale_preflight")
 }
 
 async fn prepare_standalone_component(
@@ -232,4 +426,92 @@ async fn prepare_standalone_component(
         return Err(unavailable());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_request_accepts_additive_tailscale_fields_without_changing_legacy_payloads() {
+        let legacy: GeminiConnectionRequest =
+            serde_json::from_value(serde_json::json!({"environment_id":"env","profile":null}))
+                .unwrap();
+        assert_eq!(legacy.environment_id, "env");
+        assert!(legacy.profile.is_none());
+        assert!(legacy.provider_preference.is_none());
+        assert!(legacy.funnel_port.is_none());
+
+        let tailscale: GeminiConnectionRequest = serde_json::from_value(serde_json::json!({
+            "environment_id":"env","profile":null,
+            "provider_preference":"tailscale_funnel","funnel_port":8443
+        }))
+        .unwrap();
+        assert_eq!(
+            tailscale.provider_preference.as_deref(),
+            Some("tailscale_funnel")
+        );
+        assert_eq!(tailscale.funnel_port, Some(8443));
+        assert!(serde_json::from_value::<GeminiConnectionRequest>(serde_json::json!({
+            "environment_id":"env","profile":null,"provider_preference":"tailscale_funnel","secret":"leak"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn gemini_provider_preferences_match_only_their_own_provider() {
+        let tailscale = TunnelProvider::TailscaleFunnel {
+            public_origin: "https://node.tailnet.ts.net".into(),
+            funnel_port: 443,
+        };
+        let quick = TunnelProvider::CloudflareQuick;
+        let named = TunnelProvider::CloudflareNamed {
+            public_origin: "https://studio.example".into(),
+            tunnel_id: "studio".into(),
+        };
+        assert!(provider_preference_matches("tailscale_funnel", &tailscale));
+        assert!(!provider_preference_matches("cloudflare_quick", &tailscale));
+        assert!(!provider_preference_matches("cloudflare_named", &tailscale));
+        assert!(provider_preference_matches("cloudflare_quick", &quick));
+        assert!(!provider_preference_matches("tailscale_funnel", &quick));
+        assert!(provider_preference_matches("cloudflare_named", &named));
+        assert!(!provider_preference_matches("cloudflare_quick", &named));
+        assert!(!provider_preference_matches("tailscale_funnel", &TunnelProvider::Openai));
+    }
+
+    #[test]
+    fn gemini_tailscale_preflight_errors_keep_actionable_safe_codes() {
+        for reason in [
+            "tailscale_not_installed",
+            "tailscale_permission_denied",
+            "tailscale_logged_out",
+            "tailscale_not_running",
+            "tailscale_https_disabled",
+            "tailscale_funnel_unavailable",
+            "tailscale_all_ports_occupied",
+            "tailscale_port_occupied",
+            "tailscale_funnel_port",
+            "tailscale_origin_mismatch",
+        ] {
+            let error = tailscale_preflight_error(Some(reason));
+            assert_eq!(error.code, reason);
+            let diagnostic = error.diagnostic_ref().unwrap();
+            assert_eq!(
+                diagnostic.component,
+                crate::error::ErrorComponent::Tunnel,
+                "{reason}"
+            );
+            assert_eq!(diagnostic.stage.as_deref(), Some("tailscale_preflight"));
+            let projected = serde_json::to_string(&error).unwrap();
+            assert!(!projected.contains("stderr"), "{reason}");
+            assert!(!projected.contains("Bearer"), "{reason}");
+            assert!(!projected.contains("secret"), "{reason}");
+        }
+        let unknown = tailscale_preflight_error(None);
+        assert_eq!(unknown.code, "tailscale_status_invalid");
+        assert_eq!(
+            unknown.diagnostic_ref().unwrap().stage.as_deref(),
+            Some("tailscale_preflight")
+        );
+    }
 }

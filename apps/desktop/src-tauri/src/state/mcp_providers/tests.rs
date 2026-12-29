@@ -384,6 +384,7 @@ async fn tunnel_configuration_edit_does_not_change_runner_generation_or_mcp_desi
         .save_tunnel_profile(crate::tunnel_config::TunnelProfileRequest {
             expected_target: None,
             oauth_dynamic_registration_enabled: None,
+            dcr_refresh_token_policy: None,
             provider: webcodex_environment::TunnelProvider::Openai,
             cloudflare_token: None,
             id: None,
@@ -400,6 +401,7 @@ async fn tunnel_configuration_edit_does_not_change_runner_generation_or_mcp_desi
     app.save_tunnel_profile(crate::tunnel_config::TunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         provider: webcodex_environment::TunnelProvider::Openai,
         cloudflare_token: None,
         id: Some(connection.id.clone()),

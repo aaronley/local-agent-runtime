@@ -45,6 +45,8 @@ pub struct TunnelProfileConfigSnapshot {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub oauth_dynamic_registration_enabled: bool,
     #[serde(default)]
+    pub dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy,
+    #[serde(default)]
     pub provider: webcodex_environment::TunnelProvider,
     #[serde(default)]
     pub configuration_id: Option<String>,
@@ -86,6 +88,8 @@ impl Default for TunnelConfig {
 pub struct TunnelProfileRequest {
     pub expected_target: Option<webcodex_environment::CloudflareProfileTarget>,
     pub oauth_dynamic_registration_enabled: Option<bool>,
+    #[serde(default)]
+    pub dcr_refresh_token_policy: Option<webcodex_environment::RefreshTokenPolicy>,
     #[serde(default)]
     pub provider: webcodex_environment::TunnelProvider,
     #[serde(default)]
@@ -242,6 +246,7 @@ impl TunnelConfig {
                 }
                 Some(TunnelProfileConfigSnapshot {
                     oauth_dynamic_registration_enabled: false,
+                    dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
                     provider: webcodex_environment::TunnelProvider::Openai,
                     configuration_id: None,
                     id: profile.id.to_string(),
@@ -297,6 +302,7 @@ impl TunnelConfig {
             || request.cloudflare_token.is_some()
             || request.expected_target.is_some()
             || request.oauth_dynamic_registration_enabled.is_some()
+            || request.dcr_refresh_token_policy.is_some()
         {
             return Err(DesktopError::new(
                 "cloudflare_environment_required",
@@ -450,6 +456,7 @@ impl TunnelConfig {
                     TunnelProfileRequest {
                         expected_target: None,
                         oauth_dynamic_registration_enabled: None,
+                        dcr_refresh_token_policy: None,
                         provider: webcodex_environment::TunnelProvider::Openai,
                         cloudflare_token: None,
                         id: Some(TunnelProfileId::DEFAULT.to_string()),

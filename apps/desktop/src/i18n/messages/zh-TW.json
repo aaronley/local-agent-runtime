@@ -508,5 +508,8 @@
   "error.diag.originPartial": "欄位不完整的內部錯誤",
   "error.diag.originIpc": "Desktop IPC 通訊",
   "error.diag.originUnknown": "未識別例外（已隱藏原始文字）",
-  "error.diag.retryBlocked": "在確認真實狀態之前已禁止自動重試。"
+  "error.diag.retryBlocked": "在確認真實狀態之前已禁止自動重試。",
+  "error.tailscaleTitle": "Tailscale Funnel 尚未就緒",
+  "error.tailscaleAction": "請在 Tailscale 管理控制台檢查安裝、登入狀態、HTTPS 憑證與 Funnel 原則，然後重新檢查。",
+  "error.stage.tailscale_preflight": "Tailscale Funnel 預檢"
 }

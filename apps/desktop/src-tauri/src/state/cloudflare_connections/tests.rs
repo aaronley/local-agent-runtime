@@ -189,6 +189,26 @@ async fn cloudflare_native_http_preserves_only_explicit_ingress_restart_handoff(
         ),
         (
             "409 Conflict",
+            r#"{"error":"tailscale_not_installed"}"#,
+            "tailscale_not_installed",
+        ),
+        (
+            "409 Conflict",
+            r#"{"error":"tailscale_https_disabled"}"#,
+            "tailscale_https_disabled",
+        ),
+        (
+            "409 Conflict",
+            r#"{"error":"tailscale_permission_denied"}"#,
+            "tailscale_permission_denied",
+        ),
+        (
+            "409 Conflict",
+            r#"{"error":"tailscale_port_occupied"}"#,
+            "tailscale_port_occupied",
+        ),
+        (
+            "409 Conflict",
             r#"{"error":"private-response-body"}"#,
             "cloudflare_control_unavailable",
         ),
@@ -237,6 +257,16 @@ async fn cloudflare_native_http_preserves_only_explicit_ingress_restart_handoff(
         .await
         .unwrap_err();
         assert_eq!(error.code, expected_code);
+        if expected_code.starts_with("tailscale_") {
+            let diagnostic = error.diagnostic_ref().unwrap();
+            assert_eq!(diagnostic.http_status, Some(409));
+            assert_eq!(diagnostic.stage.as_deref(), Some("cloudflare_status"));
+            assert_eq!(
+                diagnostic.safe_action,
+                crate::error::SafeRecoveryAction::ObserveBeforeRetry
+            );
+            assert!(!diagnostic.retry_allowed);
+        }
         let projected = serde_json::to_string(&error).unwrap();
         assert!(!projected.contains("private-response-body"));
         assert!(!projected.contains("test-private-bootstrap"));

@@ -166,6 +166,25 @@ pub async fn tunnel_profile_action(
 }
 
 #[tauri::command]
+pub async fn tailscale_funnel_preflight(
+    expected_local_target: Option<String>,
+) -> DesktopResult<webcodex_environment::TailscaleFunnelPreflight> {
+    tokio::task::spawn_blocking(move || {
+        webcodex_environment::tailscale_funnel::preflight(expected_local_target.as_deref())
+    })
+    .await
+    .map_err(|_| {
+        DesktopError::new(
+            "tailscale_status_invalid",
+            "Tailscale Funnel status could not be checked",
+            "Retry the Tailscale Funnel check before connecting.",
+        )
+        .with_component(crate::error::ErrorComponent::Tunnel)
+        .with_stage("tailscale_preflight")
+    })
+}
+
+#[tauri::command]
 pub async fn connect_gemini(
     app: AppHandle,
     state: State<'_, AppState>,

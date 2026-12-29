@@ -11,6 +11,7 @@ use std::process::Command;
 fn config(id: TunnelProfileId) -> TunnelProfileConfigSnapshot {
     TunnelProfileConfigSnapshot {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
         provider: webcodex_environment::TunnelProvider::Openai,
         configuration_id: None,
         id: id.to_string(),

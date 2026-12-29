@@ -241,7 +241,7 @@ impl DesktopCore {
                         expected_target: request.expected_target.as_ref(),
                         oauth_dynamic_registration_enabled: request
                             .oauth_dynamic_registration_enabled,
-                        dcr_refresh_token_policy: None,
+                        dcr_refresh_token_policy: request.dcr_refresh_token_policy,
                         profile_id: &profile_id,
                         name: Some(&request.name),
                         host_mode: request.host_mode,
@@ -259,6 +259,7 @@ impl DesktopCore {
         if request.cloudflare_token.is_some()
             || request.expected_target.is_some()
             || request.oauth_dynamic_registration_enabled.is_some()
+            || request.dcr_refresh_token_policy.is_some()
         {
             return Err(connection_missing());
         }
@@ -798,6 +799,7 @@ fn persistent_connection_projection(
     TunnelConnectionSnapshot {
         config: crate::tunnel_config::TunnelProfileConfigSnapshot {
             oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
+            dcr_refresh_token_policy: profile.dcr_refresh_token_policy,
             provider: profile.provider.clone(),
             configuration_id: profile.configuration_id.clone(),
             id: profile.profile_id,

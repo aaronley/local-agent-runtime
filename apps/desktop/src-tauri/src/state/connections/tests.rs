@@ -30,6 +30,7 @@ fn native_connection_observations_survive_desktop_state_reads() {
     published.connections.profiles = vec![TunnelConnectionSnapshot {
         config: TunnelProfileConfigSnapshot {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
             provider: webcodex_environment::TunnelProvider::Openai,
             configuration_id: None,
             id: TunnelProfileId::new().to_string(),
@@ -89,6 +90,7 @@ async fn connection_resume_uses_current_profile_preferences_without_enabling_sto
                     TunnelProfileRequest {
                         expected_target: None,
                         oauth_dynamic_registration_enabled: None,
+                        dcr_refresh_token_policy: None,
                         provider: webcodex_environment::TunnelProvider::Openai,
                         cloudflare_token: None,
                         id: None,

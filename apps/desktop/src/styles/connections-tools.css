@@ -40,6 +40,14 @@
 .gemini-endpoint-pending strong { font-size: 14px; }
 .gemini-endpoint-pending p { margin: 0; font-size: 14px; color: var(--ui-text-secondary); overflow-wrap: anywhere; line-height: 1.55; }
 .gemini-endpoint-pending code { overflow-wrap: anywhere; }
+.gemini-tailscale-panel { padding: 0 0 var(--ui-space-4); border-bottom: 1px solid var(--ui-border-subtle); }
+.gemini-tailscale-panel h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.gemini-tailscale-panel .workspace-section-heading { align-items: start; margin-bottom: var(--ui-space-2); }
+.gemini-tailscale-panel > p { margin: var(--ui-space-2) 0; overflow-wrap: anywhere; }
+.gemini-tailscale-origin { display: block; margin-bottom: 4px; color: var(--ui-text-tertiary); font-size: 13px; }
+.gemini-tailscale-conflict { display: grid; gap: 6px; margin: var(--ui-space-3) 0; padding: var(--ui-space-3) var(--ui-space-4); border-left: 3px solid var(--ui-warning); border-radius: var(--ui-radius-sm); background: color-mix(in srgb, var(--ui-warning) 7%, var(--ui-surface)); }
+.gemini-tailscale-conflict strong { font-size: 14px; }
+.gemini-tailscale-conflict p { margin: 0; color: var(--ui-text-secondary); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
 .gemini-mcp-address { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); padding: var(--ui-space-3); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); }
 .gemini-mcp-address strong { width: 100%; font-size: 14px; }
 .gemini-mcp-address code { min-width: 0; overflow-wrap: anywhere; }

@@ -508,5 +508,8 @@
   "error.diag.originPartial": "一部欠損の内部エラー",
   "error.diag.originIpc": "Desktop IPC 通信",
   "error.diag.originUnknown": "未検証の例外（原文は非表示）",
-  "error.diag.retryBlocked": "実際の状態を確認するまで自動再試行は無効です。"
+  "error.diag.retryBlocked": "実際の状態を確認するまで自動再試行は無効です。",
+  "error.tailscaleTitle": "Tailscale Funnel の準備ができていません",
+  "error.tailscaleAction": "Tailscale 管理コンソールでインストール、サインイン、HTTPS 証明書、Funnel ポリシーを確認してから再確認してください。",
+  "error.stage.tailscale_preflight": "Tailscale Funnel の事前確認"
 }

@@ -1,10 +1,16 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { desktopApi } from "../../lib/desktop-api";
 import { useConnectionsTools } from "../../i18n/connections-tools";
-import type { TunnelConnection } from "../../models/connections-tools";
-import { defaultGeminiProfile } from "./gemini-status";
+import type { GeminiProviderPreference, TailscaleFunnelPreflight, TunnelConnection } from "../../models/connections-tools";
+import { defaultGeminiProfile, tailscalePreflightMessageKey } from "./gemini-status";
 import { CloudflareConnectionCard } from "./CloudflareConnectionCard";
 import { RuntimeCredentialCopy } from "../../components/RuntimeCredentialCopy";
 import type { DesktopState } from "../../models/topology";
+
+export interface PrepareGeminiOptions {
+  provider_preference?: GeminiProviderPreference;
+  funnel_port?: number;
+}
 
 interface Props {
   state: DesktopState;
@@ -13,12 +19,18 @@ interface Props {
   busy: boolean;
   preparing: boolean;
   canStart: boolean;
-  onPrepare: (profile: TunnelConnection | null) => void;
+  onPrepare: (profile: TunnelConnection | null, options?: PrepareGeminiOptions) => void;
   onNamed: () => void;
   onRepair: () => void;
   onRestartServer?: () => void;
   onEdit: (profile: TunnelConnection) => void;
   onDelete: (profile: TunnelConnection) => void;
+}
+
+const FUNNEL_PORTS = [443, 8443, 10000] as const;
+
+function tailscaleOrigin(dnsName: string, port: number) {
+  return port === 443 ? `https://${dnsName}` : `https://${dnsName}:${port}`;
 }
 
 export function GeminiConnections({ state, profiles, preparation, busy, preparing, canStart, onPrepare, onNamed, onRepair, onRestartServer, onEdit, onDelete }: Props) {
@@ -27,15 +39,89 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
   const selected = profiles.find(profile => selection && ("id" in selection ? profile.id === selection.id : profile.provider?.kind === selection.kind))
     ?? defaultGeminiProfile(profiles);
   const named = selected?.provider?.kind === "cloudflare_named";
+  const [preflight, setPreflight] = useState<TailscaleFunnelPreflight | null>(null);
+  const [preflightState, setPreflightState] = useState<"loading" | "ready" | "failed">("loading");
+  const mounted = useRef(true);
+  const preflightSequence = useRef(0);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; ++preflightSequence.current; };
+  }, []);
+  const checkPreflight = useCallback(async () => {
+    const attempt = ++preflightSequence.current;
+    setPreflightState("loading");
+    setPreflight(null);
+    try {
+      const next = await desktopApi.tailscaleFunnelPreflight(null);
+      if (!mounted.current || attempt !== preflightSequence.current) return;
+      setPreflight(next);
+      setPreflightState("ready");
+    } catch {
+      if (!mounted.current || attempt !== preflightSequence.current) return;
+      setPreflightState("failed");
+    }
+  }, []);
+  useEffect(() => { void checkPreflight(); }, [checkPreflight]);
+
+  const connectTailscale = (requestedPort?: number) => {
+    if (!preflight) return;
+    const port = requestedPort
+      ?? preflight.recommended_port
+      ?? preflight.available_ports.find(candidate => FUNNEL_PORTS.includes(candidate as typeof FUNNEL_PORTS[number]));
+    if (!port) return;
+    onPrepare(null, { provider_preference: "tailscale_funnel", funnel_port: port });
+  };
   const chooseAlternative = () => {
     const alternative = profiles.find(profile => profile.provider?.kind === (named ? "cloudflare_quick" : "cloudflare_named"));
-    if (alternative) setSelection({id: alternative.id});
+    if (alternative) setSelection({ id: alternative.id });
     else {
-      setSelection({kind: named ? "cloudflare_quick" : "cloudflare_named"});
-      if (named) onPrepare(null);
+      setSelection({ kind: named ? "cloudflare_quick" : "cloudflare_named" });
+      if (named) onPrepare(null, { provider_preference: "cloudflare_quick" });
       else onNamed();
     }
   };
+  const availableAlternatives = preflight?.available_ports.filter(port => port !== 443 && FUNNEL_PORTS.includes(port as typeof FUNNEL_PORTS[number])) ?? [];
+  const portConflict = Boolean(preflight?.occupied_ports.includes(443) && availableAlternatives.length > 0);
+  const dnsName = preflight?.dns_name ?? null;
+  const recommendedOrigin = preflight?.recommended_origin ?? (dnsName && preflight?.recommended_port ? tailscaleOrigin(dnsName, preflight.recommended_port) : null);
+  const preflightBusy = busy || preparing;
+  const tailscalePanel = <section className="gemini-connection-profile gemini-tailscale-panel" aria-label={c("tailscaleFunnel")}>
+    <header className="workspace-section-heading">
+      <div>
+        <h3>{c("tailscaleFunnel")}</h3>
+        <p className="field-help">{c("tailscaleRecommended")}</p>
+      </div>
+      {preflight?.ready && <span role="status" className="connection-state">{c("tailscaleReady")}</span>}
+    </header>
+    {preflightState === "loading" && <p role="status">{c("tailscaleChecking")}</p>}
+    {preflightState === "failed" && <div className="gemini-endpoint-pending" role="status">
+      <p>{c("tailscaleCheckFailed")}</p>
+      <button type="button" className="secondary-button" disabled={preflightBusy} onClick={() => void checkPreflight()}>{c("tailscaleRecheck")}</button>
+    </div>}
+    {preflightState === "ready" && preflight && <>
+      {preflight.ready ? <>
+        {(preflight.recommended_origin ?? recommendedOrigin ?? dnsName) && <p>
+          <span className="gemini-tailscale-origin">{c("tailscaleOrigin")}</span>
+          <code>{preflight.recommended_origin ?? recommendedOrigin ?? dnsName}</code>
+        </p>}
+        <div className="connection-actions">
+          <button type="button" className="primary-button" disabled={preflightBusy || !preflight.recommended_port && !preflight.available_ports.length} onClick={() => connectTailscale()}>{c("tailscaleConnect")}</button>
+          <button type="button" className="secondary-button" disabled={preflightBusy} onClick={() => void checkPreflight()}>{c("tailscaleRecheck")}</button>
+        </div>
+      </> : <div className="gemini-endpoint-pending" role="status">
+        <p>{c(tailscalePreflightMessageKey(preflight.reason_code))}</p>
+        <button type="button" className="secondary-button" disabled={preflightBusy} onClick={() => void checkPreflight()}>{c("tailscaleRecheck")}</button>
+      </div>}
+      {portConflict && <div className="gemini-tailscale-conflict" role="status">
+        <strong>{c("tailscalePort")} 443</strong>
+        <p>{c("tailscalePortConflict")}</p>
+        <div className="connection-actions">
+          {availableAlternatives.map(port => <button key={port} type="button" className="secondary-button" disabled={preflightBusy}
+            onClick={() => connectTailscale(port)}>{`${c("tailscaleUsePort")} ${port}`}</button>)}
+        </div>
+      </div>}
+    </>}
+  </section>;
   return <section className="gemini-connection" aria-labelledby="gemini-heading">
     <header className="workspace-section-heading">
       <h2 id="gemini-heading" tabIndex={-1}>{c("connectGemini")}</h2>
@@ -43,21 +129,32 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
     {preparation ?? <>
       {preparing && <p role="status">{c("preparingConnection")}</p>}
       {!selected && <>
-        <p>{c("geminiSetupHelp")}</p>
-        <p className="field-help">{c("quickReauthorize")}</p>
-        <div className="connection-actions">
-          <button type="button" className="primary-button" disabled={busy} onClick={() => onPrepare(null)}>{c("connectGemini")}</button>
-          <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c("fixedAddress")}</button>
-        </div>
+        {tailscalePanel}
+        <details className="connection-details"><summary>{c("otherConnectionMethods")}</summary>
+          <p>{c("geminiSetupHelp")}</p>
+          <p className="field-help">{c("quickReauthorize")}</p>
+          <div className="connection-actions">
+            <button type="button" className="secondary-button" disabled={busy} onClick={() => onPrepare(null, { provider_preference: "cloudflare_quick" })}>{c("quickTrial")}</button>
+            <button type="button" className="secondary-button" disabled={busy} onClick={onNamed}>{c("fixedAddress")}</button>
+          </div>
+        </details>
       </>}
       {selected && <CloudflareConnectionCard
         profile={selected} canStart={canStart} busy={busy} onEdit={() => onEdit(selected)} onDelete={() => onDelete(selected)}
         onRepair={onRepair} onRestartServer={onRestartServer} onEnableRegistration={() => onPrepare(selected)} />}
-      {selected && <details className="connection-details"><summary>{c("profileOptions")}</summary>
-        {profiles.length > 1 && <label>{c("chooseProfile")} <select disabled={busy} value={selected?.id} onChange={event => setSelection({id: event.currentTarget.value})}>
+      {selected && <details className="connection-details"><summary>{c("otherConnectionMethods")}</summary>
+        {profiles.length > 1 && <label>{c("chooseProfile")} <select disabled={busy} value={selected?.id} onChange={event => setSelection({ id: event.currentTarget.value })}>
           {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
         </select></label>}
-        <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c(named ? "quickTrial" : "fixedAddress")}</button>
+        {selected.provider?.kind === "tailscale_funnel" ? <div className="connection-actions">
+          <button type="button" className="secondary-button" disabled={busy} onClick={() => { setSelection({ kind: "cloudflare_quick" }); onPrepare(null, { provider_preference: "cloudflare_quick" }); }}>{c("quickTrial")}</button>
+          <button type="button" className="secondary-button" disabled={busy} onClick={onNamed}>{c("fixedAddress")}</button>
+        </div> : <>
+          {tailscalePanel}
+          <div className="connection-actions">
+            <button type="button" className="secondary-button" disabled={busy} onClick={chooseAlternative}>{c(named ? "quickTrial" : "fixedAddress")}</button>
+          </div>
+        </>}
       </details>}
     </>}
     <div className="connection-guide" aria-label={c("geminiSteps")}>

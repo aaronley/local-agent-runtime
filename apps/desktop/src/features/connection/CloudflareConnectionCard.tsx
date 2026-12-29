@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { PasswordInput, TextInput } from "@mantine/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { desktopApi } from "../../lib/desktop-api";
-import { verifiedPublicOrigin } from "./gemini-status";
+import { verifiedPublicOrigin, tailscalePreflightMessageKey } from "./gemini-status";
 import { safeIdentifier } from "../../lib/desktop-errors";
 import { useCloudflareControl } from "./useCloudflareControl";
 import type { CloudflareConnectionStatus, CloudflareOAuthHandoff, TunnelConnection } from "../../models/connections-tools";
@@ -88,6 +88,7 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
   const alive = useRef(false);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const quick = profile.provider?.kind === "cloudflare_quick";
+  const tailscale = profile.provider?.kind === "tailscale_funnel";
   const active = status?.lifecycle === "running" || status?.lifecycle === "starting" || status?.lifecycle === "disconnected";
   const failed = failureCode !== null;
   const ingressNotApplied = failureCode === "cloudflare_ingress_not_applied" || status?.reason_code === "cloudflare_restart_server_required";
@@ -133,11 +134,14 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     </div>;
   const advanced = dcr || Boolean(onEnableRegistration);
   const awaitingGeminiUrl = Boolean(onEnableRegistration || dcr) && !origin;
-  const missingUrlReason = reason && cloudflarePreparationMessages[reason] ? t(cloudflarePreparationMessages[reason])
+  const tailscaleRouteReason = reason === "cloudflare_forwarding_mismatch" || reason === "cloudflare_forwarding_timeout";
+  const missingUrlReason = ingressNotApplied || profile.server_restart_required ? c("serverRestartHelp")
+    : tailscale && tailscaleRouteReason ? c("tailscaleRouteHelp")
+    : tailscale && reason?.startsWith("tailscale_") ? c(tailscalePreflightMessageKey(reason))
+    : reason && cloudflarePreparationMessages[reason] ? t(cloudflarePreparationMessages[reason])
     : reason === "cloudflare_revision_conflict" ? t("gemini.applyConnection")
     : onEnableRegistration && !dcr ? c("publicUrlRegistration")
     : !canStart ? c("publicUrlServer")
-    : ingressNotApplied || profile.server_restart_required ? c("serverRestartHelp")
     : routeMismatch ? t("gemini.forwardFailure")
     : reason === "cloudflare_runner_unavailable" ? t("gemini.runnerOffline")
     : identityRepair ? c("cloudflareIdentityRepair")
@@ -157,7 +161,7 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     : status?.lifecycle === "disconnected" ? c("cloudflareDisconnected")
     : status?.lifecycle === "stopped" ? p("stopped") : c("awaitingStatus");
   return <article className="connection-profile" aria-labelledby={`connection-${profile.id}`} data-tunnel-profile-id={profile.id}>
-    <header className="workspace-section-heading"><div><h2 id={`connection-${profile.id}`}>{profile.name}</h2><span className="workspace-observation">{quick ? c("cloudflareQuick") : c("cloudflareNamed")}</span></div><span role="status" className="connection-state">{stateText}</span></header>
+    <header className="workspace-section-heading"><div><h2 id={`connection-${profile.id}`}>{profile.name}</h2><span className="workspace-observation">{tailscale ? c("tailscaleFunnel") : quick ? c("cloudflareQuick") : c("cloudflareNamed")}</span></div><span role="status" className="connection-state">{stateText}</span></header>
     {onEnableRegistration && !dcr && <div><button type="button" className="primary-button" disabled={disabled} onClick={onEnableRegistration}>{c("connectGemini")}</button></div>}
     {onEnableRegistration && dcr && !active && !ingressNotApplied && !identityRepair && <button className="primary-button"
       disabled={disabled || unselectedService || (canStart && !status)} onClick={onEnableRegistration}>{c("connectGemini")}</button>}
@@ -170,17 +174,20 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     {feedback && feedback !== "copied" && <p role="alert">{c(feedback)}</p>}
     {!awaitingGeminiUrl && status?.lifecycle === "disconnected" && <p role="status" className="workspace-notice">{c(quick ? "publicUrlDisconnectedQuick" : "publicUrlDisconnected")}</p>}
     {quick && (status?.lifecycle === "stopped" || status?.lifecycle === "error") && status.process_generation > 0 && <p role="status" className="workspace-notice">{c("quickStoppedNotice")}</p>}
-    {quick ? <p className="workspace-notice">{c("quickReauthorize")}</p> : <p className="field-help">{c("namedLongLivedHelp")}</p>}
+    {tailscale ? <p className="field-help">{c("tailscaleLongLivedHelp")}</p> : quick ? <p className="workspace-notice">{c("quickReauthorize")}</p> : <p className="field-help">{c("namedLongLivedHelp")}</p>}
     {unselectedService && <p className="workspace-notice">{c("cloudflareSelectService")}</p>}
     {!advanced && <p>{status?.oauth_configured ? c("oauthConfigured") : c("oauthNotConfigured")}</p>}
     {((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
     {origin && status?.observed_tool_call && <p>{c("toolObserved")}</p>}
     {registrationUnavailable && <p role="status">{c(discoveryRetry ? "discoveryRetry" : "registrationUnavailable")}</p>}
-    {!awaitingGeminiUrl && reason === "cloudflare_binary_unavailable" && <p role="alert">{c("installCloudflared")}</p>}
-    {routeMismatch && !quick && <p role="alert">{c("namedRouteHelp")}</p>}
+    {!tailscale && !awaitingGeminiUrl && reason === "cloudflare_binary_unavailable" && <p role="alert">{c("installCloudflared")}</p>}
+    {routeMismatch && !quick && <p role="alert">{tailscale ? c("tailscaleRouteHelp") : c("namedRouteHelp")}</p>}
     {reason === "cloudflare_already_active" && <p role="alert">{c("otherCloudflareActive")}</p>}
-    {profile.server_restart_required && <p role="status">{c("profileRestartHelp")}</p>}
-    {ingressNotApplied && <div className="server-owned-apply shell-notice warning" role="status"><strong>{c("serverRestartRequired")}</strong><p>{c("serverRestartHelp")}</p>{onRestartServer && <button type="button" className="primary-button" disabled={disabled} onClick={onRestartServer}>{c("restartServer")}</button>}</div>}
+    {(ingressNotApplied || profile.server_restart_required) && <div className="server-owned-apply shell-notice warning" role="status">
+      <strong>{c("serverRestartRequired")}</strong>
+      <p>{c(ingressNotApplied ? "serverRestartHelp" : "profileRestartHelp")}</p>
+      {onRestartServer && <button type="button" className="primary-button" disabled={disabled} onClick={onRestartServer}>{c("restartServer")}</button>}
+    </div>}
     {failure && !ingressNotApplied && !identityRepair && reason !== "cloudflare_already_active" && (
       <DesktopErrorAlert
         error={failure}
@@ -191,7 +198,7 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     {identityRepair && !awaitingGeminiUrl && <p role="alert">{c("cloudflareIdentityRepair")}</p>}
     {identityRepair && onRepair && <button type="button" className="secondary-button" disabled={disabled} onClick={onRepair}>{c("openRuntimeSetup")}</button>}
     <div className="connection-actions">
-      {(!onEnableRegistration || active) && <button type="button" className={active ? "secondary-button" : "primary-button"} disabled={disabled || !status || !canStart || unselectedService || profile.server_restart_required || status.configured_revision !== profile.revision || (!quick && !profile.credential_present)} onClick={() => void run(active ? "restart" : "start")}>{active ? c("reconnect") : dcr ? c("startPublicTunnel") : p("start")}</button>}
+      {(!onEnableRegistration || active) && <button type="button" className={active ? "secondary-button" : "primary-button"} disabled={disabled || !status || !canStart || unselectedService || profile.server_restart_required || status.configured_revision !== profile.revision || (!quick && !tailscale && !profile.credential_present)} onClick={() => void run(active ? "restart" : "start")}>{active ? c("reconnect") : dcr ? c("startPublicTunnel") : p("start")}</button>}
       {active && <button type="button" className="secondary-button" disabled={disabled} onClick={() => void run("stop")}>{p("stop")}</button>}
       {!advanced && manualButton}
     </div>

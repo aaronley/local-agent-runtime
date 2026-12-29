@@ -260,6 +260,18 @@ impl ErrorDiagnostic {
             | "cloudflare_forwarding_timeout"
             | "cloudflare_forwarding_mismatch" => (Tunnel, UserAction, CheckConnection, true),
             "cloudflare_environment_required" => (Tunnel, UserAction, OpenSetup, false),
+            "tailscale_not_installed"
+            | "tailscale_logged_out"
+            | "tailscale_not_running"
+            | "tailscale_https_disabled"
+            | "tailscale_funnel_unavailable"
+            | "tailscale_all_ports_occupied"
+            | "tailscale_port_occupied"
+            | "tailscale_funnel_port"
+            | "tailscale_origin_mismatch" => (Tunnel, UserAction, CheckConnection, false),
+            "tailscale_permission_denied" | "tailscale_status_invalid" => {
+                (Tunnel, ManualCheck, OpenDiagnostics, false)
+            }
             "cloudflare_revision_stale" | "tunnel_revision_stale" => {
                 (Tunnel, ConfirmationRequired, CheckConnection, false)
             }
@@ -372,7 +384,10 @@ impl ErrorDiagnostic {
                     (Service, ManualCheck, OpenDiagnostics, false)
                 } else if code.starts_with("migration_") || code.starts_with("legacy_") {
                     (Migration, ManualCheck, ResolveMigration, false)
-                } else if code.starts_with("cloudflare_") || code.starts_with("tunnel_") {
+                } else if code.starts_with("cloudflare_")
+                    || code.starts_with("tailscale_")
+                    || code.starts_with("tunnel_")
+                {
                     (Tunnel, UserAction, CheckConnection, true)
                 } else if code.starts_with("oauth_") || code.starts_with("auth_") {
                     (Auth, UserAction, RepairUserCredential, false)
@@ -805,6 +820,48 @@ mod tests {
             "password_secret",
         ] {
             assert!(sanitize_safe_identifier(sensitive).is_none());
+        }
+    }
+
+    #[test]
+    fn tailscale_preflight_errors_keep_safe_actionable_classification() {
+        for code in [
+            "tailscale_not_installed",
+            "tailscale_logged_out",
+            "tailscale_not_running",
+            "tailscale_https_disabled",
+            "tailscale_funnel_unavailable",
+            "tailscale_all_ports_occupied",
+            "tailscale_port_occupied",
+            "tailscale_funnel_port",
+            "tailscale_origin_mismatch",
+        ] {
+            let error = DesktopError::new(code, "Tailscale Funnel is not ready", "Check Tailscale")
+                .with_component(ErrorComponent::Tunnel)
+                .with_stage("tailscale_preflight");
+            let diagnostic = error.diagnostic_ref().unwrap();
+            assert_eq!(diagnostic.component, ErrorComponent::Tunnel, "{code}");
+            assert_eq!(diagnostic.stage.as_deref(), Some("tailscale_preflight"));
+            assert_eq!(diagnostic.recovery_kind, RecoveryKind::UserAction, "{code}");
+            assert_eq!(
+                diagnostic.safe_action,
+                SafeRecoveryAction::CheckConnection,
+                "{code}"
+            );
+            assert!(!diagnostic.retry_allowed, "{code}");
+        }
+        for code in ["tailscale_permission_denied", "tailscale_status_invalid"] {
+            let error = DesktopError::new(code, "Tailscale status is unavailable", "Check Tailscale")
+                .with_stage("tailscale_preflight");
+            let diagnostic = error.diagnostic_ref().unwrap();
+            assert_eq!(diagnostic.component, ErrorComponent::Tunnel, "{code}");
+            assert_eq!(diagnostic.recovery_kind, RecoveryKind::ManualCheck, "{code}");
+            assert_eq!(
+                diagnostic.safe_action,
+                SafeRecoveryAction::OpenDiagnostics,
+                "{code}"
+            );
+            assert!(!diagnostic.retry_allowed, "{code}");
         }
     }
 

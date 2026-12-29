@@ -498,6 +498,36 @@ async fn control_response(
                             None,
                         ));
                     }
+                    "tailscale_not_installed"
+                    | "tailscale_not_running"
+                    | "tailscale_logged_out"
+                    | "tailscale_https_disabled"
+                    | "tailscale_funnel_unavailable"
+                    | "tailscale_port_occupied"
+                    | "tailscale_permission_denied"
+                    | "tailscale_status_invalid"
+                    | "tailscale_origin_mismatch"
+                    | "tailscale_funnel_port" => {
+                        return Err(DesktopError::new(
+                            conflict.error,
+                            "Tailscale Funnel could not apply this operation",
+                            "Review the Tailscale Funnel status before retrying.",
+                        )
+                        .with_component(crate::error::ErrorComponent::Tunnel)
+                        .with_stage(stage)
+                        .with_http_status(status.as_u16())
+                        .with_recovery(
+                            crate::error::RecoveryKind::ConfirmationRequired,
+                            crate::error::SafeRecoveryAction::ObserveBeforeRetry,
+                            false,
+                        )
+                        .with_operation_context(
+                            None,
+                            None,
+                            Some(profile_id),
+                            None,
+                        ));
+                    }
                     _ => {}
                 }
             }

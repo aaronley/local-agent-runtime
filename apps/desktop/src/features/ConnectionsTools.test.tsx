@@ -11,7 +11,7 @@ import { connectionFixture, connectionSnapshot } from "../test/connections-fixtu
 import { ConnectionPanel } from "./connection/ConnectionPanel";
 import { McpProvidersPanel } from "./extensions/McpProvidersPanel";
 
-const api = vi.hoisted(() => ({ diagnostics: vi.fn(), copyRuntimeConsoleCredential: vi.fn(), openDiagnosticResource: vi.fn(), connectGemini: vi.fn(), getState: vi.fn(), inspectLocalMigration: vi.fn(), resetLocalMigration: vi.fn(), configureEnvironment: vi.fn(), saveTunnelProfile: vi.fn(), tunnelProfileAction: vi.fn(), cloudflareConnection: vi.fn(), environmentServiceAction: vi.fn(), saveMcpProvider: vi.fn(), removeMcpProvider: vi.fn(), runnerSettings: vi.fn(), restartOwnedRunner: vi.fn(), stopQuickShare: vi.fn() }));
+const api = vi.hoisted(() => ({ diagnostics: vi.fn(), copyRuntimeConsoleCredential: vi.fn(), openDiagnosticResource: vi.fn(), connectGemini: vi.fn(), tailscaleFunnelPreflight: vi.fn(), getState: vi.fn(), inspectLocalMigration: vi.fn(), resetLocalMigration: vi.fn(), configureEnvironment: vi.fn(), saveTunnelProfile: vi.fn(), tunnelProfileAction: vi.fn(), cloudflareConnection: vi.fn(), environmentServiceAction: vi.fn(), saveMcpProvider: vi.fn(), removeMcpProvider: vi.fn(), runnerSettings: vi.fn(), restartOwnedRunner: vi.fn(), stopQuickShare: vi.fn() }));
 vi.mock("../lib/desktop-api", () => ({ desktopApi: api }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 const onSettings = vi.fn();
@@ -39,6 +39,12 @@ beforeEach(() => {
   api.environmentServiceAction.mockResolvedValue(state());
   api.runnerSettings.mockResolvedValue(settings);
   api.restartOwnedRunner.mockResolvedValue(state());
+  api.tailscaleFunnelPreflight.mockResolvedValue({
+    installed: true, version: "1.80.0", running: true, online: true, dns_name: "node.tailnet.ts.net",
+    https_cert_ready: true, funnel_capability: true, allowed_ports: [443, 8443, 10000], occupied_ports: [],
+    available_ports: [443, 8443, 10000], recommended_port: 443, recommended_origin: "https://node.tailnet.ts.net",
+    ready: true, reason_code: null,
+  });
 });
 
 describe("Connections + Tools control surfaces", () => {
@@ -83,10 +89,11 @@ describe("Connections + Tools control surfaces", () => {
       lifecycle: "running", public_origin: "https://current.trycloudflare.com", configured_revision: 1, applied_revision: 1,
       registration_available: true, observed_authorization: false, observed_tool_call: false });
     render(<Harness mode="connections" initial={initial} />);
-    const connect = screen.getByRole("button", { name: "Connect Gemini" });
+    fireEvent.click(screen.getByText("Other connection methods"));
+    const connect = screen.getByRole("button", { name: "Quick setup" });
     fireEvent.click(connect);
     fireEvent.click(connect);
-    expect(api.connectGemini).toHaveBeenCalledExactlyOnceWith({environment_id: "local", profile: null});
+    expect(api.connectGemini).toHaveBeenCalledExactlyOnceWith({environment_id: "local", profile: null, provider_preference: "cloudflare_quick"});
     finish(applied);
     expect(api.environmentServiceAction).not.toHaveBeenCalled();
     expect(await screen.findByText("MCP endpoint ready")).toBeInTheDocument();
@@ -116,7 +123,7 @@ describe("Connections + Tools control surfaces", () => {
     api.connectGemini.mockResolvedValue(initial);
     api.cloudflareConnection.mockImplementation(async ({profile_id}) => ({profile_id, configuration_id:profile_id === "long" ? "incarnation" : "old", lifecycle: "stopped", configured_revision: 3}));
     render(<Harness mode="connections" initial={initial} />);
-    fireEvent.click(screen.getByText("Other Cloudflare connections"));
+    fireEvent.click(screen.getByText("Other connection methods"));
     fireEvent.click(screen.getByRole("button", {name: "Use a fixed address"}));
     expect(screen.getByRole("combobox", {name: "Saved connection"})).toHaveValue("long");
     expect(api.saveTunnelProfile).not.toHaveBeenCalled();
@@ -137,7 +144,11 @@ describe("Connections + Tools control surfaces", () => {
     api.connectGemini.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     const publish = vi.fn();
     const view = render(<MantineProvider><LocaleProvider><ConnectionPanel state={initial} onState={publish} onSettings={onSettings} /></LocaleProvider></MantineProvider>);
-    fireEvent.click(screen.getByRole("button", {name: "Connect Gemini"}));
+    const connect = await screen.findByRole("button", { name: "Connect with Tailscale Funnel" });
+    fireEvent.click(connect);
+    expect(api.connectGemini).toHaveBeenCalledExactlyOnceWith({
+      environment_id: "local", profile: null, provider_preference: "tailscale_funnel", funnel_port: 443,
+    });
     view.unmount();
     await act(async () => finish(initial));
     expect(publish).not.toHaveBeenCalled();
@@ -162,7 +173,7 @@ describe("Connections + Tools control surfaces", () => {
     expect(screen.getByText(resuming ? /during recovery/ : /Connections may drop briefly/)).toBeVisible();
     expect(api.configureEnvironment).not.toHaveBeenCalled();
     fireEvent.click(confirm);
-    expect(await screen.findByRole("button", {name: "Connect Gemini"})).toBeEnabled();
+    expect(await screen.findByRole("button", {name: "Connect with Tailscale Funnel"})).toBeEnabled();
     expect(api.configureEnvironment).toHaveBeenCalledExactlyOnceWith({
       mode: "create", expectedLocalTarget: {kind: "legacy", fingerprint: "original"}, ...(resuming ? {} : {serviceScope: "user"}),
     });
@@ -219,7 +230,7 @@ describe("Connections + Tools control surfaces", () => {
     });
     render(<Harness mode="connections" initial={initial} />);
     expect(screen.getByRole("heading", {name:"Connect ChatGPT"})).toBeVisible();
-    expect(screen.getByRole("button", { name: "Connect Gemini" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "Connect with Tailscale Funnel" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Connect ChatGPT" }));
     expect(screen.getByRole("dialog", { name: "Connect ChatGPT" })).toBeVisible();
     expect(screen.queryByRole("combobox", { name: "Connection provider" })).toBeNull();
@@ -268,7 +279,7 @@ describe("Connections + Tools control surfaces", () => {
     expect(api.configureEnvironment).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", {name: "Prepare this computer"}));
     fireEvent.click(screen.getByRole("button", {name: "Get started"}));
-    expect(await screen.findByRole("button", {name: "Connect Gemini"})).toBeEnabled();
+    expect(await screen.findByRole("button", {name: "Connect with Tailscale Funnel"})).toBeEnabled();
     expect(api.configureEnvironment).toHaveBeenCalledWith(expect.objectContaining({
       mode: "create", expectedLocalTarget: {kind: "fresh"}, serviceScope: "user", projectPath: null, runner: true,
     }));

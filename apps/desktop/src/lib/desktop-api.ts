@@ -14,7 +14,7 @@ import type {
   TunnelProxyMode,
 } from "../models/topology";
 
-import type { CloudflareConnectionRequest, CloudflareConnectionStatus, CloudflareOAuthHandoff, McpProviderRequest, TunnelProfileAction, TunnelProfileRequest } from "../models/connections-tools";
+import type { CloudflareConnectionRequest, CloudflareConnectionStatus, CloudflareOAuthHandoff, GeminiProviderPreference, McpProviderRequest, TailscaleFunnelPreflight, TunnelProfileAction, TunnelProfileRequest } from "../models/connections-tools";
 import type { CodingAgentRequest, SshRegisterRequest, SshResourcesSnapshot, SshMutationResult, RunnerCapabilityAuthorizationSnapshot } from "../models/runner-capabilities";
 
 export const desktopApi = {
@@ -65,8 +65,10 @@ export const desktopApi = {
   registerSshResource: (request: SshRegisterRequest) => invoke<SshMutationResult>("ssh_resource_register", { request }),
   removeSshResource: (expected: SettingsTarget, observationId: string, name: string) =>
     invoke<SshMutationResult>("ssh_resource_remove", { request: { expected, observation_id: observationId, name } }),
-  connectGemini: (request: {environment_id: string; profile: {id: string; configuration_id: string; revision: number} | null}) =>
+  connectGemini: (request: {environment_id: string; profile: {id: string; configuration_id: string; revision: number} | null; provider_preference?: GeminiProviderPreference; funnel_port?: number}) =>
     invoke<DesktopState>("connect_gemini", { request }),
+  tailscaleFunnelPreflight: (expectedLocalTarget?: string | null) =>
+    invoke<TailscaleFunnelPreflight>("tailscale_funnel_preflight", { expectedLocalTarget: expectedLocalTarget ?? null }),
   cloudflareConnection: <T extends CloudflareConnectionStatus | CloudflareOAuthHandoff = CloudflareConnectionStatus>(request: CloudflareConnectionRequest) => invoke<T>("cloudflare_connection", { request }),
   saveTunnelProfile: (request: TunnelProfileRequest) => invoke<DesktopState>("save_tunnel_profile", { request }),
   tunnelProfileAction: (profileId: string, action: TunnelProfileAction, expectedRevision?: number, expectedConfigurationId?: string | null) => invoke<DesktopState>("tunnel_profile_action", { profileId, action, ...(expectedRevision === undefined ? {} : { expectedRevision }), ...(expectedConfigurationId == null ? {} : { expectedConfigurationId }) }),

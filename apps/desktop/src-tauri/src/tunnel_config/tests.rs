@@ -24,6 +24,7 @@ fn create(name: &str, tunnel_id: &str, key: &str) -> TunnelProfileRequest {
     TunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         provider: webcodex_environment::TunnelProvider::Openai,
         cloudflare_token: None,
         id: None,
@@ -44,6 +45,7 @@ fn edit(
     TunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         provider: webcodex_environment::TunnelProvider::Openai,
         cloudflare_token: None,
         id: Some(id.to_string()),
@@ -518,6 +520,7 @@ fn persistent_environment_reconciles_exact_legacy_claims_and_fails_closed_on_con
             TunnelProfileRequest {
                 expected_target: None,
                 oauth_dynamic_registration_enabled: None,
+                dcr_refresh_token_policy: None,
                 provider: webcodex_environment::TunnelProvider::Openai,
                 cloudflare_token: None,
                 id: Some(TunnelProfileId::DEFAULT.to_string()),
@@ -653,4 +656,54 @@ fn cloudflare_profile_never_uses_the_legacy_private_tunnel_store() {
         webcodex_environment::TunnelProvider::Openai
     );
     assert!(legacy.cloudflare_token.is_none());
+}
+
+#[test]
+fn local_tunnel_profiles_keep_rotating_policy_and_reject_persistent_tailscale_fields() {
+    let fixture = Fixture::new();
+    let mut config = TunnelConfig::default();
+    let created = config
+        .update_profile(
+            &fixture.path(),
+            create("ChatGPT", "tunnel_local", "local-private-key"),
+        )
+        .unwrap();
+    let profiles = config.profiles();
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.id == created.to_string())
+        .unwrap();
+    assert_eq!(
+        profile.dcr_refresh_token_policy,
+        webcodex_environment::RefreshTokenPolicy::Rotating
+    );
+    let before = fs::read(fixture.path()).unwrap();
+
+    let tailscale: TunnelProfileRequest = serde_json::from_value(serde_json::json!({
+        "provider":{"kind":"tailscale_funnel","public_origin":"https://node.tailnet.ts.net","funnel_port":443},
+        "id":null,"name":"Tailscale","tunnel_id":"","api_key":null,"autostart":true,
+        "host_mode":"embedded","expected_revision":null
+    }))
+    .unwrap();
+    assert_eq!(
+        config.update_profile(&fixture.path(), tailscale).unwrap_err().code,
+        "cloudflare_environment_required"
+    );
+
+    let mut with_policy: TunnelProfileRequest = serde_json::from_value(serde_json::json!({
+        "id":null,"name":"OpenAI","tunnel_id":"legacy","api_key":"write-only",
+        "autostart":true,"host_mode":"standalone","expected_revision":null,
+        "dcr_refresh_token_policy":"reusable"
+    }))
+    .unwrap();
+    assert_eq!(
+        with_policy.dcr_refresh_token_policy,
+        Some(webcodex_environment::RefreshTokenPolicy::Reusable)
+    );
+    with_policy.oauth_dynamic_registration_enabled = None;
+    assert_eq!(
+        config.update_profile(&fixture.path(), with_policy).unwrap_err().code,
+        "cloudflare_environment_required"
+    );
+    assert_eq!(fs::read(fixture.path()).unwrap(), before);
 }
