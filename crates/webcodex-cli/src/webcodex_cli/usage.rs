@@ -471,12 +471,12 @@ For start/stop/restart/logs/uninstall, --service-file PATH targets a custom mana
 
 pub(crate) fn server_tunnel_usage() -> &'static str {
     "Usage: webcodex server tunnel --provider openai --env-file PATH --json [--stop-on-stdin-eof]\n\
-       webcodex server tunnel --provider cloudflare_named|cloudflare_quick --runtime-binding PATH --json [--stop-on-stdin-eof]\n\n\
+       webcodex server tunnel --provider cloudflare_named|cloudflare_quick|tailscale_funnel --runtime-binding PATH --json [--stop-on-stdin-eof]\n\n\
 Run an owned Tunnel for an already-running local WebCodex Server.\n\n\
 Options:\n\
-  --provider KIND            openai, cloudflare_named or cloudflare_quick\n\
+  --provider KIND            openai, cloudflare_named, cloudflare_quick or tailscale_funnel\n\
   --env-file PATH            OpenAI local Server address and bootstrap authority\n\
-  --runtime-binding PATH     Protected Environment Cloudflare launch binding\n\
+  --runtime-binding PATH     Protected Environment public-ingress launch binding\n\
   --json                     Emit safe machine lifecycle events\n\
   --stop-on-stdin-eof        Stop when the owning integration closes stdin (default: keep running)\n\
   -h, --help                 Print help and exit\n\n\

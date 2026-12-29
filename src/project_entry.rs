@@ -18,6 +18,8 @@ mod regular_tunnel_service;
 mod setup_service;
 #[path = "project_entry_share.rs"]
 mod share_service;
+#[path = "tailscale_transport.rs"]
+pub(crate) mod tailscale_transport;
 #[cfg(windows)]
 #[path = "project_entry_windows.rs"]
 mod windows_private_state;

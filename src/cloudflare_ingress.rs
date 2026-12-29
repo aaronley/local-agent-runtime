@@ -2,6 +2,7 @@
 use crate::project_entry::cloudflare_transport::{
     prepare_cloudflared, prepare_cloudflared_interactive, CloudflareTransport,
 };
+use crate::project_entry::tailscale_transport::{PublicIngressTransport, TailscaleFunnelTransport};
 use crate::public_ingress_auth::{ClientIngressGate, PublicIngressRequest};
 use salvo::conn::{Listener, TcpListener};
 use salvo::prelude::*;
@@ -358,7 +359,8 @@ impl CloudflareControl {
             return Err("cloudflare_already_active");
         }
         let origin = match &profile.provider {
-            TunnelProvider::CloudflareNamed { public_origin, .. } => public_origin.clone(),
+            TunnelProvider::CloudflareNamed { public_origin, .. }
+            | TunnelProvider::TailscaleFunnel { public_origin, .. } => public_origin.clone(),
             _ => "https://pending.invalid".to_owned(),
         };
         self.db
@@ -376,7 +378,10 @@ impl CloudflareControl {
                 |entry| entry.entry_id.clone(),
             ),
             profile_id: id.to_owned(),
-            mode: if matches!(profile.provider, TunnelProvider::CloudflareNamed { .. }) {
+            mode: if matches!(
+                profile.provider,
+                TunnelProvider::CloudflareNamed { .. } | TunnelProvider::TailscaleFunnel { .. }
+            ) {
                 PublicIngressMode::Named
             } else {
                 PublicIngressMode::Quick
@@ -444,7 +449,9 @@ impl CloudflareControl {
             return Err("cloudflare_revision_conflict");
         }
         match &profile.provider {
-            TunnelProvider::CloudflareNamed { public_origin, .. } if origin == public_origin => {}
+            TunnelProvider::CloudflareNamed { public_origin, .. }
+            | TunnelProvider::TailscaleFunnel { public_origin, .. }
+                if origin == public_origin => {}
             TunnelProvider::CloudflareQuick
                 if crate::project_entry::cloudflare_transport::valid_quick_origin(origin) => {}
             _ => return Err("cloudflare_origin_mismatch"),
@@ -682,18 +689,17 @@ impl CloudflareControl {
                         };
                     }
                 };
-                let binary = if allow_install {
-                    prepare_cloudflared_interactive(progress).await
-                } else {
-                    prepare_cloudflared().await
-                }
-                .map_err(|error| error.code)?;
                 progress("cloudflare_transport_start");
                 let deadline = Instant::now() + START_TIMEOUT;
                 let (origin, mut transport) = match &profile.provider {
-                    TunnelProvider::CloudflareNamed { public_origin, .. } => (
-                        public_origin.clone(),
-                        CloudflareTransport::start_named(
+                    TunnelProvider::CloudflareNamed { public_origin, .. } => {
+                        let binary = if allow_install {
+                            prepare_cloudflared_interactive(progress).await
+                        } else {
+                            prepare_cloudflared().await
+                        }
+                        .map_err(|error| error.code)?;
+                        let transport = CloudflareTransport::start_named(
                             &binary,
                             public_origin,
                             profile
@@ -709,23 +715,71 @@ impl CloudflareControl {
                             } else {
                                 error.code
                             }
-                        })?,
-                    ),
-                    TunnelProvider::CloudflareQuick => {
-                        CloudflareTransport::start_quick(&binary, &profile.local_target, deadline)
-                            .await
-                            .map_err(|error| {
-                                if error.code == "tunnel_unavailable" {
-                                    "cloudflare_start_failed"
-                                } else {
-                                    error.code
-                                }
-                            })?
+                        })?;
+                        (
+                            public_origin.clone(),
+                            PublicIngressTransport::Cloudflare(transport),
+                        )
                     }
-                    _ => return Err("cloudflare_provider_invalid"),
+                    TunnelProvider::CloudflareQuick => {
+                        let binary = if allow_install {
+                            prepare_cloudflared_interactive(progress).await
+                        } else {
+                            prepare_cloudflared().await
+                        }
+                        .map_err(|error| error.code)?;
+                        let (origin, transport) = CloudflareTransport::start_quick(
+                            &binary,
+                            &profile.local_target,
+                            deadline,
+                        )
+                        .await
+                        .map_err(|error| {
+                            if error.code == "tunnel_unavailable" {
+                                "cloudflare_start_failed"
+                            } else {
+                                error.code
+                            }
+                        })?;
+                        (origin, PublicIngressTransport::Cloudflare(transport))
+                    }
+                    TunnelProvider::TailscaleFunnel {
+                        public_origin,
+                        funnel_port,
+                    } => {
+                        let transport = TailscaleFunnelTransport::start(
+                            public_origin,
+                            *funnel_port,
+                            &profile.local_target,
+                            deadline,
+                        )
+                        .await
+                        .map_err(|error| {
+                            if error.code == "tunnel_unavailable" {
+                                "cloudflare_start_failed"
+                            } else {
+                                error.code
+                            }
+                        })?;
+                        (
+                            public_origin.clone(),
+                            PublicIngressTransport::Tailscale(transport),
+                        )
+                    }
+                    TunnelProvider::Openai => return Err("cloudflare_provider_invalid"),
                 };
                 let control = weak.upgrade().ok_or("cloudflare_stopped")?;
-                control.activate(&prepared, revision, &origin).await?;
+                let activated = {
+                    let activation = control.activate(&prepared, revision, &origin);
+                    tokio::pin!(activation);
+                    let exited = transport.wait_for_exit();
+                    tokio::pin!(exited);
+                    tokio::select! {
+                        result = &mut activation => result?,
+                        _ = &mut exited => return Err("cloudflare_process_exited"),
+                    }
+                };
+                drop(activated);
                 drop(control);
                 let _ = transport.wait_for_exit().await;
                 Err("cloudflare_process_exited")

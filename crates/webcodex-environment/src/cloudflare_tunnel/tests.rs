@@ -54,10 +54,11 @@ fn bind(store: &EnvironmentStore, record: &TunnelRecord, token: Option<&str>) ->
             )
         })
         .unwrap_or_default();
-    let kind = if matches!(record.provider, TunnelProvider::CloudflareNamed { .. }) {
-        "cloudflare_named"
-    } else {
-        "cloudflare_quick"
+    let kind = match record.provider {
+        TunnelProvider::CloudflareNamed { .. } => "cloudflare_named",
+        TunnelProvider::CloudflareQuick => "cloudflare_quick",
+        TunnelProvider::TailscaleFunnel { .. } => "tailscale_funnel",
+        TunnelProvider::Openai => "openai",
     };
     atomic_private_write(
         &directory.join("webcodex.env"),
@@ -198,6 +199,96 @@ fn named_origins_are_https_origins_and_domain_edits_keep_the_same_identity() {
         &old,
         &TunnelProvider::CloudflareQuick
     ));
+}
+
+#[test]
+fn tailscale_provider_validation_accepts_only_canonical_ts_net_origins_and_ports() {
+    let valid = [
+        (443, "https://node.tailnet.ts.net"),
+        (8443, "https://node.tailnet.ts.net:8443"),
+        (10000, "https://node.tailnet.ts.net:10000"),
+    ];
+    for (port, origin) in valid {
+        validate_provider(&TunnelProvider::TailscaleFunnel {
+            public_origin: origin.into(),
+            funnel_port: port,
+        })
+        .unwrap();
+    }
+    for (code, port, origin) in [
+        ("tailscale_funnel_port", 9443, "https://node.tailnet.ts.net"),
+        ("tailscale_origin", 443, "http://node.tailnet.ts.net"),
+        ("tailscale_origin", 443, "https://node.tailnet.ts.net:443"),
+        ("tailscale_origin", 8443, "https://node.tailnet.ts.net"),
+        ("tailscale_origin", 443, "https://node.tailnet.ts.net:8443"),
+        ("tailscale_origin", 443, "https://node.tailnet.ts.net/mcp"),
+        ("tailscale_origin", 443, "https://node.tailnet.ts.net?x=1"),
+        ("tailscale_origin", 443, "https://node.tailnet.ts.net#x"),
+        ("tailscale_origin", 443, "https://user@node.tailnet.ts.net"),
+        ("tailscale_origin", 443, "https://node.tailnet.ts.net."),
+        ("tailscale_origin", 443, "https://node.ts.net"),
+        ("tailscale_origin", 443, "https://127.0.0.1"),
+        ("tailscale_origin", 443, "https://node.example.com"),
+    ] {
+        assert_eq!(
+            validate_provider(&TunnelProvider::TailscaleFunnel {
+                public_origin: origin.into(),
+                funnel_port: port,
+            })
+            .unwrap_err()
+            .code,
+            code,
+            "{port} {origin}"
+        );
+    }
+    let first = TunnelProvider::TailscaleFunnel {
+        public_origin: "https://node.tailnet.ts.net".into(),
+        funnel_port: 443,
+    };
+    let moved = TunnelProvider::TailscaleFunnel {
+        public_origin: "https://node.tailnet.ts.net:8443".into(),
+        funnel_port: 8443,
+    };
+    assert!(same_provider_identity(&first, &moved));
+    assert!(!same_provider_identity(
+        &first,
+        &TunnelProvider::CloudflareQuick
+    ));
+    assert!(!same_provider_identity(
+        &first,
+        &named("https://mcp.example.com", "id")
+    ));
+}
+
+#[test]
+fn tailscale_profile_materializes_without_credentials_or_token_files() {
+    let (_temp, store) = fixture();
+    save_environment(&store);
+    store
+        .write_json(
+            "server/cloudflare-ingress.json",
+            &IngressConfiguration { port: 45678 },
+        )
+        .unwrap();
+    let profile = record(
+        "tailscale",
+        TunnelProvider::TailscaleFunnel {
+            public_origin: "https://node.tailnet.ts.net".into(),
+            funnel_port: 443,
+        },
+        true,
+    );
+    bind(&store, &profile, None);
+    store.write_json("tunnel.json", &[profile.clone()]).unwrap();
+    assert!(binding_token_file(&store, &profile).unwrap().is_none());
+    let paths = materialize_cloudflare_tunnel_profiles(&store).unwrap();
+    let materialized = load_cloudflare_tunnel_materialization(&paths[0]).unwrap();
+    assert!(materialized.token_file.is_none());
+    assert_eq!(materialized.local_target, "http://127.0.0.1:45678");
+    assert_eq!(materialized.provider, profile.provider);
+    let snapshot = serde_json::to_string(&tunnel_profile_snapshots(&store).unwrap()).unwrap();
+    assert!(snapshot.contains("tailscale_funnel"));
+    assert!(snapshot.contains("https://node.tailnet.ts.net"));
 }
 
 #[test]

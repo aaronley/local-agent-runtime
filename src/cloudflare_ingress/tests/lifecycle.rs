@@ -107,6 +107,43 @@ fn upsert_named_profile(
     sync_materializations(root);
 }
 
+fn upsert_tailscale_profile(
+    root: &std::path::Path,
+    origin: &str,
+    funnel_port: u16,
+    configuration_id: &str,
+    revision: u64,
+) {
+    private_file(
+        &root.join("server/tunnels/tailscale/webcodex.env"),
+        b"WEBCODEX_TUNNEL_PROFILE_ID=tailscale\nWEBCODEX_TUNNEL_PROVIDER=tailscale_funnel\n",
+    );
+    private_file(&root.join("server/tunnels/tailscale/readiness.json"), b"{}");
+    let catalog_path = root.join("tunnel.json");
+    let mut profiles: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
+    profiles.retain(|item| item["profile_id"] != "tailscale");
+    profiles.push(json!({
+        "profile_id": "tailscale",
+        "configuration_id": configuration_id,
+        "provider": {
+            "kind": "tailscale_funnel",
+            "public_origin": origin,
+            "funnel_port": funnel_port
+        },
+        "name": "Tailscale",
+        "host_mode": "embedded",
+        "autostart": false,
+        "oauth_dynamic_registration_enabled": true,
+        "revision": revision,
+        "runtime_revision": revision,
+        "installed": false,
+        "started": false
+    }));
+    private_file(&catalog_path, &serde_json::to_vec(&profiles).unwrap());
+    sync_materializations(root);
+}
+
 fn set_environment_owner(root: &std::path::Path, username: &str) {
     let env_path = root.join("environment.json");
     let mut env: Value = serde_json::from_slice(&std::fs::read(&env_path).unwrap()).unwrap();
@@ -1217,4 +1254,337 @@ async fn reusable_dcr_survives_named_restart_and_invalidates_on_quick_epoch_rota
     assert_eq!(rejected_refresh.status_code, Some(StatusCode::UNAUTHORIZED));
     let rejected_body: Value = rejected_refresh.take_json().await.unwrap();
     assert_eq!(rejected_body["error"], "invalid_client");
+}
+
+const TAILSCALE_ORIGIN_443: &str = "https://node.tailnet.ts.net";
+const TAILSCALE_ORIGIN_8443: &str = "https://node.tailnet.ts.net:8443";
+
+fn tailscale_preflight_entries(funnel_run_mode: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("version_stdout", "1.70.0\n"),
+        (
+            "status_stdout",
+            r#"{"BackendState":"Running","Self":{"Online":true,"DNSName":"node.tailnet.ts.net.","Capabilities":{"funnel":true}},"CertDomains":["node.tailnet.ts.net"]}"#,
+        ),
+        ("funnel_status_stdout", "{}"),
+        ("serve_status_stdout", "{}"),
+        ("funnel_run_mode", funnel_run_mode),
+    ]
+}
+
+#[tokio::test]
+async fn tailscale_restart_preserves_grants_while_origin_or_port_change_invalidates_them() {
+    let _env = AuthEnvGuard::auth_required();
+    let fixture = Fixture::new();
+    let control = &fixture.control;
+    let config_id = "00000000-0000-4000-8000-000000000066";
+    upsert_tailscale_profile(&control.root, TAILSCALE_ORIGIN_443, 443, config_id, 1);
+    let service = public_service(
+        control,
+        Arc::new(crate::tool_runtime::ToolRuntime::new_for_tests()),
+    );
+
+    let (gen1, entry1) = activate_profile_fixture(control, "tailscale", 1, TAILSCALE_ORIGIN_443);
+    let tokens1 = issue_public_tokens(control, &entry1, "runtime:read");
+    assert_eq!(
+        mcp_request(
+            TAILSCALE_ORIGIN_443,
+            &tokens1.access_token,
+            "tools/list",
+            json!({})
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::OK)
+    );
+
+    control
+        .stop(
+            "tailscale",
+            &control.instance_id,
+            gen1.process_generation,
+            None,
+        )
+        .unwrap();
+    let (gen2, entry2) = activate_profile_fixture(control, "tailscale", 1, TAILSCALE_ORIGIN_443);
+    assert!(gen2.process_generation > gen1.process_generation);
+    assert_eq!(entry2.auth_epoch, entry1.auth_epoch);
+    assert_eq!(
+        mcp_request(
+            TAILSCALE_ORIGIN_443,
+            &tokens1.access_token,
+            "tools/list",
+            json!({})
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::OK)
+    );
+    let mut refreshed = refresh_request(
+        TAILSCALE_ORIGIN_443,
+        &tokens1.client_id,
+        &tokens1.client_secret,
+        &tokens1.refresh_token,
+    )
+    .send(&service)
+    .await;
+    assert_eq!(refreshed.status_code, Some(StatusCode::OK));
+    let rotated: Value = refreshed.take_json().await.unwrap();
+    let access_after_restart = rotated["access_token"].as_str().unwrap().to_owned();
+    let refresh_after_restart = rotated["refresh_token"].as_str().unwrap().to_owned();
+
+    control
+        .stop(
+            "tailscale",
+            &control.instance_id,
+            gen2.process_generation,
+            None,
+        )
+        .unwrap();
+    upsert_tailscale_profile(&control.root, TAILSCALE_ORIGIN_8443, 8443, config_id, 2);
+    let (_gen3, entry3) = activate_profile_fixture(control, "tailscale", 2, TAILSCALE_ORIGIN_8443);
+    assert!(entry3.auth_epoch > entry2.auth_epoch);
+    assert_eq!(
+        mcp_request(
+            TAILSCALE_ORIGIN_8443,
+            &access_after_restart,
+            "tools/list",
+            json!({})
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(
+        refresh_request(
+            TAILSCALE_ORIGIN_8443,
+            &tokens1.client_id,
+            &tokens1.client_secret,
+            &refresh_after_restart,
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::BAD_REQUEST)
+    );
+}
+
+#[tokio::test]
+async fn tailscale_reusable_confidential_dcr_survives_restart_and_invalidates_on_port_change() {
+    let _env = AuthEnvGuard::auth_required();
+    let mut fixture = Fixture::new();
+    let mut config = (*fixture.control.config).clone();
+    config.oauth2.dcr_refresh_token_policy = crate::models::RefreshTokenPolicy::Reusable;
+    Arc::get_mut(&mut fixture.control).unwrap().config = Arc::new(config);
+    let control = &fixture.control;
+    let config_id = "00000000-0000-4000-8000-000000000077";
+    upsert_tailscale_profile(&control.root, TAILSCALE_ORIGIN_443, 443, config_id, 1);
+    let service = public_service(
+        control,
+        Arc::new(crate::tool_runtime::ToolRuntime::new_for_tests()),
+    );
+
+    let (gen1, entry1) = activate_profile_fixture(control, "tailscale", 1, TAILSCALE_ORIGIN_443);
+    let mut reg_resp = TestClient::post(&format!("{TAILSCALE_ORIGIN_443}/oauth/register"))
+        .json(&json!({
+            "redirect_uris": [CALLBACK],
+            "client_name": "Tailscale Reusable",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "client_secret_post",
+            "scope": "runtime:read"
+        }))
+        .send(&service)
+        .await;
+    assert_eq!(reg_resp.status_code, Some(StatusCode::CREATED));
+    let reg: Value = reg_resp.take_json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_owned();
+    let client_secret = reg["client_secret"].as_str().unwrap().to_owned();
+    let now = chrono::Utc::now().timestamp();
+    let refresh = generate_oauth_refresh_token();
+    let code = generate_oauth_authorization_code();
+    let access = generate_oauth_access_token();
+    let code_rec = OAuthAuthorizationCodeRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        code_hash: hash_token(&code),
+        client_id: client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: entry1.owner_user_id.clone(),
+        user_id: Some(entry1.owner_user_id.clone()),
+        redirect_uri: CALLBACK.into(),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{TAILSCALE_ORIGIN_443}/mcp")),
+        code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
+        code_challenge_method: Some("S256".into()),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 600,
+        used_at: None,
+        revoked_at: None,
+        admin_authority: false,
+    };
+    assert!(control
+        .db
+        .insert_public_ingress_oauth_authorization_code(
+            &code_rec,
+            &code_rec.code_hash,
+            &entry1.fence()
+        )
+        .unwrap());
+    let access_rec = OAuthAccessTokenRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&access),
+        client_id: client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: entry1.owner_user_id.clone(),
+        user_id: Some(entry1.owner_user_id.clone()),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{TAILSCALE_ORIGIN_443}/mcp")),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 3600,
+        revoked_at: None,
+        last_used_at: None,
+        admin_authority: false,
+    };
+    let refresh_rec = OAuthRefreshTokenRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&refresh),
+        client_id: client_id.clone(),
+        subject_kind: "managed_user".into(),
+        subject_id: entry1.owner_user_id.clone(),
+        user_id: Some(entry1.owner_user_id.clone()),
+        scopes: "runtime:read".into(),
+        resource: Some(format!("{TAILSCALE_ORIGIN_443}/mcp")),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 7200,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+        admin_authority: false,
+    };
+    assert!(control
+        .db
+        .exchange_oauth_authorization_code_for_tokens(
+            Some(&entry1.fence()),
+            &code_rec.code_hash,
+            now,
+            &access_rec,
+            Some(&refresh_rec),
+        )
+        .unwrap()
+        .is_some());
+    let mut r1 = refresh_request(TAILSCALE_ORIGIN_443, &client_id, &client_secret, &refresh)
+        .send(&service)
+        .await;
+    assert_eq!(r1.status_code, Some(StatusCode::OK));
+    let r1_json: Value = r1.take_json().await.unwrap();
+    assert_eq!(r1_json["refresh_token"], refresh);
+
+    control
+        .stop(
+            "tailscale",
+            &control.instance_id,
+            gen1.process_generation,
+            None,
+        )
+        .unwrap();
+    let (gen2, entry2) = activate_profile_fixture(control, "tailscale", 1, TAILSCALE_ORIGIN_443);
+    assert_eq!(entry2.auth_epoch, entry1.auth_epoch);
+    let mut r2 = refresh_request(TAILSCALE_ORIGIN_443, &client_id, &client_secret, &refresh)
+        .send(&service)
+        .await;
+    assert_eq!(r2.status_code, Some(StatusCode::OK));
+    let r2_json: Value = r2.take_json().await.unwrap();
+    assert_eq!(r2_json["refresh_token"], refresh);
+    assert_eq!(
+        mcp_request(
+            TAILSCALE_ORIGIN_443,
+            r2_json["access_token"].as_str().unwrap(),
+            "tools/list",
+            json!({})
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::OK)
+    );
+
+    control
+        .stop(
+            "tailscale",
+            &control.instance_id,
+            gen2.process_generation,
+            None,
+        )
+        .unwrap();
+    upsert_tailscale_profile(&control.root, TAILSCALE_ORIGIN_8443, 8443, config_id, 2);
+    let (_gen3, entry3) = activate_profile_fixture(control, "tailscale", 2, TAILSCALE_ORIGIN_8443);
+    assert!(entry3.auth_epoch > entry2.auth_epoch);
+    assert_eq!(
+        mcp_request(
+            TAILSCALE_ORIGIN_8443,
+            r2_json["access_token"].as_str().unwrap(),
+            "tools/list",
+            json!({})
+        )
+        .send(&service)
+        .await
+        .status_code,
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(
+        refresh_request(TAILSCALE_ORIGIN_8443, &client_id, &client_secret, &refresh)
+            .send(&service)
+            .await
+            .status_code,
+        Some(StatusCode::UNAUTHORIZED)
+    );
+}
+
+#[tokio::test]
+async fn tailscale_foreground_child_exit_closes_admission_with_process_exited() {
+    use crate::project_entry::tailscale_transport::test_support::{fake_tailscale, ENV_LOCK};
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let control = &fixture.control;
+    let config_id = "00000000-0000-4000-8000-000000000088";
+    upsert_tailscale_profile(&control.root, TAILSCALE_ORIGIN_443, 443, config_id, 1);
+    control
+        .registry
+        .register(RunnerRegisterRequest {
+            owner: Some("owner".to_owned()),
+            ..crate::test_support::runner_registration(
+                "runner",
+                "inst",
+                RunnerCapabilities::default(),
+            )
+        })
+        .await
+        .unwrap();
+    let (_directory, binary) = fake_tailscale(&tailscale_preflight_entries("exit_soon"));
+    std::env::set_var("WEBCODEX_TAILSCALE_BIN", &binary);
+    control.start("tailscale", 1, false, None, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        let status = control.status("tailscale").unwrap();
+        if status.lifecycle == "error"
+            && status.reason_code.as_deref() == Some("cloudflare_process_exited")
+        {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child exit was not observed: lifecycle={} reason={:?}",
+            status.lifecycle,
+            status.reason_code
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(ended.public_origin.is_none());
+    assert_eq!(control.status("tailscale").unwrap().lifecycle, "error");
+    std::env::remove_var("WEBCODEX_TAILSCALE_BIN");
 }

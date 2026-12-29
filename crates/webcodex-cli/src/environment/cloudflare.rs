@@ -14,7 +14,9 @@ pub(super) fn validate_input(input: &Input) -> Result<(), String> {
         || input.name.is_some()
         || input.autostart.is_some()
         || input.oauth_dynamic_registration_enabled.is_some()
-        || input.ingress_port.is_some())
+        || input.ingress_port.is_some()
+        || input.funnel_port.is_some()
+        || input.dcr_refresh_token_policy.is_some())
         && input.command != "configure-tunnel"
     {
         return Err("Tunnel provider configuration options apply only to configure-tunnel".into());
@@ -80,6 +82,27 @@ pub(super) fn validate_input(input: &Input) -> Result<(), String> {
     {
         return Err("Quick Tunnel profiles do not accept credentials, a Tunnel identity or a saved public origin".into());
     }
+    if input.tunnel_provider == Some(ServerTunnelProvider::TailscaleFunnel)
+        && (input.token_file.is_some()
+            || input.credentials_file.is_some()
+            || input.tunnel_id.is_some())
+    {
+        return Err(
+            "Tailscale Funnel profiles do not accept credentials or a Tunnel identity".into(),
+        );
+    }
+    if input.funnel_port.is_some()
+        && matches!(
+            input.tunnel_provider,
+            Some(
+                ServerTunnelProvider::Openai
+                    | ServerTunnelProvider::CloudflareNamed
+                    | ServerTunnelProvider::CloudflareQuick
+            )
+        )
+    {
+        return Err("--funnel-port applies only to Tailscale Funnel profiles".into());
+    }
     Ok(())
 }
 
@@ -96,6 +119,7 @@ pub(super) fn selected_provider(
         {
             Some(TunnelProvider::CloudflareNamed { .. }) => ServerTunnelProvider::CloudflareNamed,
             Some(TunnelProvider::CloudflareQuick) => ServerTunnelProvider::CloudflareQuick,
+            Some(TunnelProvider::TailscaleFunnel { .. }) => ServerTunnelProvider::TailscaleFunnel,
             _ => ServerTunnelProvider::Openai,
         }
     });
@@ -104,9 +128,14 @@ pub(super) fn selected_provider(
             || input.public_origin.is_some()
             || input.tunnel_id.is_some()
             || input.oauth_dynamic_registration_enabled.is_some()
-            || input.ingress_port.is_some())
+            || input.ingress_port.is_some()
+            || input.funnel_port.is_some()
+            || input.dcr_refresh_token_policy.is_some())
     {
-        return Err("Cloudflare options require the selected Cloudflare provider; OpenAI credentials use --credentials-file".into());
+        return Err("Public-ingress options require the selected Cloudflare or Tailscale provider; OpenAI credentials use --credentials-file".into());
+    }
+    if provider != ServerTunnelProvider::TailscaleFunnel && input.funnel_port.is_some() {
+        return Err("--funnel-port applies only to Tailscale Funnel profiles".into());
     }
     Ok(provider)
 }
@@ -139,6 +168,29 @@ fn one_value(
         return Err("Specify each Named Tunnel identity/origin only once, in options or the protected credential file".into());
     }
     flag.or(file).or(saved).map(str::to_owned).ok_or_else(|| "Named Tunnel requires --public-origin and --tunnel-id (or their protected credential-file fields)".into())
+}
+
+fn tailscale_preflight_not_ready(report: &TailscaleFunnelPreflight) -> String {
+    format!(
+        "Tailscale preflight is not ready: {}",
+        report
+            .reason_code
+            .as_deref()
+            .unwrap_or("tailscale_status_invalid")
+    )
+}
+
+fn derive_tailscale_origin(port: u16) -> Result<String, String> {
+    let report = webcodex_environment::tailscale_funnel::preflight(None);
+    if !report.ready {
+        return Err(tailscale_preflight_not_ready(&report));
+    }
+    let dns_name = report
+        .dns_name
+        .as_deref()
+        .ok_or_else(|| "Tailscale preflight did not report a DNS name".to_owned())?;
+    canonical_tailscale_origin(dns_name, port)
+        .map_err(|code| format!("Tailscale preflight could not derive an origin: {code}"))
 }
 
 pub(super) async fn configure(
@@ -187,6 +239,57 @@ pub(super) async fn configure(
         {
             TunnelProvider::CloudflareQuick
         }
+        ServerTunnelProvider::TailscaleFunnel
+            if credentials.is_none() && input.token_file.is_none() && input.tunnel_id.is_none() =>
+        {
+            let saved_tailscale = match saved.map(|profile| &profile.provider) {
+                Some(TunnelProvider::TailscaleFunnel {
+                    public_origin,
+                    funnel_port,
+                }) => Some((public_origin.as_str(), *funnel_port)),
+                _ => None,
+            };
+            let (public_origin, funnel_port) =
+                match (input.public_origin.as_deref(), input.funnel_port) {
+                    (Some(origin), Some(port)) => (origin.to_owned(), port),
+                    (Some(origin), None) => {
+                        let port = url::Url::parse(origin)
+                            .ok()
+                            .and_then(|url| url.port())
+                            .unwrap_or(443);
+                        (origin.to_owned(), port)
+                    }
+                    (None, Some(port)) => {
+                        let origin = match saved_tailscale {
+                            Some((saved_origin, saved_port)) if saved_port == port => {
+                                saved_origin.to_owned()
+                            }
+                            _ => derive_tailscale_origin(port)?,
+                        };
+                        (origin, port)
+                    }
+                    (None, None) => match saved_tailscale {
+                        Some((origin, port)) => (origin.to_owned(), port),
+                        None => {
+                            let report = webcodex_environment::tailscale_funnel::preflight(None);
+                            if !report.ready {
+                                return Err(tailscale_preflight_not_ready(&report));
+                            }
+                            let port = report.recommended_port.ok_or_else(|| {
+                                "Tailscale preflight did not recommend a funnel port".to_owned()
+                            })?;
+                            let origin = report.recommended_origin.ok_or_else(|| {
+                                "Tailscale preflight did not recommend a public origin".to_owned()
+                            })?;
+                            (origin, port)
+                        }
+                    },
+                };
+            TunnelProvider::TailscaleFunnel {
+                public_origin,
+                funnel_port,
+            }
+        }
         _ => return Err("Quick Tunnel profiles accept no saved origin or credentials".into()),
     };
     let token = if let Some(path) = &input.token_file {
@@ -197,7 +300,7 @@ pub(super) async fn configure(
     let request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: input.oauth_dynamic_registration_enabled,
-        dcr_refresh_token_policy: None,
+        dcr_refresh_token_policy: input.dcr_refresh_token_policy,
         profile_id: id,
         name: input.name.as_deref(),
         provider,
@@ -247,6 +350,12 @@ fn format_configure_summary(
         ),
         TunnelProvider::CloudflareNamed { public_origin, .. } => output.push_str(&format!(
             "\nNote: Cloudflare Named Tunnel ({public_origin}) is recommended for long-lived connections. Valid OAuth grants survive normal restarts while the origin, owner, and profile stay unchanged (expiry and revocation still apply)."
+        )),
+        TunnelProvider::TailscaleFunnel {
+            public_origin,
+            funnel_port,
+        } => output.push_str(&format!(
+            "\nNote: Tailscale Funnel ({public_origin}, port {funnel_port}) is a fixed public ingress. Valid OAuth grants survive normal restarts while the origin, owner, and profile stay unchanged; changing origin or port invalidates previous grants (expiry and revocation still apply)."
         )),
         TunnelProvider::Openai => {}
     }
@@ -540,6 +649,7 @@ fn format_safe_status(provider: Option<&TunnelProvider>, status: &SafeStatus) ->
         Some(TunnelProvider::CloudflareNamed { .. }) => {
             "Cloudflare Named Tunnel (recommended for long-lived connections)"
         }
+        Some(TunnelProvider::TailscaleFunnel { .. }) => "Tailscale Funnel (fixed HTTPS origin)",
         _ => "Cloudflare Tunnel",
     };
     let applied = status

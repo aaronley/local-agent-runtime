@@ -231,7 +231,9 @@ fn tunnel_service_spec_for_provider(
             "--provider".into(),
             match provider {
                 TunnelProvider::CloudflareNamed { .. } => "cloudflare_named",
-                _ => "cloudflare_quick",
+                TunnelProvider::CloudflareQuick => "cloudflare_quick",
+                TunnelProvider::TailscaleFunnel { .. } => "tailscale_funnel",
+                TunnelProvider::Openai => "openai",
             }
             .into(),
             "--json".into(),

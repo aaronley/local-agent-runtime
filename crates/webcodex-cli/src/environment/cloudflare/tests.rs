@@ -521,3 +521,260 @@ fn configure_summary_recommends_named_for_long_lived_and_marks_quick_short_term(
     assert!(named_summary.contains("recommended for long-lived connections"));
     assert!(named_summary.contains("https://mcp.example.com"));
 }
+
+#[test]
+fn tailscale_configure_parses_origin_port_policy_and_rejects_credentials_or_invalid_values() {
+    let parsed = input(&[
+        "configure-tunnel",
+        "tailscale-demo",
+        "--provider",
+        "tailscale_funnel",
+        "--public-origin",
+        "https://node.tailnet.ts.net:8443",
+        "--funnel-port",
+        "8443",
+        "--dcr-refresh-policy",
+        "reusable",
+        "--oauth-dcr",
+        "true",
+        "--host",
+        "embedded",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed.tunnel_provider,
+        Some(ServerTunnelProvider::TailscaleFunnel)
+    );
+    assert_eq!(
+        parsed.public_origin.as_deref(),
+        Some("https://node.tailnet.ts.net:8443")
+    );
+    assert_eq!(parsed.funnel_port, Some(8443));
+    assert_eq!(
+        parsed.dcr_refresh_token_policy,
+        Some(webcodex_environment::RefreshTokenPolicy::Reusable)
+    );
+    assert_eq!(parsed.oauth_dynamic_registration_enabled, Some(true));
+
+    let quick_policy = input(&[
+        "configure-tunnel",
+        "--provider",
+        "cloudflare_quick",
+        "--dcr-refresh-policy",
+        "rotating",
+    ])
+    .unwrap();
+    assert_eq!(
+        quick_policy.dcr_refresh_token_policy,
+        Some(webcodex_environment::RefreshTokenPolicy::Rotating)
+    );
+
+    for args in [
+        vec![
+            "configure-tunnel",
+            "--provider",
+            "tailscale_funnel",
+            "--funnel-port",
+            "9999",
+        ],
+        vec![
+            "configure-tunnel",
+            "--provider",
+            "tailscale_funnel",
+            "--tunnel-id",
+            "forbidden",
+        ],
+        vec![
+            "configure-tunnel",
+            "--provider",
+            "tailscale_funnel",
+            "--token-file",
+            "private-token",
+        ],
+        vec![
+            "configure-tunnel",
+            "--provider",
+            "tailscale_funnel",
+            "--credentials-file",
+            "private.json",
+        ],
+        vec![
+            "configure-tunnel",
+            "--provider",
+            "cloudflare_quick",
+            "--funnel-port",
+            "443",
+        ],
+        vec!["configure-tunnel", "--dcr-refresh-policy", "remember"],
+        vec!["status", "--dcr-refresh-policy", "reusable"],
+        vec!["status", "--funnel-port", "443"],
+    ] {
+        assert!(input(&args).is_err(), "{args:?}");
+    }
+}
+
+fn private_fixture_file(path: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for parent in path.ancestors().skip(1).take_while(|path| {
+            path.starts_with(std::env::temp_dir()) && *path != std::env::temp_dir()
+        }) {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn fake_tailscale_ready_443() -> (tempfile::TempDir, PathBuf) {
+    const SOURCE: &str = r##"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().map(String::as_str);
+    if first == Some("version") {
+        print!("1.70.0\n");
+    } else if first == Some("status") {
+        print!("{}", r#"{"BackendState":"Running","Self":{"Online":true,"DNSName":"node.tailnet.ts.net.","Capabilities":{"funnel":true}},"CertDomains":["node.tailnet.ts.net"]}"#);
+    } else {
+        print!("{{}}");
+    }
+}
+"##;
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("tailscale-fixture.rs");
+    let binary = directory
+        .path()
+        .join(format!("tailscale-fake{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&source, SOURCE).unwrap();
+    let status =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("--edition=2021")
+            .arg("-O")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status()
+            .unwrap();
+    assert!(status.success());
+    (directory, binary)
+}
+
+#[tokio::test]
+async fn tailscale_preflight_projection_and_configure_tunnel_persist_reusable_dcr_policy() {
+    let (fake_dir, binary) = fake_tailscale_ready_443();
+    let _ = fake_dir;
+    let previous = std::env::var_os("WEBCODEX_TAILSCALE_BIN");
+    std::env::set_var("WEBCODEX_TAILSCALE_BIN", &binary);
+
+    let projected = super::super::run(&["tailscale-preflight".to_owned(), "--json".to_owned()])
+        .await
+        .unwrap();
+    let preflight: Value = serde_json::from_str(&projected).unwrap();
+    assert_eq!(preflight["installed"], true);
+    assert_eq!(preflight["running"], true);
+    assert_eq!(preflight["online"], true);
+    assert_eq!(preflight["ready"], true);
+    assert_eq!(preflight["dns_name"], "node.tailnet.ts.net");
+    assert_eq!(preflight["https_cert_ready"], true);
+    assert_eq!(preflight["funnel_capability"], true);
+    assert_eq!(preflight["recommended_port"], 443);
+    assert_eq!(
+        preflight["recommended_origin"],
+        "https://node.tailnet.ts.net"
+    );
+    assert_eq!(preflight["occupied_ports"], json!([]));
+    assert_eq!(preflight["allowed_ports"], json!([443, 8443, 10000]));
+
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let physical = directory.path().canonicalize().unwrap();
+    #[cfg(not(unix))]
+    let physical = directory.path().to_path_buf();
+    let root = physical.join("environment");
+    let store = EnvironmentStore::open(root.clone()).unwrap();
+    let environment = json!({
+        "schema_version": 1,
+        "environment_id": "fixture",
+        "username": "authenticated-owner",
+        "runner_client_id": "runner",
+        "projects": [],
+        "configured": true,
+        "request": {
+            "service_scope": "system",
+            "mode": {"kind": "create", "listen": "127.0.0.1:8888"},
+            "server_url": "http://127.0.0.1:8888",
+            "project": null,
+            "runner": false,
+            "runner_display_name": null,
+            "account": {"name": "owner", "identity": "1000", "home": physical},
+            "binaries": {
+                "cli": physical.join("webcodex"),
+                "server": physical.join("webcodex-server"),
+                "runner": physical.join("webcodex-runner")
+            }
+        }
+    });
+    store
+        .save_environment(&serde_json::from_value(environment).unwrap())
+        .unwrap();
+    private_fixture_file(
+        &root.join("server/webcodex.env"),
+        b"WEBCODEX_ADDR=127.0.0.1:8888\nWEBCODEX_TOKEN=private-bootstrap\n",
+    );
+    private_fixture_file(
+        &root.join("server/cloudflare-ingress.json"),
+        br#"{"port":8889}"#,
+    );
+
+    let input = input(&[
+        "configure-tunnel",
+        "tailscale_demo",
+        "--provider",
+        "tailscale_funnel",
+        "--dcr-refresh-policy",
+        "reusable",
+        "--oauth-dcr",
+        "true",
+        "--host",
+        "embedded",
+        "--json",
+    ])
+    .unwrap();
+    let backend = NativeEnvironment::new().unwrap();
+    let output = configure(&store, &backend, &input).await.unwrap();
+    let configured: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        configured["profile"]["provider"]["kind"],
+        "tailscale_funnel"
+    );
+    assert_eq!(
+        configured["profile"]["provider"]["public_origin"],
+        "https://node.tailnet.ts.net"
+    );
+    assert_eq!(configured["profile"]["provider"]["funnel_port"], 443);
+    assert_eq!(
+        configured["profile"]["dcr_refresh_token_policy"],
+        "reusable"
+    );
+    assert_eq!(
+        configured["profile"]["oauth_dynamic_registration_enabled"],
+        true
+    );
+
+    let binding =
+        std::fs::read_to_string(root.join("server/tunnels/tailscale_demo/webcodex.env")).unwrap();
+    assert!(binding.contains("WEBCODEX_TUNNEL_PROVIDER=tailscale_funnel"));
+    assert!(!binding.contains("CLOUDFLARE_TUNNEL_TOKEN_REF"));
+    assert!(!binding.contains("TOKEN"));
+
+    match previous {
+        Some(value) => std::env::set_var("WEBCODEX_TAILSCALE_BIN", value),
+        None => std::env::remove_var("WEBCODEX_TAILSCALE_BIN"),
+    }
+}

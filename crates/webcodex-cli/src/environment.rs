@@ -7,7 +7,7 @@ mod cloudflare;
 mod commands;
 mod update;
 
-const USAGE: &str = "webcodex environment <COMMAND>\n\nconfigure [--create | --join URL] [--runner] [--runner-name NAME] [--project PATH | --no-project]\n          [--scope user|system]\n          [--code-stdin | --token-file PATH] [--new-pairing-code]\nresume    [--code-stdin] [--new-pairing-code] [--token-file PATH]\ninvite\nadd-project PATH [--code-stdin] [--new-pairing-code]\nremove-project PROJECT_ID\nstatus|doctor\npaths|backup-manifest (read-only metadata; no files or restore)\nstart|stop|restart <server|runner|tunnel> [--profile PROFILE]\nrepair-credential runner\nrepair-user-credential [--token-file PATH]\nuninstall-service <server|runner|tunnel> [--profile PROFILE]\nconfigure-tunnel [PROFILE] [--provider openai|cloudflare_named|cloudflare_quick]\n                 [--host embedded|standalone] [--name NAME] [--autostart true|false]\n                 [--expected-revision N] [--credentials-file PATH | --token-file PATH]\n                 [--public-origin HTTPS_ORIGIN --tunnel-id ID] [--ingress-port PORT] [--oauth-dcr true|false]\nprepare-cloudflared --json (prepare and verify the component for the current user)\ncloudflare-status|cloudflare-start|cloudflare-stop PROFILE\ncloudflare-oauth PROFILE --redirect-uri URL [--scopes JSON_ARRAY] [--replace]\ntunnel-status [PROFILE]\ntunnel-diagnose PROFILE --environment-dir PATH (read-only, including catalog-only configurations)\nrecover-tunnel PROFILE --environment-dir PATH [--apply --accept-uncertain-effects\n               --expected-environment-id ID --expected-revision N --expected-run-id ID]\ntunnel-host PROFILE --host embedded|standalone\nremove-tunnel [PROFILE] [--expected-revision N]\nupdate status|check|download|apply|resume|rollback (use update --help)\nupgrade-preflight|upgrade-prepare --candidate-dir PATH [--development-build]\nupgrade-finish|upgrade-rollback\ninstaller-authorize --upgrade-receipt PATH --candidate-dir PATH\ninstaller-apply --upgrade-receipt PATH --candidate-dir PATH --installer-file PATH --installer-target TARGET (OS authorization required)\ninstaller-verify --candidate-dir PATH [--installer-target TARGET]\ninstaller-verify-same --candidate-dir PATH --expected-runtime-dir PATH [--installer-target TARGET]\ninstaller-classify --expected-runtime-dir PATH (Windows)\npackage-upgrade-preflight|package-upgrade-prepare|package-upgrade-verify --candidate-dir PATH --expected-runtime-dir PATH (Windows)\npackage-upgrade-finish|package-upgrade-rollback --expected-runtime-dir PATH (Windows)\ninstaller-finish|installer-cancel\n\nPublic environment commands accept --json and --environment-dir PATH.\nInstaller finalization uses only the fixed owner authorization.\nAdvanced: --bin-dir PATH (configure only).\n--runner enables local work without requiring an initial project.\nNew environments default to user services; saved environments retain their manager.\nUser scope: Linux systemd user manager (linger-dependent), macOS login LaunchAgent, Windows signed-in user task.\nSystem scope: boot services with explicit OS authorization; no automatic fallback.\nSame-machine creation issues separate local credentials automatically, without pairing input.\nViewer-only uses a user credential; pairing codes are only for Runner machines.\nOpenAI credentials use hidden input or protected JSON with tunnel_id and api_key.\nNamed Cloudflare uses protected JSON with tunnel_id, public_origin and token, or --token-file plus identity/origin options. Quick Tunnel takes no credentials or saved origin.\nNew Cloudflare profiles default to embedded Server ownership; OpenAI retains its standalone default.\nExisting Cloudflare edits require --expected-revision. Separate Cloudflare services must be selected for startup before installation; stop and uninstall before deselecting them.\nCloudflare OAuth configuration returns a newly issued client secret once; repeat configuration retains the existing secret. Use --replace explicitly to recover a lost secret or change the callback; replacement revokes the previous client authorization.\nRuntime Join: configure --join URL --runner --no-project (hidden terminal pairing input, or --code-stdin).\nJoining starts only this machine’s Runner; it never creates or starts the central Server.\n";
+const USAGE: &str = "webcodex environment <COMMAND>\n\nconfigure [--create | --join URL] [--runner] [--runner-name NAME] [--project PATH | --no-project]\n          [--scope user|system]\n          [--code-stdin | --token-file PATH] [--new-pairing-code]\nresume    [--code-stdin] [--new-pairing-code] [--token-file PATH]\ninvite\nadd-project PATH [--code-stdin] [--new-pairing-code]\nremove-project PROJECT_ID\nstatus|doctor\npaths|backup-manifest (read-only metadata; no files or restore)\nstart|stop|restart <server|runner|tunnel> [--profile PROFILE]\nrepair-credential runner\nrepair-user-credential [--token-file PATH]\nuninstall-service <server|runner|tunnel> [--profile PROFILE]\nconfigure-tunnel [PROFILE] [--provider openai|cloudflare_named|cloudflare_quick|tailscale_funnel]\n                 [--host embedded|standalone] [--name NAME] [--autostart true|false]\n                 [--expected-revision N] [--credentials-file PATH | --token-file PATH]\n                 [--public-origin HTTPS_ORIGIN --tunnel-id ID] [--ingress-port PORT] [--oauth-dcr true|false]\n                 [--funnel-port 443|8443|10000] [--dcr-refresh-policy rotating|reusable]\ntailscale-preflight [--json] (read-only Tailscale Funnel readiness check)\nprepare-cloudflared --json (prepare and verify the component for the current user)\ncloudflare-status|cloudflare-start|cloudflare-stop PROFILE\ncloudflare-oauth PROFILE --redirect-uri URL [--scopes JSON_ARRAY] [--replace]\ntunnel-status [PROFILE]\ntunnel-diagnose PROFILE --environment-dir PATH (read-only, including catalog-only configurations)\nrecover-tunnel PROFILE --environment-dir PATH [--apply --accept-uncertain-effects\n               --expected-environment-id ID --expected-revision N --expected-run-id ID]\ntunnel-host PROFILE --host embedded|standalone\nremove-tunnel [PROFILE] [--expected-revision N]\nupdate status|check|download|apply|resume|rollback (use update --help)\nupgrade-preflight|upgrade-prepare --candidate-dir PATH [--development-build]\nupgrade-finish|upgrade-rollback\ninstaller-authorize --upgrade-receipt PATH --candidate-dir PATH\ninstaller-apply --upgrade-receipt PATH --candidate-dir PATH --installer-file PATH --installer-target TARGET (OS authorization required)\ninstaller-verify --candidate-dir PATH [--installer-target TARGET]\ninstaller-verify-same --candidate-dir PATH --expected-runtime-dir PATH [--installer-target TARGET]\ninstaller-classify --expected-runtime-dir PATH (Windows)\npackage-upgrade-preflight|package-upgrade-prepare|package-upgrade-verify --candidate-dir PATH --expected-runtime-dir PATH (Windows)\npackage-upgrade-finish|package-upgrade-rollback --expected-runtime-dir PATH (Windows)\ninstaller-finish|installer-cancel\n\nPublic environment commands accept --json and --environment-dir PATH.\nInstaller finalization uses only the fixed owner authorization.\nAdvanced: --bin-dir PATH (configure only).\n--runner enables local work without requiring an initial project.\nNew environments default to user services; saved environments retain their manager.\nUser scope: Linux systemd user manager (linger-dependent), macOS login LaunchAgent, Windows signed-in user task.\nSystem scope: boot services with explicit OS authorization; no automatic fallback.\nSame-machine creation issues separate local credentials automatically, without pairing input.\nViewer-only uses a user credential; pairing codes are only for Runner machines.\nOpenAI credentials use hidden input or protected JSON with tunnel_id and api_key.\nNamed Cloudflare uses protected JSON with tunnel_id, public_origin and token, or --token-file plus identity/origin options. Quick Tunnel takes no credentials or saved origin.\nTailscale Funnel takes no credentials; omit --public-origin to derive the recommended origin from read-only preflight. --funnel-port accepts 443, 8443 or 10000. --dcr-refresh-policy applies to any public-ingress provider.\nNew Cloudflare and Tailscale profiles default to embedded Server ownership; OpenAI retains its standalone default.\nExisting Cloudflare edits require --expected-revision. Separate Cloudflare services must be selected for startup before installation; stop and uninstall before deselecting them.\nCloudflare OAuth configuration returns a newly issued client secret once; repeat configuration retains the existing secret. Use --replace explicitly to recover a lost secret or change the callback; replacement revokes the previous client authorization.\nRuntime Join: configure --join URL --runner --no-project (hidden terminal pairing input, or --code-stdin).\nJoining starts only this machine’s Runner; it never creates or starts the central Server.\n";
 #[derive(Default)]
 struct Input {
     command: String,
@@ -42,6 +42,8 @@ struct Input {
     expected_run_id: Option<String>,
     expected_environment_id: Option<String>,
     ingress_port: Option<u16>,
+    funnel_port: Option<u16>,
+    dcr_refresh_token_policy: Option<RefreshTokenPolicy>,
     oauth_dynamic_registration_enabled: Option<bool>,
     redirect_uri: Option<String>,
     scopes: Option<Vec<String>>,
@@ -124,6 +126,22 @@ fn parse(args: &[String]) -> Result<Input, String> {
                         .parse()
                         .map_err(|_| "--ingress-port must be a nonzero port number")?,
                 )
+            }
+            "--funnel-port" => {
+                let port = value(&mut iter)?
+                    .parse::<u16>()
+                    .map_err(|_| "--funnel-port must be one of 443, 8443 or 10000")?;
+                if !webcodex_environment::TAILSCALE_FUNNEL_PORTS.contains(&port) {
+                    return Err("--funnel-port must be one of 443, 8443 or 10000".into());
+                }
+                input.funnel_port = Some(port);
+            }
+            "--dcr-refresh-policy" => {
+                input.dcr_refresh_token_policy = Some(match value(&mut iter)?.as_str() {
+                    "rotating" => RefreshTokenPolicy::Rotating,
+                    "reusable" => RefreshTokenPolicy::Reusable,
+                    _ => return Err("--dcr-refresh-policy must be rotating or reusable".into()),
+                })
             }
             "--redirect-uri" => input.redirect_uri = Some(value(&mut iter)?),
             "--replace" => input.replace = true,
@@ -320,6 +338,45 @@ pub(crate) async fn run(args: &[String]) -> Result<String, String> {
 }
 
 async fn run_inner(args: &[String]) -> Result<String, String> {
+    if args.first().map(String::as_str) == Some("tailscale-preflight") {
+        let mut json = false;
+        let mut iter = args.iter().skip(1);
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--json" => json = true,
+                "--environment-dir" => {
+                    iter.next().ok_or("Missing option value")?;
+                }
+                _ => {
+                    return Err(
+                        "tailscale-preflight accepts only --json and --environment-dir".into(),
+                    )
+                }
+            }
+        }
+        let report = webcodex_environment::tailscale_funnel::preflight(None);
+        if json {
+            return serde_json::to_string_pretty(&report)
+                .map_err(|_| "Could not encode Tailscale preflight".into());
+        }
+        return Ok(format!(
+            "Tailscale Funnel: installed={} version={} running={} online={} dns_name={} https_cert_ready={} funnel_capability={} allowed_ports={:?} occupied_ports={:?} available_ports={:?} recommended_port={:?} recommended_origin={:?} ready={} reason_code={:?}",
+            report.installed,
+            report.version.as_deref().unwrap_or("unknown"),
+            report.running,
+            report.online,
+            report.dns_name.as_deref().unwrap_or("unknown"),
+            report.https_cert_ready,
+            report.funnel_capability,
+            report.allowed_ports,
+            report.occupied_ports,
+            report.available_ports,
+            report.recommended_port,
+            report.recommended_origin,
+            report.ready,
+            report.reason_code,
+        ));
+    }
     if args == ["prepare-cloudflared", "--json"] {
         webcodex::prepare_user_cloudflare_component()
             .await

@@ -204,6 +204,7 @@ enum ServerTunnelProvider {
     Openai,
     CloudflareNamed,
     CloudflareQuick,
+    TailscaleFunnel,
 }
 impl ServerTunnelProvider {
     fn parse(value: &str) -> Result<Self, String> {
@@ -211,7 +212,11 @@ impl ServerTunnelProvider {
             "openai" => Ok(Self::Openai),
             "cloudflare_named" => Ok(Self::CloudflareNamed),
             "cloudflare_quick" => Ok(Self::CloudflareQuick),
-            _ => Err("--provider must be openai, cloudflare_named or cloudflare_quick".into()),
+            "tailscale_funnel" => Ok(Self::TailscaleFunnel),
+            _ => Err(
+                "--provider must be openai, cloudflare_named, cloudflare_quick or tailscale_funnel"
+                    .into(),
+            ),
         }
     }
     fn matches(self, provider: &webcodex_environment::TunnelProvider) -> bool {
@@ -225,6 +230,10 @@ impl ServerTunnelProvider {
                 | (
                     Self::CloudflareQuick,
                     webcodex_environment::TunnelProvider::CloudflareQuick
+                )
+                | (
+                    Self::TailscaleFunnel,
+                    webcodex_environment::TunnelProvider::TailscaleFunnel { .. }
                 )
         )
     }
@@ -1893,8 +1902,15 @@ fn parse_server_tunnel(args: &[String]) -> Result<ServerTunnelOptions, String> {
         ServerTunnelProvider::Openai if runtime_binding.is_none() && env_file.is_some() => {}
         ServerTunnelProvider::CloudflareNamed | ServerTunnelProvider::CloudflareQuick
             if env_file.is_none() && runtime_binding.is_some() => {}
+        ServerTunnelProvider::TailscaleFunnel
+            if env_file.is_none() && runtime_binding.is_some() => {}
         ServerTunnelProvider::Openai => return Err("OpenAI requires only --env-file PATH".into()),
-        _ => return Err("Cloudflare requires only --runtime-binding PATH".into()),
+        ServerTunnelProvider::TailscaleFunnel => {
+            return Err("Tailscale Funnel requires only --runtime-binding PATH".into())
+        }
+        ServerTunnelProvider::CloudflareNamed | ServerTunnelProvider::CloudflareQuick => {
+            return Err("Cloudflare requires only --runtime-binding PATH".into())
+        }
     }
     Ok(ServerTunnelOptions {
         provider,

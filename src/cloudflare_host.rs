@@ -1,5 +1,6 @@
 //! Standalone transport owner. Admission and grants remain in the Server.
 use crate::project_entry::cloudflare_transport::{prepare_cloudflared, CloudflareTransport};
+use crate::project_entry::tailscale_transport::{PublicIngressTransport, TailscaleFunnelTransport};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -85,14 +86,13 @@ pub async fn run_cloudflare_tunnel_with_stop(
         return Err("cloudflare_control_binding_mismatch".into());
     }
     let lifecycle = async {
-        let binary = prepare_cloudflared()
-            .await
-            .map_err(|error| error.code.to_owned())?;
         let deadline = Instant::now() + Duration::from_secs(60);
         let (origin, mut transport) = match &profile.provider {
-            TunnelProvider::CloudflareNamed { public_origin, .. } => (
-                public_origin.clone(),
-                CloudflareTransport::start_named(
+            TunnelProvider::CloudflareNamed { public_origin, .. } => {
+                let binary = prepare_cloudflared()
+                    .await
+                    .map_err(|error| error.code.to_owned())?;
+                let transport = CloudflareTransport::start_named(
                     &binary,
                     public_origin,
                     profile
@@ -102,20 +102,52 @@ pub async fn run_cloudflare_tunnel_with_stop(
                     deadline,
                 )
                 .await
-                .map_err(|_| "cloudflare_start_failed".to_owned())?,
-            ),
-            TunnelProvider::CloudflareQuick => {
-                CloudflareTransport::start_quick(&binary, &profile.local_target, deadline)
-                    .await
-                    .map_err(|error| {
-                        if error.code == "cloudflare_quick_rate_limited" {
-                            error.code.to_owned()
-                        } else {
-                            "cloudflare_start_failed".to_owned()
-                        }
-                    })?
+                .map_err(|_| "cloudflare_start_failed".to_owned())?;
+                (
+                    public_origin.clone(),
+                    PublicIngressTransport::Cloudflare(transport),
+                )
             }
-            _ => return Err("cloudflare_provider_invalid".to_owned()),
+            TunnelProvider::CloudflareQuick => {
+                let binary = prepare_cloudflared()
+                    .await
+                    .map_err(|error| error.code.to_owned())?;
+                let (origin, transport) =
+                    CloudflareTransport::start_quick(&binary, &profile.local_target, deadline)
+                        .await
+                        .map_err(|error| {
+                            if error.code == "cloudflare_quick_rate_limited" {
+                                error.code.to_owned()
+                            } else {
+                                "cloudflare_start_failed".to_owned()
+                            }
+                        })?;
+                (origin, PublicIngressTransport::Cloudflare(transport))
+            }
+            TunnelProvider::TailscaleFunnel {
+                public_origin,
+                funnel_port,
+            } => {
+                let transport = TailscaleFunnelTransport::start(
+                    public_origin,
+                    *funnel_port,
+                    &profile.local_target,
+                    deadline,
+                )
+                .await
+                .map_err(|error| {
+                    if error.code == "tunnel_unavailable" {
+                        "cloudflare_start_failed".to_owned()
+                    } else {
+                        error.code.to_owned()
+                    }
+                })?;
+                (
+                    public_origin.clone(),
+                    PublicIngressTransport::Tailscale(transport),
+                )
+            }
+            TunnelProvider::Openai => return Err("cloudflare_provider_invalid".to_owned()),
         };
         control_request(
             &client,

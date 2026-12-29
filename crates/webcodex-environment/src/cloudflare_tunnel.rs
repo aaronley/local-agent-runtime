@@ -17,6 +17,10 @@ pub enum TunnelProvider {
         tunnel_id: String,
     },
     CloudflareQuick,
+    TailscaleFunnel {
+        public_origin: String,
+        funnel_port: u16,
+    },
 }
 
 /// The Environment and profile incarnation displayed to an interactive editor.
@@ -349,40 +353,83 @@ pub(crate) fn complete_cloudflare_profile_cleanup(
 }
 
 pub(crate) fn validate_provider(provider: &TunnelProvider) -> SetupResultValue<()> {
-    if let TunnelProvider::CloudflareNamed {
-        public_origin,
-        tunnel_id,
-    } = provider
-    {
-        let parsed = url::Url::parse(public_origin)
-            .map_err(|_| invalid("cloudflare_origin", "A fixed HTTPS origin is required"))?;
-        if public_origin.len() > 2048
-            || parsed.scheme() != "https"
-            || parsed.host_str().is_none()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || parsed.path() != "/"
-            || parsed.origin().ascii_serialization() != *public_origin
-            || public_origin.chars().any(char::is_control)
-        {
-            return Err(invalid(
-                "cloudflare_origin",
-                "A canonical HTTPS origin without credentials, path, query, fragment or trailing slash is required",
-            ));
+    match provider {
+        TunnelProvider::CloudflareNamed {
+            public_origin,
+            tunnel_id,
+        } => {
+            let parsed = url::Url::parse(public_origin)
+                .map_err(|_| invalid("cloudflare_origin", "A fixed HTTPS origin is required"))?;
+            if public_origin.len() > 2048
+                || parsed.scheme() != "https"
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || parsed.path() != "/"
+                || parsed.origin().ascii_serialization() != *public_origin
+                || public_origin.chars().any(char::is_control)
+            {
+                return Err(invalid(
+                    "cloudflare_origin",
+                    "A canonical HTTPS origin without credentials, path, query, fragment or trailing slash is required",
+                ));
+            }
+            if tunnel_id.is_empty()
+                || tunnel_id.len() > 256
+                || !tunnel_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err(invalid(
+                    "cloudflare_identity",
+                    "Cloudflare Tunnel identity is invalid",
+                ));
+            }
         }
-        if tunnel_id.is_empty()
-            || tunnel_id.len() > 256
-            || !tunnel_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(invalid(
-                "cloudflare_identity",
-                "Cloudflare Tunnel identity is invalid",
-            ));
+        TunnelProvider::TailscaleFunnel {
+            public_origin,
+            funnel_port,
+        } => {
+            if !crate::tailscale_funnel::TAILSCALE_FUNNEL_PORTS.contains(funnel_port) {
+                return Err(invalid(
+                    "tailscale_funnel_port",
+                    "Tailscale Funnel port must be 443, 8443 or 10000",
+                ));
+            }
+            let parsed = url::Url::parse(public_origin)
+                .map_err(|_| invalid("tailscale_origin", "A fixed HTTPS origin is required"))?;
+            let host = parsed.host_str().unwrap_or_default();
+            let labels = host.split('.').collect::<Vec<_>>();
+            let host_is_domain = matches!(parsed.host(), Some(url::Host::Domain(_)));
+            if public_origin.len() > 2048
+                || parsed.scheme() != "https"
+                || !host_is_domain
+                || !host.ends_with(".ts.net")
+                || labels.len() < 4
+                || labels.iter().any(|label| label.is_empty())
+                || parsed.username() != ""
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || parsed.path() != "/"
+                || parsed.origin().ascii_serialization() != *public_origin
+                || public_origin.chars().any(char::is_control)
+                || parsed.port()
+                    != if *funnel_port == 443 {
+                        None
+                    } else {
+                        Some(*funnel_port)
+                    }
+            {
+                return Err(invalid(
+                    "tailscale_origin",
+                    "Tailscale Funnel requires its canonical HTTPS ts.net origin for the selected funnel port",
+                ));
+            }
         }
+        TunnelProvider::CloudflareQuick | TunnelProvider::Openai => {}
     }
     Ok(())
 }
@@ -398,6 +445,7 @@ fn same_provider_identity(left: &TunnelProvider, right: &TunnelProvider) -> bool
             },
         ) => left == right,
         (TunnelProvider::CloudflareQuick, TunnelProvider::CloudflareQuick) => true,
+        (TunnelProvider::TailscaleFunnel { .. }, TunnelProvider::TailscaleFunnel { .. }) => true,
         _ => false,
     }
 }
@@ -528,6 +576,11 @@ fn binding_token_file(
         }
         TunnelProvider::CloudflareQuick
             if provider.as_deref() == Some("cloudflare_quick") && token_ref.is_none() =>
+        {
+            Ok(None)
+        }
+        TunnelProvider::TailscaleFunnel { .. }
+            if provider.as_deref() == Some("tailscale_funnel") && token_ref.is_none() =>
         {
             Ok(None)
         }
@@ -861,7 +914,8 @@ pub fn load_cloudflare_tunnel_materialization(
             validate_token(&token)?;
             Some(path)
         }
-        (TunnelProvider::CloudflareQuick, None) => None,
+        (TunnelProvider::CloudflareQuick, None)
+        | (TunnelProvider::TailscaleFunnel { .. }, None) => None,
         _ => {
             return Err(invalid(
                 "tunnel_profile_configuration",
@@ -1239,7 +1293,11 @@ impl NativeEnvironment {
         if !named && request.token.is_some() {
             return Err(invalid(
                 "cloudflare_token",
-                "Quick Tunnel profiles do not accept credentials",
+                if matches!(request.provider, TunnelProvider::CloudflareQuick) {
+                    "Quick Tunnel profiles do not accept credentials"
+                } else {
+                    "Tailscale Funnel profiles do not accept credentials"
+                },
             ));
         }
         if named && request.token.is_none() && previous_token_file.is_none() {
@@ -1339,10 +1397,11 @@ impl NativeEnvironment {
         } else {
             previous_token_file
         };
-        let provider = if named {
-            "cloudflare_named"
-        } else {
-            "cloudflare_quick"
+        let provider = match request.provider {
+            TunnelProvider::CloudflareNamed { .. } => "cloudflare_named",
+            TunnelProvider::CloudflareQuick => "cloudflare_quick",
+            TunnelProvider::TailscaleFunnel { .. } => "tailscale_funnel",
+            TunnelProvider::Openai => "openai",
         };
         let token_line = token_file
             .as_ref()

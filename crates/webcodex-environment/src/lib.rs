@@ -20,6 +20,11 @@ pub use cloudflare_tunnel::{
     CloudflareProfileTarget, CloudflareTunnelProfileRequest, CloudflareTunnelRuntimeProfile,
     TunnelProvider,
 };
+pub mod tailscale_funnel;
+pub use tailscale_funnel::{
+    canonical_tailscale_origin, preflight as tailscale_funnel_preflight, resolve_tailscale_binary,
+    TailscaleFunnelPreflight, TAILSCALE_FUNNEL_PORTS,
+};
 mod embedded_tunnel;
 mod engine;
 pub use embedded_tunnel::{embedded_tunnel_profiles, EmbeddedTunnelProfile};

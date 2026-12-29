@@ -70,6 +70,10 @@ pub(super) fn validate_options(input: &Input, options: &BTreeSet<&str>) -> Resul
             &["--environment-dir", "--json"],
             "paths and backup-manifest accept only --environment-dir and --json",
         ),
+        "tailscale-preflight" => (
+            &["--environment-dir", "--json"],
+            "tailscale-preflight accepts only --environment-dir and --json",
+        ),
         "start" | "stop" | "restart" | "repair-credential" | "uninstall-service" => (
             &["--environment-dir", "--json", "--profile", "--expected-revision"],
             "Service control accepts only a component, --profile, --expected-revision, --environment-dir and --json",

@@ -40,6 +40,35 @@ fn server_tunnel_parser_is_machine_owned_and_openai_only() {
 }
 
 #[test]
+fn server_tunnel_accepts_tailscale_funnel_runtime_binding_only() {
+    let parsed = parse_server_tunnel(&args(&[
+        "--provider",
+        "tailscale_funnel",
+        "--runtime-binding",
+        "runtime.json",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(parsed.provider, ServerTunnelProvider::TailscaleFunnel);
+    assert_eq!(parsed.runtime_binding, Some(PathBuf::from("runtime.json")));
+    assert!(parse_server_tunnel(&args(&[
+        "--provider",
+        "tailscale_funnel",
+        "--env-file",
+        "local.env",
+        "--json",
+    ]))
+    .is_err());
+    assert!(parse_server_tunnel(&args(&[
+        "--provider",
+        "tailscale_funnel",
+        "--runtime-binding",
+        "runtime.json",
+    ]))
+    .is_err());
+}
+
+#[test]
 fn regular_tunnel_bootstrap_token_follows_server_env_precedence() {
     let _guard = env_test_guard();
     let tmp = tempfile::tempdir().unwrap();
