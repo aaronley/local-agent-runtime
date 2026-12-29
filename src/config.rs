@@ -635,6 +635,14 @@ impl OAuth2Config {
         }
     }
 
+    /// Compute the effective DCR refresh-token policy for a registration.
+    ///
+    /// Security invariant (`R1-P2-3`): public (`token_endpoint_auth_method=none`) clients
+    /// always fail closed to `Rotating`.
+    /// Backward-compatibility invariant: a Server-level `WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY=reusable`
+    /// opt-in remains effective for existing confidential deployments whose migrated profiles
+    /// default to `Rotating`; leaving the Server env var unset/default (`rotating`) allows each
+    /// public ingress profile to opt into `Reusable` independently.
     pub(crate) fn effective_dcr_refresh_token_policy(
         &self,
         ingress: Option<&webcodex_store::PublicIngressEntry>,

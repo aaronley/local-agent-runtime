@@ -226,12 +226,12 @@ describe("Tailscale Funnel Gemini connection UX", () => {
 
   it("classifies Tailscale Funnel preflight failures with safe actionable errors", () => {
     const diagnostics = extractSafeErrorDiagnostics({ code: "tailscale_not_installed", message: "not installed", next_action: "Install Tailscale" });
-    expect(diagnostics).toMatchObject({ component: "tunnel", recoveryKind: "user_action", safeAction: "check_connection", retryAllowed: true });
+    expect(diagnostics).toMatchObject({ component: "tunnel", recoveryKind: "user_action", safeAction: "check_connection", retryAllowed: false });
     expect(extractSafeErrorDiagnostics({ code: "tailscale_permission_denied", message: "denied", next_action: "Allow CLI" }))
-      .toMatchObject({ component: "tunnel", recoveryKind: "manual_check", safeAction: "check_connection", retryAllowed: false });
+      .toMatchObject({ component: "tunnel", recoveryKind: "manual_check", safeAction: "open_diagnostics", retryAllowed: false });
     const resolved = resolveDesktopError({
       code: "tailscale_https_disabled", message: "HTTPS disabled", next_action: "Enable HTTPS",
-      diagnostic: { component: "tunnel", stage: "tailscale_preflight", reason_code: "tailscale_https_disabled", recovery_kind: "user_action", safe_action: "check_connection", retry_allowed: true },
+      diagnostic: { component: "tunnel", stage: "tailscale_preflight", reason_code: "tailscale_https_disabled", recovery_kind: "user_action", safe_action: "check_connection", retry_allowed: false },
     }, key => key);
     expect(resolved.title).toBe("error.tailscaleTitle");
     expect(resolved.action).toBe("error.tailscaleAction");

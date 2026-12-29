@@ -297,8 +297,8 @@ pub fn preflight(expected_local_target: Option<&str>) -> TailscaleFunnelPrefligh
     result.dns_name = self_node
         .and_then(|node| node.get("DNSName"))
         .and_then(|value| value.as_str())
-        .map(|name| name.trim_end_matches('.').to_string())
-        .filter(|name| !name.is_empty());
+        .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|name| canonical_tailscale_origin(name, 443).is_ok());
     let cert_domains = status
         .get("CertDomains")
         .and_then(|value| value.as_array())

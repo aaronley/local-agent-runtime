@@ -562,9 +562,9 @@ function classifyRule(error: DesktopError, diag: {
       actionKey: "error.tailscaleAction",
       component: "tunnel",
       recoveryKind: manual ? "manual_check" : "user_action",
-      safeAction: "check_connection",
-      secondaryAction: "open_diagnostics",
-      retryAllowed: !manual,
+      safeAction: manual ? "open_diagnostics" : "check_connection",
+      secondaryAction: manual ? "check_connection" : "open_diagnostics",
+      retryAllowed: false,
     };
   }
   if (Object.hasOwn(cloudflarePreparationMessages, code)) {
