@@ -72,6 +72,7 @@ fn fixture() -> (
     crate::storage::atomic_private_write(&health, b"{}").unwrap();
     let profile = TunnelRecord {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
         profile_id: "primary".into(),
         provider: TunnelProvider::Openai,
         configuration_id: None,

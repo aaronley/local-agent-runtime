@@ -65,6 +65,20 @@ fn audit_refresh_token_grant(
     }
 }
 
+fn effective_refresh_token_policy(client: &crate::models::OAuthClientRecord) -> RefreshTokenPolicy {
+    client
+        .dynamic_registration
+        .as_ref()
+        .map(|registration| {
+            if registration.auth_method == crate::models::DynamicClientAuth::Public {
+                RefreshTokenPolicy::Rotating
+            } else {
+                registration.refresh_token_policy
+            }
+        })
+        .unwrap_or_default()
+}
+
 fn refresh_token_expires_at(
     policy: RefreshTokenPolicy,
     created_at: i64,
@@ -154,11 +168,7 @@ pub(crate) async fn oauth_token(
         .as_ref()
         .is_some_and(|d| !d.refresh)
     {
-        let policy = client
-            .dynamic_registration
-            .as_ref()
-            .map(|registration| registration.refresh_token_policy)
-            .unwrap_or_default();
+        let policy = effective_refresh_token_policy(&client);
         audit_refresh_token_grant(
             &client.client_id,
             policy,
@@ -309,11 +319,7 @@ fn handle_authorization_code_grant(
         .then(generate_oauth_refresh_token);
     let at_hash = hash_token(&access_token);
     let at_expires_at = now + config.oauth2.access_token_ttl_secs;
-    let refresh_token_policy = client
-        .dynamic_registration
-        .as_ref()
-        .map(|registration| registration.refresh_token_policy)
-        .unwrap_or_default();
+    let refresh_token_policy = effective_refresh_token_policy(client);
     let rt_expires_at = refresh_token_expires_at(
         refresh_token_policy,
         now,
@@ -389,11 +395,7 @@ fn handle_refresh_token_grant(
     ingress: Option<&webcodex_store::PublicIngressFence>,
 ) -> Result<serde_json::Value, OAuthTokenError> {
     let plaintext_rt = required_token_parameter(form.refresh_token.as_deref(), "refresh_token")?;
-    let policy = client
-        .dynamic_registration
-        .as_ref()
-        .map(|registration| registration.refresh_token_policy)
-        .unwrap_or_default();
+    let policy = effective_refresh_token_policy(client);
     let public_ingress = ingress.is_some();
 
     let rt_hash = hash_token(plaintext_rt);

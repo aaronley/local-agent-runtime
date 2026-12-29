@@ -16,6 +16,7 @@ fn fixture() -> (tempfile::TempDir, EnvironmentStore) {
 fn record(id: &str, provider: TunnelProvider, autostart: bool) -> TunnelRecord {
     TunnelRecord {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
         configuration_id: None,
         profile_id: id.into(),
         provider,
@@ -102,6 +103,40 @@ fn old_records_default_to_openai_without_migration() {
     .unwrap();
     assert_eq!(record.provider, TunnelProvider::Openai);
     assert_eq!(record.host_mode, TunnelHostMode::Standalone);
+    assert_eq!(
+        record.dcr_refresh_token_policy,
+        RefreshTokenPolicy::Rotating
+    );
+}
+
+#[test]
+fn legacy_runtime_binding_defaults_to_rotating_refresh_policy() {
+    let (_temp, store) = fixture();
+    save_environment(&store);
+    store
+        .write_json(
+            "server/cloudflare-ingress.json",
+            &IngressConfiguration { port: 45678 },
+        )
+        .unwrap();
+    let quick = record("quick", TunnelProvider::CloudflareQuick, false);
+    bind(&store, &quick, None);
+    store.write_json("tunnel.json", &[quick]).unwrap();
+    let path = materialize_cloudflare_tunnel_profiles(&store)
+        .unwrap()
+        .remove(0);
+    let content = read_secret(&path).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(content.expose()).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("dcr_refresh_token_policy");
+    atomic_private_write(&path, &serde_json::to_vec(&value).unwrap()).unwrap();
+    let loaded = load_cloudflare_tunnel_materialization(&path).unwrap();
+    assert_eq!(
+        loaded.dcr_refresh_token_policy,
+        RefreshTokenPolicy::Rotating
+    );
 }
 
 #[test]
@@ -350,6 +385,7 @@ fn name_edits_preserve_applied_runtime_revision_and_origin_or_token_edits_advanc
     let mut request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         profile_id: "named",
         name: None,
         host_mode: TunnelHostMode::Embedded,
@@ -373,6 +409,32 @@ fn name_edits_preserve_applied_runtime_revision_and_origin_or_token_edits_advanc
     let (retained, changed) =
         updated_record(Some(&enabled), &request, enabled.name.clone(), false).unwrap();
     assert!(!changed && retained.oauth_dynamic_registration_enabled);
+    request.dcr_refresh_token_policy = Some(RefreshTokenPolicy::Reusable);
+    let (reusable, runtime_changed) =
+        updated_record(Some(&enabled), &request, enabled.name.clone(), false).unwrap();
+    assert!(runtime_changed);
+    assert_eq!(
+        reusable.dcr_refresh_token_policy,
+        RefreshTokenPolicy::Reusable
+    );
+    assert_eq!(
+        (reusable.revision, reusable.runtime_revision),
+        (5, enabled.runtime_revision + 1)
+    );
+    request.dcr_refresh_token_policy = None;
+    let (preserved, runtime_changed) =
+        updated_record(Some(&reusable), &request, reusable.name.clone(), false).unwrap();
+    assert!(!runtime_changed);
+    assert_eq!(
+        preserved.dcr_refresh_token_policy,
+        RefreshTokenPolicy::Reusable
+    );
+    request.dcr_refresh_token_policy = Some(RefreshTokenPolicy::Rotating);
+    let (back, runtime_changed) =
+        updated_record(Some(&reusable), &request, reusable.name.clone(), false).unwrap();
+    assert!(runtime_changed);
+    assert_eq!(back.dcr_refresh_token_policy, RefreshTokenPolicy::Rotating);
+    request.dcr_refresh_token_policy = None;
     request.provider = named("https://new.example.com", "id-one");
     let (changed, runtime_changed) =
         updated_record(Some(&saved), &request, saved.name.clone(), false).unwrap();
@@ -403,6 +465,7 @@ async fn stale_cloudflare_writer_cannot_rotate_credentials_or_change_saved_profi
     let request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         profile_id: "named",
         name: Some("New"),
         host_mode: TunnelHostMode::Embedded,
@@ -500,6 +563,7 @@ fn recreated_cloudflare_profile_gets_a_fresh_incarnation_and_edits_retain_it() {
     let request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         profile_id: "quick",
         name: None,
         host_mode: TunnelHostMode::Embedded,
@@ -569,6 +633,7 @@ fn retired_profile_revision_prevents_an_old_editor_from_targeting_recreation() {
     let request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         profile_id: "quick",
         name: None,
         host_mode: TunnelHostMode::Embedded,
@@ -798,6 +863,7 @@ async fn retirement_intent_fences_live_catalog_before_withdrawal_and_rejects_rep
     let request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         profile_id: &saved.profile_id,
         name: Some("Changed while deletion is pending"),
         host_mode: saved.host_mode,
@@ -937,6 +1003,7 @@ async fn withdrawn_profile_cleanup_retains_exact_recovery_and_resumes_after_loca
     let request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: None,
+        dcr_refresh_token_policy: None,
         profile_id: &saved.profile_id,
         name: None,
         host_mode: saved.host_mode,

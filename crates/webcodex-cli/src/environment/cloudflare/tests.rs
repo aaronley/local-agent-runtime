@@ -11,6 +11,7 @@ fn input(args: &[&str]) -> Result<Input, String> {
 fn profile() -> CloudflareTunnelRuntimeProfile {
     CloudflareTunnelRuntimeProfile {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
         profile_id: "quick".into(),
         configuration_id: "00000000-0000-4000-8000-000000000001".into(),
         provider: TunnelProvider::CloudflareQuick,
@@ -480,6 +481,7 @@ fn human_status_guidance_distinguishes_quick_vs_named_and_disconnected_vs_ended(
 fn configure_summary_recommends_named_for_long_lived_and_marks_quick_short_term() {
     let quick_profile = webcodex_environment::TunnelProfileSnapshot {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
         profile_id: "trial".into(),
         configuration_id: Some("00000000-0000-4000-8000-000000000001".into()),
         provider: TunnelProvider::CloudflareQuick,

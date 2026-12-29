@@ -39,6 +39,8 @@ fn default_revision() -> u64 {
 pub struct TunnelRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub oauth_dynamic_registration_enabled: bool,
+    #[serde(default)]
+    pub dcr_refresh_token_policy: RefreshTokenPolicy,
     pub profile_id: String,
     #[serde(default)]
     pub provider: TunnelProvider,
@@ -93,6 +95,8 @@ impl TunnelRecord {
 pub struct TunnelProfileSnapshot {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub oauth_dynamic_registration_enabled: bool,
+    #[serde(default)]
+    pub dcr_refresh_token_policy: RefreshTokenPolicy,
     pub profile_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration_id: Option<String>,
@@ -407,6 +411,7 @@ pub fn tunnel_profile_credentials(
 fn snapshot(record: &TunnelRecord, binding: &TunnelProfileBinding) -> TunnelProfileSnapshot {
     TunnelProfileSnapshot {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: record.dcr_refresh_token_policy,
         profile_id: record.profile_id.clone(),
         configuration_id: record.effective_configuration_id(),
         provider: record.provider.clone(),
@@ -1031,6 +1036,7 @@ pub(crate) fn import_embedded_tunnel_profile_under_lock(
     } else {
         profiles.push(TunnelRecord {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
             configuration_id: None,
             provider: TunnelProvider::Openai,
             profile_id: profile_id.to_owned(),
@@ -1391,6 +1397,7 @@ impl NativeEnvironment {
             runtime_changed = true;
             profiles.push(TunnelRecord {
                 oauth_dynamic_registration_enabled: false,
+                dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
                 configuration_id: None,
                 provider: crate::TunnelProvider::Openai,
                 profile_id: profile_id.to_owned(),
@@ -2362,6 +2369,7 @@ mod tests {
     fn record(revision: u64) -> TunnelRecord {
         TunnelRecord {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
             configuration_id: None,
             provider: crate::TunnelProvider::Openai,
             profile_id: "work".into(),
@@ -2549,6 +2557,7 @@ mod tests {
             "new-profile",
             &[TunnelRecord {
                 oauth_dynamic_registration_enabled: false,
+                dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
                 configuration_id: None,
                 provider: crate::TunnelProvider::Openai,
                 profile_id: "new-profile".into(),

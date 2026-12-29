@@ -23,6 +23,8 @@ impl PublicIngressMode {
 pub struct PublicIngressEntry {
     #[serde(default)]
     pub oauth_dynamic_registration_enabled: bool,
+    #[serde(default)]
+    pub dcr_refresh_token_policy: crate::models::RefreshTokenPolicy,
     pub entry_id: String,
     pub profile_id: String,
     pub mode: PublicIngressMode,
@@ -58,6 +60,7 @@ pub struct PublicIngressFence {
 #[derive(Debug, Clone)]
 pub struct PublicIngressEntrySpec {
     pub oauth_dynamic_registration_enabled: bool,
+    pub dcr_refresh_token_policy: crate::models::RefreshTokenPolicy,
     pub entry_id: String,
     pub profile_id: String,
     pub mode: PublicIngressMode,
@@ -119,6 +122,12 @@ pub(crate) fn ensure_schema(conn: &mut Connection) -> anyhow::Result<()> {
     {
         tx.execute_batch("ALTER TABLE public_ingress_entries ADD COLUMN oauth_dynamic_registration_enabled INTEGER NOT NULL DEFAULT 0 CHECK(oauth_dynamic_registration_enabled IN (0,1))")?;
     }
+    if !crate::schema::table_columns(&tx, "public_ingress_entries")?
+        .iter()
+        .any(|c| c == "dcr_refresh_token_policy")
+    {
+        tx.execute_batch("ALTER TABLE public_ingress_entries ADD COLUMN dcr_refresh_token_policy TEXT NOT NULL DEFAULT 'rotating' CHECK(dcr_refresh_token_policy IN ('rotating','reusable'))")?;
+    }
     if !crate::schema::table_columns(&tx, "oauth_public_ingress_clients")?
         .iter()
         .any(|c| c == "registration_epoch")
@@ -130,12 +139,18 @@ pub(crate) fn ensure_schema(conn: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-const ENTRY_COLUMNS: &str = "entry_id,profile_id,mode,origin,owner_user_id,auth_epoch,runtime_revision,process_generation,server_instance_id,active,admission_open,attempt_closed,oauth_dynamic_registration_enabled";
+const ENTRY_COLUMNS: &str = "entry_id,profile_id,mode,origin,owner_user_id,auth_epoch,runtime_revision,process_generation,server_instance_id,active,admission_open,attempt_closed,oauth_dynamic_registration_enabled,dcr_refresh_token_policy";
 fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicIngressEntry> {
     let mode: String = row.get(2)?;
     let mode = match mode.as_str() {
         "named" => PublicIngressMode::Named,
         "quick" => PublicIngressMode::Quick,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let dcr_refresh_token_policy: String = row.get(13)?;
+    let dcr_refresh_token_policy = match dcr_refresh_token_policy.as_str() {
+        "rotating" => crate::models::RefreshTokenPolicy::Rotating,
+        "reusable" => crate::models::RefreshTokenPolicy::Reusable,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     Ok(PublicIngressEntry {
@@ -152,6 +167,7 @@ fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicIngressEntry> {
         admission_open: row.get(10)?,
         attempt_closed: row.get(11)?,
         oauth_dynamic_registration_enabled: row.get(12)?,
+        dcr_refresh_token_policy,
     })
 }
 fn entry_by_id(conn: &Connection, id: &str) -> anyhow::Result<Option<PublicIngressEntry>> {
@@ -292,6 +308,7 @@ impl Database {
         }
         validate_spec(&PublicIngressEntrySpec {
             oauth_dynamic_registration_enabled: entry.oauth_dynamic_registration_enabled,
+            dcr_refresh_token_policy: entry.dcr_refresh_token_policy,
             entry_id: entry.entry_id.clone(),
             profile_id: entry.profile_id.clone(),
             mode: entry.mode,
@@ -363,10 +380,10 @@ impl Database {
         } else {
             (1, 1)
         };
-        tx.execute("INSERT INTO public_ingress_entries (entry_id,profile_id,mode,origin,owner_user_id,auth_epoch,runtime_revision,process_generation,server_instance_id,active,admission_open,oauth_dynamic_registration_enabled)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,0,?10)
-            ON CONFLICT(entry_id) DO UPDATE SET mode=excluded.mode,origin=excluded.origin,owner_user_id=excluded.owner_user_id,auth_epoch=excluded.auth_epoch,runtime_revision=excluded.runtime_revision,process_generation=excluded.process_generation,server_instance_id=excluded.server_instance_id,active=0,admission_open=0,attempt_closed=0,oauth_dynamic_registration_enabled=excluded.oauth_dynamic_registration_enabled",
-            params![spec.entry_id,spec.profile_id,spec.mode.as_str(),spec.origin,spec.owner_user_id,epoch,revision,spec.process_generation,spec.server_instance_id,spec.oauth_dynamic_registration_enabled])?;
+        tx.execute("INSERT INTO public_ingress_entries (entry_id,profile_id,mode,origin,owner_user_id,auth_epoch,runtime_revision,process_generation,server_instance_id,active,admission_open,oauth_dynamic_registration_enabled,dcr_refresh_token_policy)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,0,?10,?11)
+            ON CONFLICT(entry_id) DO UPDATE SET mode=excluded.mode,origin=excluded.origin,owner_user_id=excluded.owner_user_id,auth_epoch=excluded.auth_epoch,runtime_revision=excluded.runtime_revision,process_generation=excluded.process_generation,server_instance_id=excluded.server_instance_id,active=0,admission_open=0,attempt_closed=0,oauth_dynamic_registration_enabled=excluded.oauth_dynamic_registration_enabled,dcr_refresh_token_policy=excluded.dcr_refresh_token_policy",
+            params![spec.entry_id,spec.profile_id,spec.mode.as_str(),spec.origin,spec.owner_user_id,epoch,revision,spec.process_generation,spec.server_instance_id,spec.oauth_dynamic_registration_enabled,match spec.dcr_refresh_token_policy { crate::models::RefreshTokenPolicy::Rotating => "rotating", crate::models::RefreshTokenPolicy::Reusable => "reusable" }])?;
         let entry = entry_by_id(&tx, &spec.entry_id)?;
         tx.commit()?;
         Ok(entry)

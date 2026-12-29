@@ -32,6 +32,8 @@ pub struct CloudflareTunnelProfileRequest<'a> {
     pub expected_target: Option<&'a CloudflareProfileTarget>,
     /// Omit on edit to preserve the saved policy. New profiles default to disabled.
     pub oauth_dynamic_registration_enabled: Option<bool>,
+    /// Omit on edit to preserve the saved policy. New profiles default to rotating.
+    pub dcr_refresh_token_policy: Option<RefreshTokenPolicy>,
     pub profile_id: &'a str,
     pub name: Option<&'a str>,
     pub host_mode: TunnelHostMode,
@@ -45,6 +47,7 @@ pub struct CloudflareTunnelProfileRequest<'a> {
 /// Private launch input, deliberately neither serializable nor Debug-printable.
 pub struct CloudflareTunnelRuntimeProfile {
     pub oauth_dynamic_registration_enabled: bool,
+    pub dcr_refresh_token_policy: RefreshTokenPolicy,
     pub profile_id: String,
     pub configuration_id: String,
     pub provider: TunnelProvider,
@@ -548,6 +551,7 @@ pub(crate) fn snapshot(
     })?;
     Ok(TunnelProfileSnapshot {
         oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
+        dcr_refresh_token_policy: profile.dcr_refresh_token_policy,
         profile_id: profile.profile_id.clone(),
         configuration_id: profile.effective_configuration_id(),
         provider: profile.provider.clone(),
@@ -611,6 +615,7 @@ pub fn cloudflare_tunnel_profile(
         .expect("Cloudflare configuration identity");
     Ok(CloudflareTunnelRuntimeProfile {
         oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
+        dcr_refresh_token_policy: profile.dcr_refresh_token_policy,
         local_target: format!("http://127.0.0.1:{ingress_port}"),
         local_server_url,
         bootstrap_token,
@@ -650,6 +655,8 @@ pub fn cloudflare_tunnel_profiles(
 struct RuntimeBinding {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     oauth_dynamic_registration_enabled: bool,
+    #[serde(default)]
+    dcr_refresh_token_policy: RefreshTokenPolicy,
     profile_id: String,
     #[serde(default)]
     configuration_id: String,
@@ -678,6 +685,7 @@ pub fn materialize_cloudflare_tunnel_profiles(
     for profile in profiles {
         let binding = RuntimeBinding {
             oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
+            dcr_refresh_token_policy: profile.dcr_refresh_token_policy,
             profile_id: profile.profile_id.clone(),
             configuration_id: profile.configuration_id,
             provider: profile.provider,
@@ -863,6 +871,7 @@ pub fn load_cloudflare_tunnel_materialization(
     };
     Ok(CloudflareTunnelRuntimeProfile {
         oauth_dynamic_registration_enabled: binding.oauth_dynamic_registration_enabled,
+        dcr_refresh_token_policy: binding.dcr_refresh_token_policy,
         profile_id: binding.profile_id,
         configuration_id: binding.configuration_id,
         provider: binding.provider,
@@ -1076,14 +1085,21 @@ fn updated_record(
         .unwrap_or_else(|| {
             existing.is_some_and(|profile| profile.oauth_dynamic_registration_enabled)
         });
+    let dcr_refresh_token_policy = request.dcr_refresh_token_policy.unwrap_or_else(|| {
+        existing.map_or(RefreshTokenPolicy::Rotating, |profile| {
+            profile.dcr_refresh_token_policy
+        })
+    });
     let runtime_changed = existing.is_none_or(|profile| {
         profile.oauth_dynamic_registration_enabled != oauth_dynamic_registration_enabled
+            || profile.dcr_refresh_token_policy != dcr_refresh_token_policy
             || profile.autostart != request.autostart
             || profile.provider != request.provider
     }) || token_changed;
     let profile = match existing {
         Some(saved) => TunnelRecord {
             oauth_dynamic_registration_enabled,
+            dcr_refresh_token_policy,
             configuration_id: saved.configuration_id.clone(),
             profile_id: saved.profile_id.clone(),
             provider: request.provider.clone(),
@@ -1105,6 +1121,7 @@ fn updated_record(
         },
         None => TunnelRecord {
             oauth_dynamic_registration_enabled,
+            dcr_refresh_token_policy,
             configuration_id: Some(uuid::Uuid::new_v4().to_string()),
             profile_id: request.profile_id.to_owned(),
             provider: request.provider.clone(),

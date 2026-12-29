@@ -279,6 +279,7 @@ fn secret_like_path_values_are_suppressed_and_profile_inventory_is_bounded() {
     let profiles: Vec<_> = (0..100)
         .map(|i| crate::TunnelRecord {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: crate::RefreshTokenPolicy::Rotating,
             configuration_id: None,
             provider: crate::TunnelProvider::Openai,
             profile_id: format!("profile{i}"),

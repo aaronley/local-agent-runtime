@@ -34,16 +34,14 @@ pub(crate) async fn oauth_register(
 ) -> Result<(), OAuthTokenError> {
     let config =
         crate::auth::get_config(depot).ok_or_else(|| OAuthTokenError::server_error("no config"))?;
-    let target = config
-        .oauth2
-        .registration_target(crate::public_ingress_auth::entry(depot))
-        .ok_or_else(|| {
-            OAuthTokenError::new(
-                StatusCode::NOT_FOUND,
-                "invalid_request",
-                "dynamic registration is disabled",
-            )
-        })?;
+    let ingress = crate::public_ingress_auth::entry(depot);
+    let target = config.oauth2.registration_target(ingress).ok_or_else(|| {
+        OAuthTokenError::new(
+            StatusCode::NOT_FOUND,
+            "invalid_request",
+            "dynamic registration is disabled",
+        )
+    })?;
     crate::public_ingress_auth::require_json_authority(req, depot, &config).map_err(
         |(status, error, description)| {
             OAuthTokenError::new(
@@ -117,7 +115,9 @@ pub(crate) async fn oauth_register(
             issuer: target.issuer.to_owned(),
             auth_method,
             refresh,
-            refresh_token_policy: config.oauth2.dcr_refresh_token_policy,
+            refresh_token_policy: config
+                .oauth2
+                .effective_dcr_refresh_token_policy(ingress, auth_method),
         }),
         name: name.to_owned(),
         owner_user_id: Some(target.owner.to_owned()),

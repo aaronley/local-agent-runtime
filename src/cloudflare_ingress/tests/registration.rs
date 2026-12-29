@@ -17,11 +17,79 @@ fn public_service(control: &Arc<CloudflareControl>) -> Service {
 }
 
 fn enable_dcr(fixture: &Fixture) {
+    enable_dcr_policy(fixture, None);
+}
+
+fn enable_dcr_policy(fixture: &Fixture, policy: Option<&str>) {
     let path = fixture.control.root.join("tunnel.json");
     let mut profiles: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     profiles[0]["oauth_dynamic_registration_enabled"] = true.into();
+    if let Some(policy) = policy {
+        profiles[0]["dcr_refresh_token_policy"] = policy.into();
+    }
     private_file(&path, &serde_json::to_vec(&profiles).unwrap());
     sync_materializations(&fixture.control.root);
+}
+
+#[tokio::test]
+async fn profile_reusable_policy_is_confidential_only_and_overrides_default_server_policy() {
+    let _env = crate::auth::AuthEnvGuard::auth_required();
+    for (method, expected) in [
+        (
+            "client_secret_basic",
+            crate::models::RefreshTokenPolicy::Reusable,
+        ),
+        (
+            "client_secret_post",
+            crate::models::RefreshTokenPolicy::Reusable,
+        ),
+        ("none", crate::models::RefreshTokenPolicy::Rotating),
+    ] {
+        let fixture = Fixture::new();
+        enable_dcr_policy(&fixture, Some("reusable"));
+        let (_, entry) = activate_quick_fixture(&fixture.control, ORIGIN);
+        fixture
+            .control
+            .attempt
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .discovery_verified = Some(true);
+        let service = public_service(&fixture.control);
+        let reg = json_response(
+            TestClient::post(&format!("{ORIGIN}/oauth/register")).json(&json!({
+                "redirect_uris": [CALLBACK],
+                "client_name": format!("Profile policy {method}"),
+                "grant_types": ["authorization_code", "refresh_token"],
+                "token_endpoint_auth_method": method,
+                "scope": "runtime:read"
+            })),
+            &service,
+            StatusCode::CREATED,
+        )
+        .await;
+        let client = fixture
+            .control
+            .db
+            .get_oauth_client_by_client_id(reg["client_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client
+                .dynamic_registration
+                .as_ref()
+                .unwrap()
+                .refresh_token_policy,
+            expected,
+            "method {method}"
+        );
+        assert!(fixture
+            .control
+            .db
+            .oauth_client_matches_public_ingress(client.client_id.as_str(), &entry.fence())
+            .unwrap());
+    }
 }
 
 fn form(pairs: &[(&str, &str)]) -> String {

@@ -367,16 +367,7 @@ pub enum DynamicClientAuth {
     Public,
 }
 
-/// Refresh-token behavior persisted for each dynamic OAuth client.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RefreshTokenPolicy {
-    /// Revoke and replace the presented token after each successful refresh.
-    #[default]
-    Rotating,
-    /// Keep the presented token active and extend its sliding idle expiry.
-    Reusable,
-}
+pub use webcodex_core::oauth_contract::RefreshTokenPolicy;
 
 /// Maximum absolute lifetime of a reusable DCR refresh token, measured from issuance.
 pub const DCR_REFRESH_TOKEN_ABSOLUTE_TTL_SECS: i64 = 365 * 24 * 60 * 60;

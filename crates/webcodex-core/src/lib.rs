@@ -19,6 +19,7 @@ pub mod lsp_bridge;
 pub mod mcp_gateway;
 pub mod memory_contract;
 pub mod model_reference;
+pub mod oauth_contract;
 pub mod plugin;
 pub mod project_build;
 pub mod project_context_contract;
@@ -67,3 +68,5 @@ mod project_operation_tests;
 pub mod directory_page;
 
 pub mod browser_query;
+
+pub use oauth_contract::RefreshTokenPolicy;

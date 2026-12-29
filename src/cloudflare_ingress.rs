@@ -370,6 +370,7 @@ impl CloudflareControl {
             .map_err(|_| "ingress_store_unavailable")?;
         let spec = PublicIngressEntrySpec {
             oauth_dynamic_registration_enabled: profile.oauth_dynamic_registration_enabled,
+            dcr_refresh_token_policy: profile.dcr_refresh_token_policy,
             entry_id: prior.as_ref().map_or_else(
                 || uuid::Uuid::new_v4().to_string(),
                 |entry| entry.entry_id.clone(),

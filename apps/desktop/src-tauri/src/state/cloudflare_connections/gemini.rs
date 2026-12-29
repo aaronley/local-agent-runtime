@@ -173,6 +173,7 @@ async fn prepare_profile(
                     |p| p.autostart,
                 ),
                 oauth_dynamic_registration_enabled: Some(true),
+                dcr_refresh_token_policy: None,
                 token: None,
                 ingress_port: None,
             },

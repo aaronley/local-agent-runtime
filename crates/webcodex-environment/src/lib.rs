@@ -83,6 +83,8 @@ pub use upgrade::{
     UpgradeCandidate, UpgradePreflight,
 };
 
+pub use webcodex_core::oauth_contract::RefreshTokenPolicy;
+
 pub use tunnel::{
     tunnel_profile_credentials, tunnel_profile_observations, tunnel_profile_snapshots,
     tunnel_profiles, tunnel_service_spec, write_embedded_tunnel_health,

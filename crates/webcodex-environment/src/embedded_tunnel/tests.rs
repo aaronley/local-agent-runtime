@@ -21,6 +21,7 @@ fn records(store: &EnvironmentStore, names: &[&str]) {
         .iter()
         .map(|name| TunnelRecord {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
             configuration_id: None,
             provider: crate::TunnelProvider::Openai,
             profile_id: (*name).into(),
@@ -155,6 +156,7 @@ fn duplicate_tunnel_identity_across_standalone_and_embedded_owners_fails_closed(
     let records = vec![
         TunnelRecord {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
             configuration_id: None,
             provider: crate::TunnelProvider::Openai,
             profile_id: "separate".into(),
@@ -168,6 +170,7 @@ fn duplicate_tunnel_identity_across_standalone_and_embedded_owners_fails_closed(
         },
         TunnelRecord {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: RefreshTokenPolicy::Rotating,
             configuration_id: None,
             provider: crate::TunnelProvider::Openai,
             profile_id: "server-owned".into(),

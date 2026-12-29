@@ -454,6 +454,7 @@ fn write_environment_profile_fixture(
         .iter()
         .map(|(profile_id, _, _)| webcodex_environment::TunnelRecord {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
             configuration_id: None,
             provider: webcodex_environment::TunnelProvider::Openai,
             profile_id: (*profile_id).to_owned(),

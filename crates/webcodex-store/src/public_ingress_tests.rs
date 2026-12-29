@@ -48,6 +48,7 @@ impl Fixture {
         db.insert_oauth_client(&client).unwrap();
         let spec = PublicIngressEntrySpec {
             oauth_dynamic_registration_enabled: false,
+            dcr_refresh_token_policy: crate::models::RefreshTokenPolicy::Rotating,
             entry_id: "entry".into(),
             profile_id: "profile".into(),
             mode,
@@ -494,6 +495,7 @@ fn public_ingress_single_active_and_stale_generation_cas() {
     let first = f.activate();
     let second_spec = PublicIngressEntrySpec {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: crate::models::RefreshTokenPolicy::Rotating,
         entry_id: "second".into(),
         profile_id: "second-profile".into(),
         ..f.spec.clone()
@@ -560,6 +562,59 @@ fn public_ingress_single_active_and_stale_generation_cas() {
         )
         .unwrap(),
         1
+    );
+}
+
+#[test]
+fn public_ingress_policy_change_preserves_auth_epoch() {
+    let mut f = Fixture::new(PublicIngressMode::Named);
+    let entry = f.activate();
+    f.spec.dcr_refresh_token_policy = crate::models::RefreshTokenPolicy::Reusable;
+    f.spec.process_generation += 1;
+    let updated =
+        f.db.prepare_public_ingress_entry(&f.spec, Some(entry.runtime_revision))
+            .unwrap()
+            .unwrap();
+    assert_eq!(updated.auth_epoch, entry.auth_epoch);
+    assert_eq!(updated.runtime_revision, entry.runtime_revision + 1);
+    assert_eq!(
+        updated.dcr_refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Reusable
+    );
+}
+
+#[test]
+fn legacy_public_ingress_table_without_refresh_policy_column_defaults_to_rotating() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,
+                disabled INTEGER NOT NULL DEFAULT 0, display_name TEXT,
+                role TEXT NOT NULL DEFAULT 'user', disabled_at INTEGER, updated_at INTEGER
+            );
+            INSERT INTO users(id,username,created_at) VALUES ('owner','owner',1);
+            CREATE TABLE public_ingress_entries (
+                entry_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL UNIQUE,
+                mode TEXT NOT NULL CHECK(mode IN ('named','quick')), origin TEXT NOT NULL,
+                owner_user_id TEXT NOT NULL REFERENCES users(id),
+                auth_epoch INTEGER NOT NULL, runtime_revision INTEGER NOT NULL,
+                process_generation INTEGER NOT NULL, server_instance_id TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0, admission_open INTEGER NOT NULL DEFAULT 0,
+                attempt_closed INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO public_ingress_entries VALUES
+                ('legacy','profile','named','https://legacy.example','owner',1,1,1,'server',1,1,0);",
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let entry = db.get_active_public_ingress_entry().unwrap().unwrap();
+    assert_eq!(
+        entry.dcr_refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
     );
 }
 

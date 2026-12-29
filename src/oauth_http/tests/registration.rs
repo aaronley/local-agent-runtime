@@ -1268,3 +1268,75 @@ async fn reusable_dcr_resource_less_grant_allows_valid_rfc8707_resource_narrowin
     let foreign_body: Value = foreign.take_json().await.unwrap();
     assert_eq!(foreign_body["error"], "invalid_target");
 }
+
+#[tokio::test]
+async fn public_dcr_client_always_rotates_refresh_tokens_even_when_config_is_reusable() {
+    let _env = crate::auth::AuthEnvGuard::auth_required();
+    let (_tmp, db) = test_db();
+    let owner = seed_user(&db, "owner");
+    let config = dcr_config_with_policy(&owner, crate::models::RefreshTokenPolicy::Reusable);
+    let service = Service::new(build_router(config.clone(), db.clone()));
+    let registration = register(
+        &service,
+        json!({
+            "redirect_uris": [CALLBACK],
+            "client_name": "Public DCR client",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "none"
+        }),
+    )
+    .await;
+    let client_id = registration["client_id"].as_str().unwrap();
+    let stored = db
+        .get_oauth_client_by_client_id(client_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored
+            .dynamic_registration
+            .as_ref()
+            .unwrap()
+            .refresh_token_policy,
+        crate::models::RefreshTokenPolicy::Rotating
+    );
+    assert!(stored.client_secret_hash.is_empty());
+
+    let now = chrono::Utc::now().timestamp();
+    let refresh_token = crate::auth::generate_oauth_refresh_token();
+    db.insert_oauth_refresh_token(&crate::models::OAuthRefreshTokenRecord {
+        admin_authority: false,
+        id: uuid::Uuid::new_v4().to_string(),
+        token_hash: hash_token(&refresh_token),
+        client_id: client_id.to_owned(),
+        subject_kind: "managed_user".to_string(),
+        subject_id: owner.id.clone(),
+        user_id: Some(owner.id.clone()),
+        scopes: "runtime:read".to_string(),
+        resource: Some("https://webcodex.example/mcp".to_string()),
+        shared_key_hash: None,
+        created_at: now,
+        expires_at: now + 60,
+        revoked_at: None,
+        last_used_at: None,
+        rotated_from_id: None,
+    })
+    .unwrap();
+    let refresh = |token: &str| {
+        post_form(
+            TOKEN,
+            form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", token),
+                ("client_id", client_id),
+            ]),
+        )
+    };
+    let mut first = refresh(&refresh_token).send(&service).await;
+    assert_eq!(first.status_code, Some(StatusCode::OK));
+    let first_body: Value = first.take_json().await.unwrap();
+    assert_ne!(first_body["refresh_token"], refresh_token);
+    let mut replay = refresh(&refresh_token).send(&service).await;
+    assert_eq!(replay.status_code, Some(StatusCode::BAD_REQUEST));
+    let replay_body: Value = replay.take_json().await.unwrap();
+    assert_eq!(replay_body["error"], "invalid_grant");
+}

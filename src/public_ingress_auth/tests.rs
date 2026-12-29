@@ -27,6 +27,7 @@ fn public_entry(
         .prepare_public_ingress_entry(
             &PublicIngressEntrySpec {
                 oauth_dynamic_registration_enabled: dcr,
+                dcr_refresh_token_policy: crate::models::RefreshTokenPolicy::Rotating,
                 entry_id: id(),
                 profile_id: id(),
                 mode,
@@ -648,6 +649,7 @@ async fn public_authorize_browser_session_is_bound_to_entry_and_epoch() {
         .prepare_public_ingress_entry(
             &PublicIngressEntrySpec {
                 oauth_dynamic_registration_enabled: false,
+                dcr_refresh_token_policy: crate::models::RefreshTokenPolicy::Rotating,
                 entry_id: first.entry_id.clone(),
                 profile_id: first.profile_id.clone(),
                 mode: PublicIngressMode::Quick,

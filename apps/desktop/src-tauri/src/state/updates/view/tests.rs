@@ -24,6 +24,7 @@ fn remote_hosts_cannot_be_observed_as_local_server() {
 fn update_service_inventory_matches_core_tunnel_ownership() {
     let profile = |host_mode, installed| webcodex_environment::TunnelRecord {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
         configuration_id: None,
         provider: webcodex_environment::TunnelProvider::Openai,
         profile_id: "profile".into(),

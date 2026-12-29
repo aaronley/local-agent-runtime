@@ -197,6 +197,7 @@ pub(super) async fn configure(
     let request = CloudflareTunnelProfileRequest {
         expected_target: None,
         oauth_dynamic_registration_enabled: input.oauth_dynamic_registration_enabled,
+        dcr_refresh_token_policy: None,
         profile_id: id,
         name: input.name.as_deref(),
         provider,

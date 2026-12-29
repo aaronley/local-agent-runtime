@@ -149,6 +149,7 @@ fn environment_profile(
 ) -> webcodex_environment::TunnelProfileSnapshot {
     webcodex_environment::TunnelProfileSnapshot {
         oauth_dynamic_registration_enabled: false,
+        dcr_refresh_token_policy: webcodex_environment::RefreshTokenPolicy::Rotating,
         configuration_id: None,
         provider: webcodex_environment::TunnelProvider::Openai,
         ingress_port: None,

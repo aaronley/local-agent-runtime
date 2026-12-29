@@ -241,6 +241,7 @@ impl DesktopCore {
                         expected_target: request.expected_target.as_ref(),
                         oauth_dynamic_registration_enabled: request
                             .oauth_dynamic_registration_enabled,
+                        dcr_refresh_token_policy: None,
                         profile_id: &profile_id,
                         name: Some(&request.name),
                         host_mode: request.host_mode,

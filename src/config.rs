@@ -635,6 +635,24 @@ impl OAuth2Config {
         }
     }
 
+    pub(crate) fn effective_dcr_refresh_token_policy(
+        &self,
+        ingress: Option<&webcodex_store::PublicIngressEntry>,
+        auth_method: crate::models::DynamicClientAuth,
+    ) -> RefreshTokenPolicy {
+        if auth_method == crate::models::DynamicClientAuth::Public {
+            return RefreshTokenPolicy::Rotating;
+        }
+        if ingress
+            .is_some_and(|entry| entry.dcr_refresh_token_policy == RefreshTokenPolicy::Reusable)
+            || self.dcr_refresh_token_policy == RefreshTokenPolicy::Reusable
+        {
+            RefreshTokenPolicy::Reusable
+        } else {
+            RefreshTokenPolicy::Rotating
+        }
+    }
+
     pub(crate) fn accepts_client_registration(
         &self,
         client: &crate::models::OAuthClientRecord,
