@@ -193,9 +193,10 @@ describe("Tailscale Funnel Gemini connection UX", () => {
       ...storedStatus, profile_id: "ts", lifecycle: "running", public_origin: "https://node.tailnet.ts.net",
       configured_revision: 4, applied_revision: 4, registration_available: true, reason_code: "cloudflare_forwarding_mismatch",
     });
-    render(wrap(<CloudflareConnectionCard profile={profile} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} />));
+    render(wrap(<CloudflareConnectionCard ingressPort={8900} profile={profile} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} />));
     expect(await screen.findByText(connectionsToolsText("en-US", "tailscaleRouteHelp"))).toBeInTheDocument();
     expect(screen.queryByText(connectionsToolsText("en-US", "namedRouteHelp"))).toBeNull();
+    expect(screen.queryByText(connectionsToolsText("en-US", "serviceUrl"))).toBeNull();
     expect(screen.queryByText(connectionsToolsText("en-US", "installCloudflared"))).toBeNull();
     expect(api.cloudflareConnection.mock.calls.every(([request]) => request.action === "status")).toBe(true);
   });

@@ -80,7 +80,7 @@ export function ConnectionEditor({ ingressPort, profile, geminiNamed = false, ch
   ];
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (submitted.current || (cloudflare && !persistentLocal)) return;
+    if (submitted.current || (cloudflare && !persistentLocal) || (tailscale && !canonicalTailscale)) return;
     submitted.current = true;
     setBusy(true);
     setFailure(null);

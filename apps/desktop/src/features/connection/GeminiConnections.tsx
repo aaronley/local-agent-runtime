@@ -35,7 +35,7 @@ function tailscaleOrigin(dnsName: string, port: number) {
 
 export function GeminiConnections({ state, profiles, preparation, busy, preparing, canStart, onPrepare, onNamed, onRepair, onRestartServer, onEdit, onDelete }: Props) {
   const c = useConnectionsTools();
-  const [selection, setSelection] = useState<{ id: string } | { kind: "cloudflare_named" | "cloudflare_quick" } | null>(null);
+  const [selection, setSelection] = useState<{ id: string } | { kind: "tailscale_funnel" | "cloudflare_named" | "cloudflare_quick" } | null>(null);
   const selected = profiles.find(profile => selection && ("id" in selection ? profile.id === selection.id : profile.provider?.kind === selection.kind))
     ?? defaultGeminiProfile(profiles);
   const named = selected?.provider?.kind === "cloudflare_named";
@@ -69,6 +69,7 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
       ?? preflight.recommended_port
       ?? preflight.available_ports.find(candidate => FUNNEL_PORTS.includes(candidate as typeof FUNNEL_PORTS[number]));
     if (!port) return;
+    setSelection({ kind: "tailscale_funnel" });
     onPrepare(null, { provider_preference: "tailscale_funnel", funnel_port: port });
   };
   const chooseAlternative = () => {

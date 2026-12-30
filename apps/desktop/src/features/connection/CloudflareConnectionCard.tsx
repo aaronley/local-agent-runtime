@@ -188,9 +188,9 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     {!(origin && status?.observed_tool_call) && ((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
     {origin && status?.observed_tool_call && <p>{c("toolObserved")}</p>}
     {registrationUnavailable && <p role="status">{c(discoveryRetry ? "discoveryRetry" : "registrationUnavailable")}</p>}
-    {!awaitingGeminiUrl && diagnostic && !tailscale && <p role="alert">{diagnostic}</p>}
+    {!awaitingGeminiUrl && diagnostic && (!tailscale || !routeMismatch) && <p role="alert">{diagnostic}</p>}
     {!tailscale && !awaitingGeminiUrl && reason === "cloudflare_binary_unavailable" && <p role="alert">{c("installCloudflared")}</p>}
-    {routeMismatch && !quick && <p role="alert">{tailscale ? c("tailscaleRouteHelp") : c("namedRouteHelp")}</p>}
+    {routeMismatch && !quick && (!tailscale || !awaitingGeminiUrl) && <p role="alert">{tailscale ? c("tailscaleRouteHelp") : c("namedRouteHelp")}</p>}
     {reason === "cloudflare_already_active" && <p role="alert">{c("otherCloudflareActive")}</p>}
     {(ingressNotApplied || profile.server_restart_required) && <div className="server-owned-apply shell-notice warning" role="status">
       <strong>{c("serverRestartRequired")}</strong>
@@ -213,7 +213,7 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     </div>
     <details className="connection-details"><summary>{c("profileDetails")}</summary>
       <p>{profile.host_mode === "embedded" ? c("serverOwned") : c("separateService")}</p>
-      {!quick && origin && <NamedRoute port={ingressPort} />}
+      {!quick && !tailscale && origin && <NamedRoute port={ingressPort} />}
       {origin && status?.observed_tool_call && status.observed_authorization && <p>{c("oauthObserved")}</p>}
       {quick && status && <p>{c("localForwardingTarget")} <code>{status.local_target}</code></p>}
       {advanced && <>{!dcr && address}
