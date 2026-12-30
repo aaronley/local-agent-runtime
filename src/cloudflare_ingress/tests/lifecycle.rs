@@ -1567,7 +1567,7 @@ async fn tailscale_foreground_child_exit_closes_admission_with_process_exited() 
         .unwrap();
     let (_directory, binary) = fake_tailscale(&tailscale_preflight_entries("exit_soon"));
     std::env::set_var("WEBCODEX_TAILSCALE_BIN", &binary);
-    control.start("tailscale", 1, false, None, None).unwrap();
+    control.start("tailscale", 1, true, None, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let ended = loop {
         let status = control.status("tailscale").unwrap();

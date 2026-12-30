@@ -1,6 +1,6 @@
 //! The Server owns public admission even when a separate service owns cloudflared.
 use crate::project_entry::cloudflare_transport::{
-    prepare_cloudflared, prepare_cloudflared_interactive, CloudflareTransport,
+    prepare_cloudflared, prepare_cloudflared_interactive, start_failure_code, CloudflareTransport,
 };
 use crate::project_entry::tailscale_transport::{PublicIngressTransport, TailscaleFunnelTransport};
 use crate::public_ingress_auth::{ClientIngressGate, PublicIngressRequest};
@@ -16,7 +16,8 @@ use webcodex_environment::EnvironmentStore;
 use webcodex_environment::{CloudflareTunnelRuntimeProfile, TunnelHostMode, TunnelProvider};
 use webcodex_store::{PublicIngressEntry, PublicIngressEntrySpec, PublicIngressMode};
 
-const PROBE_PATH: &str = "/.well-known/webcodex-connection";
+const FORWARDING_PROBE_ROUTE: crate::route_metadata::RouteId =
+    crate::route_metadata::RouteId::CloudflareForwardingProbe;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 // A fresh Quick hostname may remain unavailable to the local resolver after
 // the connector registers. Keep its exact forwarding proof pending long enough
@@ -579,14 +580,25 @@ impl CloudflareControl {
         &self,
         profile: &CloudflareTunnelRuntimeProfile,
     ) -> Result<(), &'static str> {
+        self.wait_for_owner(profile, Duration::from_secs(10)).await
+    }
+
+    async fn wait_for_owner(
+        &self,
+        profile: &CloudflareTunnelRuntimeProfile,
+        budget: Duration,
+    ) -> Result<(), &'static str> {
         let client_id = profile
             .runner_client_id
             .as_deref()
             .ok_or("cloudflare_identity_repair_required")?;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
-            let runners = self.registry.list_runners_for_auth(None).await;
-            if let Some(runner) = runners.iter().find(|runner| runner.client_id == client_id) {
+            if let Some(runner) = self
+                .registry
+                .get_runner_view_for_auth(client_id, None)
+                .await
+            {
                 if runner.owner.as_deref() != Some(profile.owner_username.as_str()) {
                     return Err("cloudflare_owner_repair_required");
                 }
@@ -594,10 +606,33 @@ impl CloudflareControl {
                     break;
                 }
             }
-            if Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err("cloudflare_runner_unavailable");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    // Upgrade restoration starts Server before Runner. Keep one cancellable
+    // attempt pending through that handoff, before launching any transport.
+    async fn verify_autostart_owner(
+        &self,
+        profile: &CloudflareTunnelRuntimeProfile,
+        generation: i64,
+    ) -> Result<(), &'static str> {
+        self.wait_for_owner(profile, START_TIMEOUT).await?;
+        let current = self.profile(&profile.profile_id)?;
+        if !current.autostart
+            || current.host_mode != TunnelHostMode::Embedded
+            || current.configuration_id != profile.configuration_id
+            || current.revision != profile.revision
+            || current.runtime_revision != profile.runtime_revision
+            || current.runner_client_id != profile.runner_client_id
+            || current.owner_username != profile.owner_username
+            || !self.current(&profile.profile_id, &self.instance_id, generation)
+        {
+            return Err("cloudflare_stale_attempt");
         }
         Ok(())
     }
@@ -647,7 +682,7 @@ impl CloudflareControl {
         self: &Arc<Self>,
         id: &str,
         revision: u64,
-        allow_install: bool,
+        interactive: bool,
         expected_generation: Option<i64>,
         expected_configuration_id: Option<&str>,
     ) -> Result<(), &'static str> {
@@ -658,7 +693,14 @@ impl CloudflareControl {
             expected_generation,
             expected_configuration_id,
         )?;
-        let profile = match self.profile(id) {
+        let profile = match self.profile(id).and_then(|profile| {
+            if profile.revision != revision
+                || expected_configuration_id.is_some_and(|id| id != profile.configuration_id)
+            {
+                return Err("cloudflare_revision_conflict");
+            }
+            Ok(profile)
+        }) {
             Ok(profile) => profile,
             Err(reason) => {
                 let _ = self.stop(
@@ -675,7 +717,11 @@ impl CloudflareControl {
         let task = tokio::spawn(async move {
             let result: Result<(), &'static str> = async {
                 let control = weak.upgrade().ok_or("cloudflare_stopped")?;
-                control.verify_owner(&profile).await?;
+                if interactive {
+                    control.verify_owner(&profile).await?;
+                } else {
+                    control.verify_autostart_owner(&profile, generation).await?;
+                }
                 drop(control);
                 let progress = |stage: &'static str| {
                     if let Some(control) = weak.upgrade() {
@@ -692,8 +738,12 @@ impl CloudflareControl {
                 progress("cloudflare_transport_start");
                 let deadline = Instant::now() + START_TIMEOUT;
                 let (origin, mut transport) = match &profile.provider {
-                    TunnelProvider::CloudflareNamed { public_origin, .. } => {
-                        let binary = if allow_install {
+                    TunnelProvider::CloudflareNamed {
+                        public_origin,
+                        protocol,
+                        ..
+                    } => {
+                        let binary = if interactive {
                             prepare_cloudflared_interactive(progress).await
                         } else {
                             prepare_cloudflared().await
@@ -702,6 +752,7 @@ impl CloudflareControl {
                         let transport = CloudflareTransport::start_named(
                             &binary,
                             public_origin,
+                            *protocol,
                             profile
                                 .token_file
                                 .as_deref()
@@ -709,20 +760,14 @@ impl CloudflareControl {
                             deadline,
                         )
                         .await
-                        .map_err(|error| {
-                            if error.code == "tunnel_unavailable" {
-                                "cloudflare_start_failed"
-                            } else {
-                                error.code
-                            }
-                        })?;
+                        .map_err(start_failure_code)?;
                         (
                             public_origin.clone(),
                             PublicIngressTransport::Cloudflare(transport),
                         )
                     }
                     TunnelProvider::CloudflareQuick => {
-                        let binary = if allow_install {
+                        let binary = if interactive {
                             prepare_cloudflared_interactive(progress).await
                         } else {
                             prepare_cloudflared().await
@@ -734,13 +779,7 @@ impl CloudflareControl {
                             deadline,
                         )
                         .await
-                        .map_err(|error| {
-                            if error.code == "tunnel_unavailable" {
-                                "cloudflare_start_failed"
-                            } else {
-                                error.code
-                            }
-                        })?;
+                        .map_err(start_failure_code)?;
                         (origin, PublicIngressTransport::Cloudflare(transport))
                     }
                     TunnelProvider::TailscaleFunnel {
@@ -822,14 +861,24 @@ async fn probe_json<T: serde::de::DeserializeOwned>(
     origin: &str,
     path: &str,
     limit: usize,
-) -> Result<Option<T>, &'static str> {
+) -> Result<T, &'static str> {
     let mut response = client
         .get(format!("{origin}{path}"))
         .send()
         .await
         .map_err(|_| "cloudflare_probe_unavailable")?;
     if !response.status().is_success() {
-        return Ok(None);
+        // A status is evidence about this request only. Never retain the
+        // response body, redirect target or arbitrary upstream text.
+        return Err(match response.status().as_u16() {
+            300..=399 => "cloudflare_probe_redirect",
+            401 | 403 => "cloudflare_probe_denied",
+            404 => "cloudflare_probe_http_404",
+            502 => "cloudflare_probe_http_502",
+            503 => "cloudflare_probe_http_503",
+            530 => "cloudflare_probe_http_530",
+            _ => "cloudflare_probe_http_error",
+        });
     }
     if response
         .content_length()
@@ -848,9 +897,7 @@ async fn probe_json<T: serde::de::DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| "cloudflare_forwarding_mismatch")
+    serde_json::from_slice(&bytes).map_err(|_| "cloudflare_forwarding_mismatch")
 }
 
 fn discovery_matches(
@@ -884,18 +931,16 @@ async fn verify_discovery(origin: &str) -> bool {
             16 * 1024
         ),
     );
-    matches!((resource, server), (Ok(Some(resource)), Ok(Some(server))) if discovery_matches(origin, &resource, &server))
+    matches!((resource, server), (Ok(resource), Ok(server)) if discovery_matches(origin, &resource, &server))
 }
 
 async fn forwarding_matches(
     client: &reqwest::Client,
     origin: &str,
     prepared: &PreparedIngress,
-) -> Result<bool, &'static str> {
-    let Some(observed) = probe_json::<PreparedIngress>(client, origin, PROBE_PATH, 4096).await?
-    else {
-        return Ok(false);
-    };
+) -> Result<(), &'static str> {
+    let path = crate::route_metadata::spec(FORWARDING_PROBE_ROUTE).path;
+    let observed = probe_json::<PreparedIngress>(client, origin, path, 4096).await?;
     if observed.profile_id != prepared.profile_id
         || observed.server_instance_id != prepared.server_instance_id
         || observed.process_generation != prepared.process_generation
@@ -906,7 +951,7 @@ async fn forwarding_matches(
     {
         return Err("cloudflare_forwarding_mismatch");
     }
-    Ok(true)
+    Ok(())
 }
 
 fn forwarding_timeout(provider: &TunnelProvider, host_mode: &TunnelHostMode) -> Duration {
@@ -933,20 +978,21 @@ async fn verify_forwarding(
 async fn wait_for_forwarding<F, Fut>(timeout: Duration, mut probe: F) -> Result<(), &'static str>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<bool, &'static str>>,
+    Fut: std::future::Future<Output = Result<(), &'static str>>,
 {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_reason = "cloudflare_forwarding_timeout";
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Err("cloudflare_forwarding_timeout");
+            return Err(last_reason);
         }
-        match tokio::time::timeout_at(deadline, probe())
-            .await
-            .map_err(|_| "cloudflare_forwarding_timeout")?
-        {
-            Ok(true) => return Ok(()),
-            Err("cloudflare_forwarding_mismatch") => return Err("cloudflare_forwarding_mismatch"),
-            _ => {}
+        match tokio::time::timeout_at(deadline, probe()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err("cloudflare_forwarding_mismatch")) => {
+                return Err("cloudflare_forwarding_mismatch")
+            }
+            Ok(Err(reason)) => last_reason = reason,
+            Err(_) => return Err(last_reason),
         }
         tokio::time::sleep_until(
             (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline),
@@ -1021,7 +1067,7 @@ impl CloudflareControl {
         let ready = match probe_client() {
             Ok(client) => forwarding_matches(&client, &origin, &prepared)
                 .await
-                .unwrap_or(false),
+                .is_ok(),
             Err(_) => false,
         };
         if let Ok(mut guard) = self.attempt.lock() {
@@ -1353,10 +1399,7 @@ impl CloudflareControl {
         if scopes.len() > 64
             || scopes
                 .iter()
-                .any(|scope| !crate::oauth_http::oauth_scopes_supported().contains(&scope.as_str()))
-            || scopes
-                .iter()
-                .any(|scope| matches!(scope.as_str(), "admin" | "account:manage"))
+                .any(|scope| !crate::oauth_http::public_ingress_scope_allowed(scope))
         {
             return Err("cloudflare_scope_invalid");
         }
@@ -1607,10 +1650,8 @@ impl CloudflareOwner {
             .hoop(affix_state::inject(sessions))
             .hoop(salvo::timeout::Timeout::new(Duration::from_secs(180)))
             .push(
-                Router::with_path(crate::route_metadata::root_path(
-                    crate::route_metadata::RouteId::CloudflareForwardingProbe,
-                ))
-                .get(forwarding_probe),
+                Router::with_path(crate::route_metadata::root_path(FORWARDING_PROBE_ROUTE))
+                    .get(forwarding_probe),
             )
             .push(
                 Router::new()
@@ -1698,9 +1739,13 @@ impl CloudflareOwner {
             for profile in profiles.into_iter().filter(|profile| {
                 profile.autostart && profile.host_mode == TunnelHostMode::Embedded
             }) {
-                let _ =
-                    self.control
-                        .start(&profile.profile_id, profile.revision, false, None, None);
+                let _ = self.control.start(
+                    &profile.profile_id,
+                    profile.revision,
+                    false,
+                    Some(0),
+                    Some(&profile.configuration_id),
+                );
             }
         }
         loop {

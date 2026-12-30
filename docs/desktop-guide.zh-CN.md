@@ -22,6 +22,8 @@ Runner 文件系统 policy 仍然是权限边界。全新 Desktop 的本机 Runn
 
 刷新、复制路径和 JSON 导出都由用户明确触发。导出包含私有本机路径和身份元数据，请选择自己控制的私有目录，并在分享前检查。默认**备份清单**说明安全投影、排除内容及恢复缺项，不包含配置、凭据、数据库、日志或项目文件，不能恢复环境。不完整的路径清单禁止导出。完整秘密备份和恢复需另行设计。详见[格式与实际验证报告](implementation/configuration-inventory-backup-manifest.md)。
 
+如果历史运行状态快照占用大量空间，可在此复制本机 Server 数据库路径，按[离线清理状态审计摘要](CLI.zh-CN.md#离线清理状态审计摘要)操作。即使已关闭 Desktop，也需确认 Server 已停止。
+
 ## Runner 任务容量
 
 **项目 → 设备** 显示每个 Runner 上报的持久任务运行数、排队数和当前生效的并发上限。计数来自 Server 的容量聚合；已请求停止的任务在真正终止前仍计入运行数，因为它们仍占用执行槽位。离线、过期、不可用或未上报的状态不会显示为零使用量；普通请求调度队列单独计算。
@@ -60,7 +62,7 @@ Runner 文件系统 policy 仍然是权限边界。全新 Desktop 的本机 Runn
 
 ## 每天从首页开始
 
-首页仅显示 Server、Runner、连接状态、ChatGPT 工作入口，以及项目、活动与扩展的快捷入口。项目列表和调用记录分别在项目页、活动页查看。健康状态不再重复展示就绪信息；需要处理的故障仍显示恢复入口。本机 Full Runtime 即使没有默认 Project 也属于正常可用状态；Desktop 启动不以 Project readiness 为前置条件。
+首页显示 ChatGPT 和 Gemini 的连接状态，以及项目和服务事件入口。「最近活动」列出本次概览中会话更新最晚的三个项目。点击「需要处理」，可筛选已加载的会话，查看未完成的待办、问题、风险或失败的检查。没有默认项目也可以启动桌面版。
 
 - **项目**：展示已观察到的 Runtime Project，并提供可选的**添加本机文件夹**入口。模型 / Runtime 的路径解析仍是正常工作方式。
 - **活动** 与 **扩展**：围绕所选 Session 或已观察上下文关联的 Runtime Project 工作。
@@ -73,7 +75,7 @@ Runner 文件系统 policy 仍然是权限边界。全新 Desktop 的本机 Runn
 
 活动页分为**工具调用**、**工作会话**和**服务事件**。工具调用按来源展示最近一次调用，点击可查看完整记录；“调用完成”只描述工具执行结果，不确认 ChatGPT 已收到响应。工作会话展示进度、正在执行的任务和待确认事项；“未结束”不表示正在运行。检查结果使用明确的状态，重复任务计数与空的关注项不再占据列表，HTTP 传输与内部标识保留在详情中。
 
-首页与侧栏显示**本机 Runner** 的状态，Tunnel 计数显示本地就绪数量，不确认 ChatGPT 当前已接入。项目表的会话数量表示未结束的会话。非 macOS 平台的桌面访问设置会解释权限检查不可用，并提示检查桌面登录与项目页的会话状态；不会把缺少权限观测当作桌面工具不可用。
+点击项目名称可查看该项目的工作会话，点击路径旁的「复制路径」可复制本机或远程设备上的项目路径。项目表显示本次概览中未结束的会话数。「暂不可用」表示缺少统计数据。非 macOS 平台的桌面访问设置会解释权限检查不可用，并提示检查桌面登录与项目页的会话状态；不会把缺少权限观测当作桌面工具不可用。
 
 ChatGPT 在不同工作目录之间切换时，不需要先停止 Runtime 或 OpenAI Secure Tunnel。Runtime 会根据当前 Runner policy 解析兼容路径，并按需注册 Project。
 ## 连接 ChatGPT
@@ -91,10 +93,18 @@ Desktop 需要先建立并验证 Tailscale Funnel 或 Cloudflare HTTPS 隧道。
 打开**连接 → 连接 Gemini**。ChatGPT（OpenAI Secure Tunnel）与 Gemini（Tailscale Funnel 或 Cloudflare + OAuth）可以同时连接到同一个本机 WebCodex Server，互不冲突。如果检测到本机已有 WebCodex，点击**检查并继续**。Desktop 会先核对进程归属、项目清单、原有配置和运行中的作业，再记录迁移。阅读服务切换的影响后，再点击**确认保存并切换服务**。中断的迁移沿用原恢复记录；若上次失败的迁移未留下已安装的后台服务，可选择**清理未完成记录并重新检查**。新电脑选择**准备这台电脑 → 开始使用**。两种流程完成后都会回到 Gemini。如果本机连接的是远程 Server，请在运行该 Server 的电脑上配置 Gemini，或向管理员索取 MCP 地址。
 
 1. 在推荐的 Tailscale 卡片中点击**使用 Tailscale Funnel 连接**，或展开**其他连接方式**选择**快速体验**（Cloudflare Quick）或**使用固定地址**（Cloudflare Named）。Desktop 会检查 Tailscale 预检，或复用选定的 Cloudflare 连接、创建 Quick 连接；同时启用应用注册和机密客户端可复用刷新策略并启动。Cloudflare 首次交互式启动可下载固定版本的组件并校验 SHA-256。等待卡片显示已验证的地址。旧版 Server 首次加载专用入口时可能需要明确确认一次重启。
-2. 只有卡片显示 **Gemini MCP 地址（复制完整网址）** 后，才点击 **复制 MCP 地址** 和 **打开 Gemini**。Quick 地址形如 `https://实际随机域名.trycloudflare.com/mcp`，Named 地址形如 `https://你的固定域名/mcp`。**不要填写高级设置中的 `http://127.0.0.1:端口` 本机转发目标，也不能直接填写另一台 Server 的首页地址。**在 Gemini 网页的 **Settings → Connected Apps → Custom apps** 中添加地址并点击 **Next**。部分界面将 Connected Apps 放在 Personal Intelligence 下。浏览器跳转到 WebCodex 后，核对地址，在 Desktop 点击**复制 WebCodex 登录凭据**并确认剪贴板操作，仅把凭据粘贴到该 WebCodex 登录页。这是连接所有者的用户凭据；查看请求的权限后再授权。Gemini 的表单只需 MCP 地址。
+2. 只有卡片显示 **Gemini MCP 地址（复制完整网址）** 后，才点击 **复制 MCP 地址** 和 **打开 Gemini**。Quick 地址形如 `https://实际随机域名.trycloudflare.com/mcp`，Named 地址形如 `https://你的固定域名/mcp`。**不要在 Gemini 填写 `http://127.0.0.1:端口` 本机转发目标，也不能直接填写另一台 Server 的首页地址。**在 Gemini 网页的 **Settings → Connected Apps → Custom apps** 中添加地址并点击 **Next**。部分界面将 Connected Apps 放在 Personal Intelligence 下。浏览器跳转到 WebCodex 后，核对地址，在 Desktop 展开 **查看连接步骤**，点击 **复制 WebCodex 登录凭据**并确认剪贴板操作，仅把凭据粘贴到该 WebCodex 登录页。这是连接所有者的用户凭据；查看请求的权限后再授权。Gemini 的表单只需 MCP 地址。
 3. 在 Gemini 对话中输入 `@` 并选择刚添加的应用，试着说“查看 WebCodex Runtime 状态”。Desktop 会分别显示已观察到的 OAuth 使用和本次连接中成功的 MCP 工具调用。之后直接在对话中使用工具；Gemini 可能要求确认写入操作。[Google 的自定义应用指南](https://support.google.com/gemini/answer/17209137)
 
-**长期连接**推荐 **Tailscale Funnel**。Server 运行期间，Desktop 持续提供 Gemini 专用的公共 MCP 端点；同一地址、端口、所有者和 Profile 保持不变时，正常重启后仍保留有效授权（过期和撤销仍适用）。如需 Cloudflare 备选方案，可选择**其他连接方式 → 使用固定地址**。选择已有 Named 连接即可复用其凭据。首次配置时填写 Cloudflare Tunnel ID、固定 HTTPS 地址和 Tunnel 令牌，选择随 Server 运行或独立服务及自动启动。在 Cloudflare 中把固定主机名转发到**高级连接设置**中显示的本机转发目标。一个 Server 只允许一个活动的 Cloudflare 连接。切换时先停止正在使用的连接，并在编辑配置时明确选择哪个随服务启动。
+**长期连接**推荐 **Tailscale Funnel**。Server 运行期间，Desktop 持续提供 Gemini 专用的公共 MCP 端点；同一地址、端口、所有者和 Profile 保持不变时，正常重启后仍保留有效授权（过期和撤销仍适用）。如需 Cloudflare 备选方案，可选择**其他连接方式 → 使用固定地址**。已有 Named 连接时可直接复用其凭据。首次配置按以下顺序操作。
+
+1. 在 WebCodex 填写 Cloudflare Tunnel ID、计划使用的固定 HTTPS 地址和 Tunnel 令牌，选择随 Server 运行或独立服务及自动启动，然后保存。此时可以先留空 Cloudflare 的路由。
+2. 在编辑器或保存后的连接卡片上点击 **复制 Service URL**。在 Cloudflare 将固定主机名指向复制的本机 HTTP 地址，保存路由。如果本机地址暂不可用，请刷新并检查本机服务设置。
+3. 在 WebCodex 连接或重新连接。公网验证通过后，将卡片上的 HTTPS MCP 地址复制到 Gemini。已连接时可在 **高级连接设置** 中查看本机 Service URL。
+
+一个 Server 只允许一个活动的 Cloudflare 连接。切换时先停止正在使用的连接，并在编辑配置时明确选择哪个随服务启动。
+
+使用 Cloudflare Named 时，**隧道传输协议**默认设为**自动**，由 cloudflared 选择。UDP 不稳定时可以尝试 **HTTP/2**，需要固定使用 QUIC 时选择 **QUIC**。修改在隧道下次启动时生效。Quick 始终使用 HTTP/2。
 
 Desktop 的 Gemini 配置和新建公网入口 Profile 默认启用**保持 Gemini 登录状态（可复用的机密客户端刷新）**。这让 Gemini 在正常重启后保持机密客户端登录，而不是每次刷新都轮换刷新令牌；公共 DCR 客户端无论此设置如何都会轮换。在连接编辑器中启用**允许自动注册 OAuth 客户端**时，可以修改该选项。
 
@@ -158,7 +168,7 @@ Desktop 的授权结果不等于独立 Runner 已获授权。持久 Runner 的 G
 
 关闭窗口只会把 Desktop 隐藏到菜单栏或系统托盘。在 macOS 上，可在菜单栏菜单中开启 **关闭窗口后隐藏 Dock 图标**，窗口关闭期间 Dock 中不再显示图标。持久的 Server、Runner 和 Tunnel 服务独立于窗口运行，退出 Desktop 后也会继续运行。托盘中的 **退出 WebCodex** 会结束 Desktop 及其直接管理的进程，例如临时 Quick Share、旧版由 Desktop 管理的 Runtime 或普通 Tunnel。Core 管理的本机服务需要使用诊断页的明确控制；仅此电脑拥有的组件才显示对应控制。viewer 没有本机 Runner 控制，只有 Server 的电脑也没有 Runner 控制。Desktop 可以通过 Server 连接观察自定义旧服务，但不会接管其生命周期。首页用于旧版 Desktop Runtime 的停止操作还会更新已保存的启动偏好，不会停止独立服务。
 
-macOS 使用 **⌘ + 1–6**，Windows 使用 **Ctrl + 1–6**，依次切换首页、项目、活动、连接、扩展和设置；**⌘ / Ctrl + 7** 打开 Runtime Console，**⌘ / Ctrl + ,** 打开设置。按住 ⌘ 或 Ctrl 片刻，侧边栏会显示各页面对应的数字。这些导航快捷键在输入框和语言选择框内同样生效，普通输入及复制、粘贴等文本编辑快捷键不受影响。安装版中按 F5 或 ⌘ / Ctrl + R 不会重新加载窗口，避免丢失未保存的草稿；页面右键菜单仅在选中文字或输入框中出现。可用 Tab 聚焦按钮，用 Enter 激活；设置分区支持上下方向键及 Home / End 切换。
+macOS 使用 **⌘ + 1–6**，Windows 使用 **Ctrl + 1–6**，依次切换首页、项目、活动、连接、扩展和设置；**⌘ / Ctrl + 7** 打开运行控制台，**⌘ / Ctrl + ,** 打开设置。按住 ⌘ 或 Ctrl 片刻，侧边栏会显示各页面对应的数字。这些导航快捷键在输入框和语言选择框内同样生效，普通输入及复制、粘贴等文本编辑快捷键不受影响。安装版中按 F5 或 ⌘ / Ctrl + R 不会重新加载窗口，避免丢失未保存的草稿；页面右键菜单仅在选中文字或输入框中出现。可用 Tab 聚焦按钮，用 Enter 激活；设置分区支持上下方向键及 Home / End 切换。
 
 Runtime 和故障排查拥有独立设置分区，常用操作直接显示。主动停止后显示“已停止”，点击“启动”继续。活动页优先显示操作结果，勾选“显示进程详情”查看常规进程事件。Tunnel ID 和密钥在连接页配置；API key 不回显。
 

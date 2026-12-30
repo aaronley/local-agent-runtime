@@ -813,12 +813,7 @@ impl NativeEnvironment {
                     }
                     if let Some(client_id) = &record.runner_client_id {
                         match self
-                            .post(
-                                &record.request.server_url,
-                                "/api/runtime-console/runner",
-                                Some(token.expose()),
-                                json!({"client_id": client_id, "project_limit": 200}),
-                            )
+                            .observe_runner(record, token.expose(), client_id, 200)
                             .await
                         {
                             Ok(runner) => {
@@ -986,15 +981,6 @@ impl NativeEnvironment {
         record: &EnvironmentRecord,
         token: &str,
     ) -> SetupResultValue<Value> {
-        self.authenticated_overview(record, token, false).await
-    }
-
-    async fn authenticated_overview(
-        &self,
-        record: &EnvironmentRecord,
-        token: &str,
-        omit_sessions: bool,
-    ) -> SetupResultValue<Value> {
         if token.starts_with("wc_agent_")
             || token.starts_with("wc_boot_")
             || token.starts_with("wc_acct_")
@@ -1006,15 +992,14 @@ impl NativeEnvironment {
             .with_component("auth")
             .with_stage("user_authentication"));
         }
-        // Pre-v0.4.4 Servers require an empty JSON object and ignore the query.
-        // Fleet observation needs the authorized projects, but no Session history.
-        let path = if omit_sessions {
-            "/api/runtime-console/overview?include_sessions=false"
-        } else {
-            "/api/runtime-console/overview"
-        };
+        // Keep the empty body accepted by older Servers that ignore the query.
         let overview = self
-            .post(&record.request.server_url, path, Some(token), json!({}))
+            .post(
+                &record.request.server_url,
+                "/api/runtime-console/overview?include_sessions=false",
+                Some(token),
+                json!({}),
+            )
             .await?;
         if overview.get("service").and_then(Value::as_str) != Some("webcodex") {
             return Err(diagnostic(
@@ -1025,6 +1010,22 @@ impl NativeEnvironment {
             .with_stage("user_authentication"));
         }
         Ok(overview)
+    }
+
+    pub(crate) async fn observe_runner(
+        &self,
+        record: &EnvironmentRecord,
+        token: &str,
+        client_id: &str,
+        project_limit: usize,
+    ) -> SetupResultValue<Value> {
+        self.post(
+            &record.request.server_url,
+            "/api/runtime-console/runner?include_sessions=false",
+            Some(token),
+            json!({"client_id": client_id, "project_limit": project_limit}),
+        )
+        .await
     }
 
     async fn reachable(&self, record: &EnvironmentRecord) -> SetupResultValue<()> {
@@ -1419,18 +1420,16 @@ impl EnvironmentBackend for NativeEnvironment {
                 if !path.exists() {
                     return Ok(Missing);
                 }
-                let content = read_secret(&path)?;
-                let expected = match &record.request.mode {
-                    EnvironmentMode::Create { listen } => listen.as_str(),
-                    _ => return Ok(Unknown),
-                };
-                if env_value(content.expose(), "WEBCODEX_ADDR").as_deref() != Some(expected) {
+                if !record.request.local_server() {
+                    return Ok(Unknown);
+                }
+                bootstrap_token(store)?;
+                if !backfill_server_defaults(store, record)? {
                     return Err(diagnostic(
                         "server_binding_conflict",
                         "The existing Server configuration has another listen address",
                     ));
                 }
-                bootstrap_token(store)?;
                 Ok(Complete)
             }
             UserAuthentication => {
@@ -1682,7 +1681,13 @@ impl EnvironmentBackend for NativeEnvironment {
                         ))
                     }
                 };
-                let content = format!("WEBCODEX_ADDR={listen}\nWEBCODEX_DATA={}\nWEBCODEX_TOKEN={}\nWEBCODEX_SHARED_KEY_ENABLED=true\n", directory.join("data").display(), generate_token("wc_boot_"));
+                let mut content = format!("WEBCODEX_ADDR={listen}\nWEBCODEX_DATA={}\nWEBCODEX_TOKEN={}\nWEBCODEX_SHARED_KEY_ENABLED=true\n", directory.join("data").display(), generate_token("wc_boot_"));
+                if loopback_listen(listen) {
+                    content.push_str(
+                        &webcodex_core::server_environment::managed_loopback_file_import_setting(),
+                    );
+                    content.push('\n');
+                }
                 atomic_private_write(&directory.join("webcodex.env"), content.as_bytes())
             }
             ServerReachability => self.wait_reachable(record).await,
@@ -1819,10 +1824,7 @@ impl EnvironmentBackend for NativeEnvironment {
                 return Ok(observation);
             }
         };
-        match self
-            .authenticated_overview(record, token.expose(), record.request.local_server())
-            .await
-        {
+        match self.authenticated(record, token.expose()).await {
             Ok(overview) => observation.fleet = fleet_from_overview(&overview),
             Err(error) => {
                 observation.server_reachable = matches!(
@@ -1837,12 +1839,7 @@ impl EnvironmentBackend for NativeEnvironment {
         observation.authenticated = true;
         if let Some(client_id) = &record.runner_client_id {
             match self
-                .post(
-                    &record.request.server_url,
-                    "/api/runtime-console/runner",
-                    Some(token.expose()),
-                    json!({"client_id": client_id, "project_limit": 200}),
-                )
+                .observe_runner(record, token.expose(), client_id, 200)
                 .await
             {
                 Ok(value) => {
@@ -2566,6 +2563,46 @@ pub(crate) fn bootstrap_token(store: &EnvironmentStore) -> SetupResultValue<Secr
         )
     })
 }
+fn loopback_listen(listen: &str) -> bool {
+    listen
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+}
+
+/// Backfill only the local Server whose saved binding still matches. Setup
+/// requires a match; package upgrades leave other configurations as found.
+/// Both callers hold the Environment fence.
+pub(crate) fn backfill_server_defaults(
+    store: &EnvironmentStore,
+    record: &EnvironmentRecord,
+) -> SetupResultValue<bool> {
+    use webcodex_core::server_environment::{
+        needs_managed_loopback_default, parse_env_file_line, MANAGED_LOOPBACK, SERVER_DEFAULTS,
+    };
+    let EnvironmentMode::Create { listen } = &record.request.mode else {
+        return Ok(false);
+    };
+    let path = store.root().join("server/webcodex.env");
+    let bytes = read_private(&path)?;
+    let content = std::str::from_utf8(&bytes).map_err(|_| SetupDiagnostic::io())?;
+    let mut bindings = content
+        .lines()
+        .filter_map(parse_env_file_line)
+        .flatten()
+        .filter(|(key, _)| key == "WEBCODEX_ADDR");
+    if bindings.next().is_none_or(|(_, value)| &value != listen) || bindings.next().is_some() {
+        return Ok(false);
+    }
+    if loopback_listen(listen) && needs_managed_loopback_default(content) {
+        crate::storage::append_private_env_line(
+            &path,
+            &bytes,
+            &format!("{SERVER_DEFAULTS}={MANAGED_LOOPBACK}"),
+        )?;
+    }
+    Ok(true)
+}
+
 pub(crate) fn env_value(content: &str, key: &str) -> Option<String> {
     content
         .lines()

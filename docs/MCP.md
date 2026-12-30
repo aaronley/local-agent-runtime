@@ -10,6 +10,16 @@ For everyday use, run a regular Server + Runner. Follow the [Full Setup guide](P
 
 If you only want to try one repository temporarily, use the `share` path below.
 
+## Optional Job terminal events
+
+For a regular Server with a managed user, set `WEBCODEX_MCP_EVENTS_ENABLED=true` at startup and rescan the plugin. The default is off. Use the adaptive `/mcp` endpoint with managed-user OAuth or a personal user token holding `runtime:read` and `project:read`. The Runner must be visible to that account. Anonymous, shared-key, project-share and CLI connections do not advertise events.
+
+[OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) discovery works through `server/discover` or `initialize`. Request `job.terminal` for exactly one `job_id` or canonical `project_id` (for example `agent:runner:demo`). Project subscriptions require a verifiable registration identity. Subscribe before completion. There is no history replay. The host provides the HTTPS callback and signing key. Allow direct outbound DNS and HTTPS to public hostnames. Protect the SQLite database and backups like credentials because they contain callback URLs and signing keys.
+
+Subscriptions last at most 24 hours and end at credential expiry if earlier. Refresh with the same account, OAuth client, filter and URL. Rotation signs with both keys for five minutes. Unsubscribe with the original filter and URL. A server retains at most 32 subscriptions per user, 512 total and 8192 delivery records. Saturation can drop notifications. Pending sends survive restart within Job retention and subscription validity. A missing Project inventory or unavailable Job can prevent delivery. Transient failures get at most five attempts. HTTP 410 removes the subscription and 413 ends that delivery.
+
+A 2xx acknowledges receipt only. Deduplicate by `eventId`, then call `observe_jobs` with `{"items":[{"job_id":"<data.job_id>"}]}`. Never resubmit the Job based on a missing or duplicate event. Host support and permission to run cloud tasks determine whether a conversation wakes.
+
 ## ChatGPT host-side Developer MCP errors
 
 If ChatGPT reports:
@@ -98,6 +108,8 @@ Manual Cloudflare OAuth and temporary OAuth Project Share continue to use their 
 
 ## Claude and other MCP clients
 
+For a Desktop Cloudflare connection, check the scopes on the consent page. Reading and exporting Project files requires `project:read` and a host that can retrieve the MCP resource link for an export. Uploading requires `project:write`. Both scopes are in the Desktop default. Project access and Runner capabilities still apply. If only attachment import fails, check whether the host supplies file parameters and whether the [client is trusted for that source](AUTH_MODEL.md#oauth2). A dynamically registered client needs explicit file-import trust even with write access.
+
 Use the same printed `/mcp` URL and authentication values. In Claude, add a
 custom connector and paste the MCP URL. Other MCP clients should be configured
 with the same endpoint and the authentication mechanism reported by the CLI.
@@ -115,20 +127,45 @@ Read + Use, and run `webcodex share --tunnel openai`. ChatGPT uses Connection:
 Tunnel + No authentication; the temporary WebCodex Bearer stays local and is
 injected by the native Rust Tunnel client.
 
-For a long-lived **loopback-only** Server reached through OpenAI Secure Tunnel,
-ChatGPT host-file rewrites authenticated by the explicitly allowed local tunnel
-credential can be trusted by setting
-`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT=true`. Starting with v0.4.2,
-WebCodex Desktop writes this value by default for the local loopback Server it owns; an
-existing explicit value is never overwritten. The exception works only when
-`WEBCODEX_ADDR` resolves to loopback and the authenticated credential is either a
-normal user API token or the configured Server bootstrap credential used by the
-Desktop regular Tunnel. The regular Tunnel derives that credential from the local
-`WEBCODEX_TOKEN` configuration and injects it into its private native Tunnel
-authorization; users should not copy or expose that credential. Independent/network-
-accessible Servers remain off by default and must not use this as a substitute for
-OAuth.
+### Diagnosing attachment import through Secure Tunnel
 
+The regular OpenAI Tunnel injects its saved credential into the request to
+its fixed local MCP target. A new managed profile takes that credential from
+the Server bootstrap configuration. The standalone service uses its effective
+`WEBCODEX_TOKEN`. Control-plane credential rotation retains the saved local
+binding. ChatGPT's “No authentication” selection describes the Host side
+of the Tunnel. The Server classifies each authenticated request separately.
+
+Both legacy Desktop and persistent Environment setup enable
+`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT` for their managed local
+loopback Server. Setup resume and package upgrade backfill a missing setting
+in older Environment files. An explicit setting takes precedence, including
+`false`. A running Server reads its configuration at startup. The exception
+requires a loopback bind and a normal user API token or configured bootstrap
+credential. Independent Servers default to off.
+
+1. Read full `get_runtime_status` with `compact=false` and `summary_only=false`.
+   `effective_config.auth.loopback_file_import_enabled` reports the switch
+   captured by that Server process. A missing field or `null` means unknown.
+2. With operational audit access (`account:manage` for scoped credentials),
+   use `POST /api/audit/sessions` and `POST /api/audit/session`. Select the
+   `import_host_files` event by time and Project within a bounded
+   `events_limit`. Its `summary.host_file_import` contains the Server's
+   authentication and credential categories, source trust decision and reason,
+   and received reference shape. For example, `loopback_file_import_disabled`
+   identifies an eligible credential with the switch off. Older or absent rows
+   provide no evidence about the attempt. Payload tracing is unnecessary.
+3. Native ChatGPT MCP advertises `openai/fileParams` on the named tool.
+   The Host is expected to turn its selected strings into objects before the
+   request reaches the Server. An external Host Code Mode callable may expose
+   strings without performing that conversion. `received_refs=strings` means
+   strings reached WebCodex. `file_objects` means every item had the advertised
+   string ID and download URL. `malformed` means the supplied shape differed,
+   and `unknown` means the field was unavailable. Source trust is evaluated
+   separately. The provenance refusal occurs after argument deserialization
+   and before DNS or download. The actual Host surface and who populated the
+   objects remain unknown from this evidence. Only a successful import result establishes the
+   committed destination and digest.
 
 When a loopback-only Desktop Server is behind a local HTTP proxy and OpenAI
 attachment domains resolve to a proxy-managed fake IP, direct TLS connections
@@ -576,7 +613,7 @@ For standard-client command failures (`isError=true`, `tool_failure=false`, and 
 
 Ordinary clients retain standard MCP `isError` behavior. For requests whose `_meta["io.modelcontextprotocol/clientInfo"].name` is exactly `openai-mcp` (any version), the MCP adapter applies an **OpenAI structured-failure compatibility projection**: WebCodex-owned canonical `ToolResult` failures use `isError=false`, while `structuredContent.success=false` remains authoritative and the complete output/error is preserved. The current OpenAI Host promotes `isError=true` to an exception without exposing `structuredContent`; this projection preserves machine-actionable failure and recovery data and can be removed when that Host behavior changes. JSON-RPC/protocol errors remain errors, and upstream third-party MCP/Plugin passthrough results retain provider semantics.
 
-Gemini may expose only the text of a tool result to the model. On the Adaptive surface, a `tools/call` request with the HTTP header `User-Agent: Google` receives the complete `structuredContent` JSON in `content[0].text` for ordinary WebCodex tools. The adapter checks the current request, including calls without `_meta`. This header selects only the text format. ChatGPT, other clients and requests without a User-Agent receive the usual concise text by default.
+Gemini and Claude Custom Connectors may expose only the text of a tool result to the model. On the Adaptive surface, a `tools/call` request with a single `User-Agent` header matching `Google` or `Claude-User` receives the complete `structuredContent` JSON in `content[0].text` for ordinary WebCodex tools. The adapter checks the current request, including calls without `_meta`. This header selects only the text format. ChatGPT, other clients and requests without a User-Agent receive the usual concise text by default.
 
 Leave `WEBCODEX_MCP_TEXT_JSON_COMPAT` unset or set it to `false` for automatic selection. Set it to `true` to force the JSON text copy for ordinary tool results across clients, for example when serving a Claude Custom Connector that hides structured results. Native images, resource links, App-specific content and third-party passthrough use their own framing.
 

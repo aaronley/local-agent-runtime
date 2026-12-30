@@ -17,8 +17,8 @@ pub use cloudflare_tunnel::{
     cloudflare_ingress_port, cloudflare_tunnel_profile, cloudflare_tunnel_profiles,
     load_cloudflare_server_ingress_port, load_cloudflare_server_materializations,
     load_cloudflare_tunnel_materialization, materialize_cloudflare_tunnel_profiles,
-    CloudflareProfileTarget, CloudflareTunnelProfileRequest, CloudflareTunnelRuntimeProfile,
-    TunnelProvider,
+    CloudflareProfileTarget, CloudflareProtocol, CloudflareTunnelProfileRequest,
+    CloudflareTunnelRuntimeProfile, TunnelProvider,
 };
 pub mod tailscale_funnel;
 pub use tailscale_funnel::{
@@ -46,6 +46,7 @@ pub mod service;
 pub mod session_service;
 mod storage;
 mod tunnel;
+pub mod tunnel_process;
 mod tunnel_recovery;
 pub use tunnel_recovery::{TunnelRecoveryObservation, TunnelRecoveryRequest};
 mod types;

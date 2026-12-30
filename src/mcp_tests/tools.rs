@@ -47,8 +47,8 @@ async fn mcp_route_recovery_rejects_unavailable_tools_without_gateway_retry() {
     let runtime = test_runtime_with_mcp_settings(true, false);
     for stateless in [false, true] {
         for name in [
-            "tool_manifest",
-            "runtime_status",
+            "job_write_input",
+            "session_handoff_summary",
             "unknown_tool_name",
             "get_work_result_state",
         ] {
@@ -69,6 +69,43 @@ async fn mcp_route_recovery_rejects_unavailable_tools_without_gateway_retry() {
             assert!(message.contains("unavailable"), "{name}: {message}");
             assert!(message.contains("tools/list"), "{name}: {message}");
             assert!(!message.contains("call_runtime_tool"), "{name}: {message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_diagnostic_names_are_direct_only_in_both_protocols() {
+    let runtime = test_runtime_with_mcp_settings(true, false);
+    for stateless in [false, true] {
+        for (name, canonical) in [
+            ("runtime_status", "get_runtime_status"),
+            ("tool_manifest", "read_tool_manifest"),
+        ] {
+            let call = |params| {
+                let params = if stateless {
+                    mcp_2026_params(params)
+                } else {
+                    params
+                };
+                handle_mcp_request(&runtime, rpc("tools/call", Some(json!(8100)), params), None)
+            };
+            let McpOutcome::Ok(value) = call(json!({
+                "name": "read_tool_manifest", "arguments": {"tool_name": name}
+            }))
+            .await
+            else {
+                panic!("manifest lookup failed for {name}")
+            };
+            assert_eq!(
+                value["result"]["structuredContent"]["output"]["name"],
+                canonical
+            );
+            let McpOutcome::Ok(value) =
+                call(adaptive_runtime_gateway_params(name, json!({}))).await
+            else {
+                panic!("expected gateway rejection for {name}")
+            };
+            assert_eq!(value["result"]["structuredContent"]["success"], false);
         }
     }
 }
@@ -1011,33 +1048,39 @@ fn read_project_artifact_stays_gateway_only_without_changing_generic_schema() {
 
 #[test]
 fn mcp_tools_list_exposes_host_file_params_for_conversation_import() {
-    let payload = mcp_tools_list_payload_with_compact(false);
-    let tool = payload["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "import_host_files")
-        .expect("MCP conversation import tool");
+    for compact in [false, true] {
+        let payload = mcp_tools_list_payload_with_compact(compact);
+        let tool = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "import_host_files")
+            .expect("MCP conversation import tool");
 
-    assert_eq!(
-        tool["_meta"]["openai/fileParams"],
-        json!(["openaiFileIdRefs"])
-    );
-    let refs = &tool["inputSchema"]["properties"]["openaiFileIdRefs"];
-    assert_eq!(refs["type"], "array");
-    assert_eq!(refs["minItems"], 1);
-    assert_eq!(refs["maxItems"], 10);
-    assert_eq!(
-        refs["items"]["required"],
-        json!(["download_url", "file_id"])
-    );
-    for property in ["download_url", "file_id", "mime_type", "file_name"] {
-        assert_eq!(refs["items"]["properties"][property]["type"], "string");
+        assert_eq!(
+            tool["_meta"]["openai/fileParams"],
+            json!(["openaiFileIdRefs"])
+        );
+        let refs = &tool["inputSchema"]["properties"]["openaiFileIdRefs"];
+        assert_eq!(refs["type"], "array");
+        assert_eq!(refs["minItems"], 1);
+        assert_eq!(refs["maxItems"], 10);
+        assert_eq!(
+            refs["items"]["required"],
+            json!(["download_url", "file_id"])
+        );
+        for property in ["download_url", "file_id", "mime_type", "file_name"] {
+            assert_eq!(refs["items"]["properties"][property]["type"], "string");
+        }
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("External Code Mode binding depends on its Host"));
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("host file-reference mechanism"));
     }
-    assert!(tool["description"]
-        .as_str()
-        .unwrap()
-        .contains("host file-reference mechanism"));
 }
 
 #[test]

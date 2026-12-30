@@ -468,6 +468,7 @@ mod tests {
         let named = TunnelProvider::CloudflareNamed {
             public_origin: "https://studio.example".into(),
             tunnel_id: "studio".into(),
+            protocol: webcodex_environment::CloudflareProtocol::Auto,
         };
         assert!(provider_preference_matches("tailscale_funnel", &tailscale));
         assert!(!provider_preference_matches("cloudflare_quick", &tailscale));

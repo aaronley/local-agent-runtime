@@ -44,6 +44,7 @@ LaunchAgent 与 Windows 用户计划任务需要该用户保持登录。旧服�
 | `status --json` / `doctor --json` | 查看已保存配置、Server 连通性、Runner/项目就绪状态和结构化诊断。 |
 | `start COMPONENT` / `stop COMPONENT` / `restart COMPONENT` | 显式控制环境所拥有的 `server`、`runner` 或 standalone `tunnel`；命名 standalone Tunnel 使用 `--profile NAME`。 |
 | `configure-tunnel [PROFILE] --provider openai\|cloudflare_named\|cloudflare_quick\|tailscale_funnel` | 创建或编辑由 Server 托管或独立服务托管的命名 Profile。`--funnel-port 443\|8443\|10000` 与可选 `--public-origin https://<node>.<tailnet>.ts.net[:port]` 仅用于 `tailscale_funnel`；省略 `--public-origin` 时根据只读预检推导推荐地址。`--dcr-refresh-policy rotating\|reusable` 适用于任意公网入口提供方。凭据只允许隐藏输入或受保护文件；Tailscale Funnel 不需要凭据。 |
+| `configure-tunnel PROFILE --expected-revision N --protocol auto\|http2\|quic` | 选择 Cloudflare Named 下次启动时使用的传输协议。省略时保留已保存的选择，新配置默认使用 auto。 |
 | `tailscale-preflight [--json]` | 只读 Tailscale Funnel 就绪检查：安装、登录/连通、HTTPS 证书、tailnet Funnel 能力、允许/已占用端口、推荐端口/地址和原因码。不保存凭据。 |
 | `tunnel-status [PROFILE]` | 查看精确 profile 身份、owner、就绪状态，以及是否需要显式重启 Server。 |
 | `tunnel-host PROFILE --host embedded\|standalone` | 仅在旧 owner 已干净停止、standalone 服务已卸载后，显式转移已有 profile 的 owner。 |
@@ -157,6 +158,21 @@ detached-process 行为。
 | `webcodex server status` | 检查 authoritative socket/service 状态、HTTP 可达性与构建版本 |
 | `webcodex server logs` | 读取 Server service journal |
 | `webcodex server uninstall` | stop/disable/remove 受管 socket/service pair |
+
+#### 离线清理状态审计摘要
+
+如果历史运行状态快照占用大量空间，请先停止本机 Server（包括套接字激活或自动重启），关闭数据库查看器。以数据库所有者身份运行对应版本的 Server 程序。确认现有数据库的绝对路径，所在目录应为私有且可写。Desktop 的**设置 → 配置与数据**中可以查看配置的数据库路径。
+
+```sh
+webcodex-server clean-status-audit "/absolute/path/webcodex.db"
+webcodex-server clean-status-audit "/absolute/path/webcodex.db" --apply
+```
+
+第一条命令预览匹配事件数和可减少的摘要字节数。确认后再执行第二条命令。每次运行都会重新扫描当前文件。只处理能识别出 WebCodex 旧版输出的成功 HTTP 状态查询，跳过无效 JSON、重复的 output 字段及超过 1 MiB 的摘要。只移除摘要顶层的 `output`，保留事件、关联、其他摘要字段、MCP 记录和失败记录。
+
+请为同目录完整备份和 SQLite 临时文件预留空间。修改记录前，工具会创建并校验 `webcodex-before-audit-*.db` 私有备份，其中含凭据，请按原库同等保护。不要使用未完成的 `.partial` 文件。每批最多提交 128 条事件。若中断，请保留首次校验通过的备份，重新预览后再继续。后续备份可能已包含先前批次的变更。
+
+SQLite 会复用释放的页。若要缩小文件，可在本次或后续的 `--apply` 命令末尾加上 `--vacuum`。存在空闲页时会重建数据库，可能需要大量额外空间。重建失败时，已提交的清理仍然生效。再次预览确认匹配数为零，再启动 Server 并核对审计历史。备份在移至其他私有存储或按需处置前仍占用空间。恢复备份会回退整个数据库，包括之后的更改。恢复前请保持 Server 停止，并另行保留当前数据库及其 WAL 相关文件。
 
 ## Controller（CLI 管理工具）
 
@@ -397,6 +413,17 @@ CLI 请求默认遵循标准代理环境变量（`HTTP_PROXY`、`HTTPS_PROXY`、
 Linux/macOS 托管服务需要匹配服务管理器的当前 PID；暂不能验证精确 PID 的其他管理器保守返回未就绪。
 `tunnel_restart_uncertain` 需要先核对历史执行效果；诊断不会重放写操作。
 readiness v1 增加可选的 `state`、`diagnostic` 字段，旧文件仍可读取，缺失状态保持未知。
+
+### macOS 升级后的独立 OpenAI Tunnel 恢复
+
+沿用原 Tunnel ID、本地地址和凭据，运行 `webcodex server tunnel --provider openai --env-file <env> --json`。
+遇到 `tunnel_restart_uncertain` 时，查看可选的 `recovery_detail` 和 `next_action`。
+
+- `tunnel_owner_active` 表示可能仍有进程持有所有权。只通过正常流程停止已确认的 Tunnel。
+- `tunnel_owner_reboot_required` 表示 v3 marker 缺少进程启动时间，本次已在该 marker 上记录系统启动会话。等待该 PID 空出，或在**本次记录之后**重启这台 Mac，再执行原命令。即使 PID 再次被复用，启动会话变化也能证明旧进程已退出。原 binding 和收据仍须通过校验。
+- `tunnel_owner_unverifiable` 表示启动会话证据不可用或无效。等待进程自然退出后重试，不要按 PID 终止陌生进程。
+
+完整保留 marker、锁和收据日志。单独核对不确定操作的结果，切勿重放。独立恢复无需 Environment 或 Profile。
 
 ### 单 Profile 受控恢复
 

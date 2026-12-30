@@ -51,6 +51,21 @@ profile edits require the displayed `--expected-revision N`; omitting credential
 retains only that exact profile's existing token. Provider/host transfer cannot
 silently take over a running owner.
 
+For Named tunnels, **Tunnel protocol** controls how cloudflared connects to
+Cloudflare. **Automatic** leaves the choice to cloudflared. Try **HTTP/2** if
+UDP is unreliable, or select **QUIC** to require it. Quick stays on HTTP/2.
+
+To change a saved Named profile, replace N with its current revision.
+
+```sh
+webcodex environment configure-tunnel personal --expected-revision N --protocol http2 --json
+```
+
+Use `--protocol quic` to require QUIC or `--protocol auto` to restore Automatic.
+Omitting the option keeps the saved choice. New profiles and older records
+without a choice default to Automatic. The change takes effect on the next
+tunnel launch. Follow any apply or restart instructions shown after saving.
+
 Start or explicitly restart the Server when configuration reports that action,
 then observe and start the selected embedded profile:
 
@@ -66,6 +81,21 @@ the remotely managed Tunnel; WebCodex does not edit its Cloudflare dashboard
 routing. Activation requires a round-trip probe proving the exact Server,
 profile, process generation and unpredictable nonce. A different WebCodex Server
 or a generic successful HTTP response cannot satisfy the probe.
+
+During startup, HTTP 503 on `/mcp` or OAuth discovery is expected until
+admission opens. WebCodex checks `/.well-known/webcodex-connection` separately.
+Use `cloudflare-status PROFILE --json` to inspect the embedded attempt's
+`reason_code`. Avoid sharing the probe response, which contains a nonce.
+
+| Reason | What to check |
+| --- | --- |
+| `cloudflare_probe_http_404`, `_502`, `_503`, `_530` | The last completed probe received that HTTP status. Check the public hostname, connector and local target. A 503 alone does not identify which service returned it. |
+| `cloudflare_probe_redirect`, `cloudflare_probe_denied` | Check redirect and access rules for the probe path. The probe does not follow redirects. |
+| `cloudflare_probe_http_error` | The probe received another unsuccessful HTTP status. Check the upstream service. |
+| `cloudflare_probe_unavailable` | Check DNS, TLS and connectivity from the Server account. The probe could not complete the request or read the response. |
+| `cloudflare_forwarding_timeout` | No probe completed within the startup window. Check connectivity from the Server. |
+| `cloudflare_forwarding_mismatch` | Check for a wrong target, cached reply or invalid response. WebCodex stops immediately when the response fails validation. |
+| `cloudflare_version_check_failed` | The isolated version check failed before tunnel launch. Check execution permissions and any `WEBCODEX_CLOUDFLARED_BIN` override under the service account. |
 
 For Gemini, follow [Connect Gemini on the web](desktop-guide.md#connect-gemini-on-the-web), or enable DCR on this profile with `--oauth-dcr true` at configuration time. New and legacy profiles default to disabled. The native `save_tunnel_profile` request accepts optional `oauth_dynamic_registration_enabled` and the observed `expected_revision`. Omitting the flag on edit retains its value. Read the saved selection from the profile snapshot (an absent flag means false). Apply the returned owner action, then connect Gemini using the public MCP URL. [Desktop Cloudflare setup and registration limits](MCP.md#desktop-cloudflare-setup)
 

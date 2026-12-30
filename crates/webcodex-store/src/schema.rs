@@ -33,6 +33,7 @@ impl Database {
         let now = chrono::Utc::now().timestamp();
         db.purge_stale_auth_rows(now)?;
         db.prune_job_receipts(now)?;
+        db.prune_events(chrono::Utc::now().timestamp_micros())?;
         // All schema/backfill/startup writes complete on the sole writer first.
         db.open_history_reader()?;
         Ok(db)
@@ -549,6 +550,7 @@ impl Database {
 
         // Generic Job terminal attention has its own authority model and bounded
         // one-shot store; it deliberately does not reuse Durable Agent waits.
+        conn.execute_batch(crate::mcp_events::SCHEMA)?;
         Self::ensure_job_terminal_wait_schema(&mut conn)?;
 
         // Agent Wake is the shared durable continuation/outbox domain. Initialize it
@@ -988,7 +990,7 @@ impl Database {
 
 // These columns are present after normal v0.4.6 initialization. Entirely absent
 // domains can still be created; existing older tables must use that bridge first.
-fn validate_supported_domain_schemas(conn: &Connection) -> anyhow::Result<()> {
+pub(super) fn validate_supported_domain_schemas(conn: &Connection) -> anyhow::Result<()> {
     const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
         ("wc_agent_waits", &["mode", "goal_id"]),
         (

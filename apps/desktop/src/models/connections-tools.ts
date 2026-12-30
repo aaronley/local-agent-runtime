@@ -1,6 +1,7 @@
+export type CloudflareProtocol = "auto" | "http2" | "quic";
 export type TunnelProvider =
   | { kind: "openai" }
-  | { kind: "cloudflare_named"; public_origin: string; tunnel_id: string }
+  | { kind: "cloudflare_named"; public_origin: string; tunnel_id: string; protocol?: CloudflareProtocol }
   | { kind: "cloudflare_quick" }
   | { kind: "tailscale_funnel"; public_origin: string; funnel_port: number };
 export type RefreshTokenPolicy = "rotating" | "reusable";
@@ -73,6 +74,7 @@ export interface TunnelConnection {
   logs: { timestamp_ms: number; event: string }[];
 }
 export interface ConnectionsSnapshot {
+  cloudflare_ingress_port?: number;
   profiles: TunnelConnection[];
   running: number;
   needs_attention: number;

@@ -31,6 +31,49 @@ fn profile() -> CloudflareTunnelRuntimeProfile {
 }
 
 #[test]
+fn cloudflare_protocol_is_closed_and_named_only() {
+    for (arg, expected) in [
+        ("auto", CloudflareProtocol::Auto),
+        ("http2", CloudflareProtocol::Http2),
+        ("quic", CloudflareProtocol::Quic),
+    ] {
+        assert_eq!(
+            input(&[
+                "configure-tunnel",
+                "named",
+                "--protocol",
+                arg,
+                "--expected-revision",
+                "4"
+            ])
+            .unwrap()
+            .protocol,
+            Some(expected)
+        );
+    }
+    for provider in ["cloudflare_quick", "openai"] {
+        assert!(input(&[
+            "configure-tunnel",
+            "--provider",
+            provider,
+            "--protocol",
+            "http2"
+        ])
+        .is_err());
+    }
+    assert!(input(&["cloudflare-start", "named", "--protocol", "quic"]).is_err());
+    assert!(input(&["configure-tunnel", "--protocol", "http3"]).is_err());
+    assert!(input(&[
+        "configure-tunnel",
+        "--protocol",
+        "auto",
+        "--protocol",
+        "quic"
+    ])
+    .is_err());
+}
+
+#[test]
 fn cloudflare_configuration_is_explicit_and_credential_inputs_are_files() {
     let named = input(&[
         "configure-tunnel",
@@ -378,6 +421,7 @@ fn human_status_guidance_distinguishes_quick_vs_named_and_disconnected_vs_ended(
     let named_provider = TunnelProvider::CloudflareNamed {
         public_origin: "https://mcp.example.com".into(),
         tunnel_id: "named-id".into(),
+        protocol: webcodex_environment::CloudflareProtocol::Auto,
     };
     let running_quick = json!({
         "profile_id": "trial",
@@ -507,6 +551,7 @@ fn configure_summary_recommends_named_for_long_lived_and_marks_quick_short_term(
         provider: TunnelProvider::CloudflareNamed {
             public_origin: "https://mcp.example.com".into(),
             tunnel_id: "named-id".into(),
+            protocol: webcodex_environment::CloudflareProtocol::Auto,
         },
         profile_id: "personal".into(),
         tunnel_id: "named-id".into(),

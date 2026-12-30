@@ -140,6 +140,7 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
         </details>
       </>}
       {selected && <CloudflareConnectionCard
+        ingressPort={state.topology?.server.kind === "local" ? state.connections?.cloudflare_ingress_port : undefined}
         profile={selected} canStart={canStart} busy={busy} onEdit={() => onEdit(selected)} onDelete={() => onDelete(selected)}
         onRepair={onRepair} onRestartServer={onRestartServer} onEnableRegistration={() => onPrepare(selected)} />}
       {selected && <details className="connection-details"><summary>{c("otherConnectionMethods")}</summary>
@@ -157,14 +158,14 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
         </>}
       </details>}
     </>}
-    <div className="connection-guide" aria-label={c("geminiSteps")}>
-      <h3>{c("geminiSteps")}</h3>
+    <details className="connection-guide connection-details">
+      <summary>{c("geminiSteps")}</summary>
       <p>{c("geminiInstructions")}</p>
       {canStart && selected && state.topology?.server.kind === "local" && <div className="gemini-sign-in">
         <p className="field-help">{c("geminiCredentialHelp")}</p>
         <RuntimeCredentialCopy state={state} disabled={busy} label={c("copyWebcodexCredential")} copiedLabel={c("geminiCredentialCopied")} />
       </div>}
       <details className="connection-details"><summary>{c("geminiRequirements")}</summary><p>{c("geminiEligibility")}</p></details>
-    </div>
+    </details>
   </section>;
 }

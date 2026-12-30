@@ -1508,13 +1508,8 @@ impl NativeEnvironment {
             if let Some(client_id) = &record.runner_client_id {
                 let token = read_secret(&store.root().join("webcodex-user-token"))?;
                 Some(
-                    self.post(
-                        &record.request.server_url,
-                        "/api/runtime-console/runner",
-                        Some(token.expose()),
-                        json!({"client_id":client_id,"project_limit":1}),
-                    )
-                    .await?,
+                    self.observe_runner(record, token.expose(), client_id, 1)
+                        .await?,
                 )
             } else {
                 None
@@ -2110,6 +2105,9 @@ impl NativeEnvironment {
                 }
             }
         }
+        // The installed candidate reads the managed profile on its first start.
+        // Earlier releases ignore it even if their own CLI performs rollback.
+        crate::native::backfill_server_defaults(store, &journal.record)?;
         for component in [Component::Server, Component::Runner, Component::Tunnel] {
             if component == Component::Server
                 && journal
@@ -2403,12 +2401,7 @@ impl NativeEnvironment {
                 })?;
                 let user_token = read_secret(&store.root().join("webcodex-user-token"))?;
                 let runner = self
-                    .post(
-                        &journal.record.request.server_url,
-                        "/api/runtime-console/runner",
-                        Some(user_token.expose()),
-                        json!({"client_id":client_id,"project_limit":200}),
-                    )
+                    .observe_runner(&journal.record, user_token.expose(), client_id, 200)
                     .await?;
                 if runner.get("connected").and_then(Value::as_bool) != Some(true) {
                     return Err(error(
@@ -3276,6 +3269,87 @@ mod tests {
             rollback_from: None,
             replacement_started: false,
             snapshot_digest: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_finish_reconciles_saved_loopback_server_configuration() {
+        use crate::storage::{atomic_private_write, read_private};
+        let temp = crate::test_tempdir().unwrap();
+        let store = EnvironmentStore::open(temp.path().join("environment")).unwrap();
+        let path = store.root().join("server/webcodex.env");
+        for (listen, explicit, should_add) in [
+            ("127.0.0.1:18880", "", true),
+            ("[::1]:18880", "", true),
+            ("127.0.0.1:18880", "\n#EBCODEX_SERVER_DE", true),
+            (
+                "127.0.0.1:18880",
+                "\nexport WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT='false'",
+                false,
+            ),
+            (
+                "127.0.0.1:18880",
+                "\nWEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT=",
+                false,
+            ),
+            ("0.0.0.0:18880", "", false),
+        ] {
+            let mut journal = fixture(store.root(), Phase::SnapshotReady);
+            journal.record.request.mode = EnvironmentMode::Create {
+                listen: listen.into(),
+            };
+            let original = format!("WEBCODEX_ADDR={listen}\r\n# existing configuration\r\nWEBCODEX_TOKEN=fixture{explicit}");
+            atomic_private_write(&path, original.as_bytes()).unwrap();
+            save(&store, &journal).unwrap();
+            let mut backend = NativeEnvironment::new().unwrap();
+            backend.upgrade_finish(&store).await.unwrap();
+            let upgraded = read_private(&path).unwrap();
+            let expected = if should_add {
+                format!("{original}\nWEBCODEX_SERVER_DEFAULTS=managed_loopback\n")
+            } else {
+                original
+            };
+            assert!(
+                upgraded == expected.as_bytes(),
+                "only an absent managed default may be appended"
+            );
+            assert_eq!(
+                backend
+                    .reconcile(&store, &mut journal.record, SetupStep::ServerConfiguration)
+                    .await
+                    .unwrap(),
+                Reconciliation::Complete
+            );
+            assert!(read_private(&path).unwrap() == upgraded);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_import_backfill_skips_changed_or_ambiguous_server_bindings() {
+        use crate::storage::{atomic_private_write, read_private};
+        let temp = crate::test_tempdir().unwrap();
+        let store = EnvironmentStore::open(temp.path().join("environment")).unwrap();
+        let path = store.root().join("server/webcodex.env");
+        for binding in [
+            "WEBCODEX_ADDR=127.0.0.1:18881",
+            "WEBCODEX_ADDR=127.0.0.1:18880\nexport WEBCODEX_ADDR='127.0.0.1:18881'",
+        ] {
+            let mut journal = fixture(store.root(), Phase::SnapshotReady);
+            journal.record.request.mode = EnvironmentMode::Create {
+                listen: "127.0.0.1:18880".into(),
+            };
+            let original = format!("{binding}\nWEBCODEX_TOKEN=fixture");
+            atomic_private_write(&path, original.as_bytes()).unwrap();
+            save(&store, &journal).unwrap();
+            let mut backend = NativeEnvironment::new().unwrap();
+            backend.upgrade_finish(&store).await.unwrap();
+            assert!(read_private(&path).unwrap() == original.as_bytes());
+            let error = backend
+                .reconcile(&store, &mut journal.record, SetupStep::ServerConfiguration)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "server_binding_conflict");
+            assert!(read_private(&path).unwrap() == original.as_bytes());
         }
     }
 

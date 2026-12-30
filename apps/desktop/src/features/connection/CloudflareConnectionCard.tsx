@@ -1,3 +1,4 @@
+import { NamedRoute } from "./NamedRoute";
 import { useEffect, useRef, useState } from "react";
 import { PasswordInput, TextInput } from "@mantine/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -64,6 +65,7 @@ function OAuthHandoff({ profile, status, onClose }: { profile: TunnelConnection;
 }
 
 interface CardProps {
+  ingressPort?: number;
   profile: TunnelConnection;
   canStart: boolean;
   busy: boolean;
@@ -79,7 +81,7 @@ export function CloudflareConnectionCard(props: CardProps) {
   return <CloudflareProfile key={JSON.stringify([profile.id, profile.configuration_id, profile.revision, canStart])} {...props} />;
 }
 
-function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair, onRestartServer, onEnableRegistration }: CardProps) {
+function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDelete, onRepair, onRestartServer, onEnableRegistration }: CardProps) {
   const c = useConnectionsTools(); const p = useProduct();
   const { t } = useLocale();
   const { status, failure, failureCode, actionPending, run, refresh } = useCloudflareControl(profile, canStart);
@@ -122,6 +124,13 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
   // Runner connectivity can recover independently; only identity/ownership faults need Runtime repair.
   const identityRepair = reason === "cloudflare_identity_repair_required" || reason === "cloudflare_owner_repair_required";
   const routeMismatch = reason === "cloudflare_forwarding_mismatch" || reason === "cloudflare_forwarding_timeout";
+  const probeStatus = /^cloudflare_probe_http_(404|502|503|530)$/.exec(reason ?? "")?.[1];
+  const diagnostic = probeStatus ? c("probeHttp").replace("{status}", probeStatus)
+    : reason === "cloudflare_probe_denied" || reason === "cloudflare_probe_redirect" ? c("probeAccess")
+    : reason === "cloudflare_version_check_failed" ? c("versionCheckFailed")
+    : reason === "cloudflare_probe_unavailable" || reason === "cloudflare_probe_http_error"
+      || routeMismatch ? t("gemini.forwardFailure")
+    : null;
   const discoveryRetry = reason === "cloudflare_discovery_unavailable";
   const verifying = reason === "cloudflare_discovery_pending";
   const registrationUnavailable = dcr && running && !verifying && !status.registration_available;
@@ -134,15 +143,13 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     </div>;
   const advanced = dcr || Boolean(onEnableRegistration);
   const awaitingGeminiUrl = Boolean(onEnableRegistration || dcr) && !origin;
-  const tailscaleRouteReason = reason === "cloudflare_forwarding_mismatch" || reason === "cloudflare_forwarding_timeout";
   const missingUrlReason = ingressNotApplied || profile.server_restart_required ? c("serverRestartHelp")
-    : tailscale && tailscaleRouteReason ? c("tailscaleRouteHelp")
+    : tailscale && routeMismatch ? c("tailscaleRouteHelp")
     : tailscale && reason?.startsWith("tailscale_") ? c(tailscalePreflightMessageKey(reason))
-    : reason && cloudflarePreparationMessages[reason] ? t(cloudflarePreparationMessages[reason])
+    : diagnostic ?? (reason && cloudflarePreparationMessages[reason] ? t(cloudflarePreparationMessages[reason])
     : reason === "cloudflare_revision_conflict" ? t("gemini.applyConnection")
     : onEnableRegistration && !dcr ? c("publicUrlRegistration")
     : !canStart ? c("publicUrlServer")
-    : routeMismatch ? t("gemini.forwardFailure")
     : reason === "cloudflare_runner_unavailable" ? t("gemini.runnerOffline")
     : identityRepair ? c("cloudflareIdentityRepair")
     : reason === "cloudflare_binary_unavailable" ? c("installCloudflared")
@@ -150,7 +157,7 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     : registrationUnavailable ? c("registrationUnavailable")
     : status?.lifecycle === "disconnected" ? c(quick ? "publicUrlDisconnectedQuick" : "publicUrlDisconnected")
     : status?.lifecycle === "stopped" ? c("publicUrlStopped")
-    : c("publicUrlWaiting");
+    : c("publicUrlWaiting"));
   const stateText = actionPending === "stop" ? c("stopping")
     : actionPending || verifying || status?.lifecycle === "starting" ? p("starting")
     : profile.server_restart_required || ingressNotApplied ? c("pendingServerRestart")
@@ -165,21 +172,23 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     {onEnableRegistration && !dcr && <div><button type="button" className="primary-button" disabled={disabled} onClick={onEnableRegistration}>{c("connectGemini")}</button></div>}
     {onEnableRegistration && dcr && !active && !ingressNotApplied && !identityRepair && <button className="primary-button"
       disabled={disabled || unselectedService || (canStart && !status)} onClick={onEnableRegistration}>{c("connectGemini")}</button>}
+    {!quick && !tailscale && !origin && <NamedRoute port={ingressPort} />}
     {(!onEnableRegistration || dcr) && address}
     {awaitingGeminiUrl && <div className="gemini-endpoint-pending" role="status">
       <strong>{c("publicUrlMissing")}</strong>
       <p>{missingUrlReason}</p>
     </div>}
-    {origin && dcr && !status?.observed_authorization && <p>{c("addInGemini")}</p>}
+    {origin && dcr && !status?.observed_authorization && !status?.observed_tool_call && <p>{c("addInGemini")}</p>}
     {feedback && feedback !== "copied" && <p role="alert">{c(feedback)}</p>}
     {!awaitingGeminiUrl && status?.lifecycle === "disconnected" && <p role="status" className="workspace-notice">{c(quick ? "publicUrlDisconnectedQuick" : "publicUrlDisconnected")}</p>}
     {quick && (status?.lifecycle === "stopped" || status?.lifecycle === "error") && status.process_generation > 0 && <p role="status" className="workspace-notice">{c("quickStoppedNotice")}</p>}
     {tailscale ? <p className="field-help">{c("tailscaleLongLivedHelp")}</p> : quick ? <p className="workspace-notice">{c("quickReauthorize")}</p> : <p className="field-help">{c("namedLongLivedHelp")}</p>}
     {unselectedService && <p className="workspace-notice">{c("cloudflareSelectService")}</p>}
     {!advanced && <p>{status?.oauth_configured ? c("oauthConfigured") : c("oauthNotConfigured")}</p>}
-    {((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
+    {!(origin && status?.observed_tool_call) && ((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
     {origin && status?.observed_tool_call && <p>{c("toolObserved")}</p>}
     {registrationUnavailable && <p role="status">{c(discoveryRetry ? "discoveryRetry" : "registrationUnavailable")}</p>}
+    {!awaitingGeminiUrl && diagnostic && !tailscale && <p role="alert">{diagnostic}</p>}
     {!tailscale && !awaitingGeminiUrl && reason === "cloudflare_binary_unavailable" && <p role="alert">{c("installCloudflared")}</p>}
     {routeMismatch && !quick && <p role="alert">{tailscale ? c("tailscaleRouteHelp") : c("namedRouteHelp")}</p>}
     {reason === "cloudflare_already_active" && <p role="alert">{c("otherCloudflareActive")}</p>}
@@ -204,7 +213,9 @@ function CloudflareProfile({ profile, canStart, busy, onEdit, onDelete, onRepair
     </div>
     <details className="connection-details"><summary>{c("profileDetails")}</summary>
       <p>{profile.host_mode === "embedded" ? c("serverOwned") : c("separateService")}</p>
-      {status && <p>{c("localForwardingTarget")} <code>{status.local_target}</code></p>}
+      {!quick && origin && <NamedRoute port={ingressPort} />}
+      {origin && status?.observed_tool_call && status.observed_authorization && <p>{c("oauthObserved")}</p>}
+      {quick && status && <p>{c("localForwardingTarget")} <code>{status.local_target}</code></p>}
       {advanced && <>{!dcr && address}
         <details className="connection-details"><summary>{c("manualOauthOnly")}</summary>
           <p>{status?.oauth_configured ? c("oauthConfigured") : c("oauthNotConfigured")}</p>

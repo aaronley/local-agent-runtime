@@ -20,13 +20,20 @@ describe("Cloudflare connection configuration",()=>{
     let saved:TunnelProfileRequest|undefined;
     api.saveTunnelProfile.mockImplementation(async request=>{saved=structuredClone(request);return {};});
     render(wrap(<ConnectionEditor profile={null} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
+    expect(screen.queryByRole("combobox", { name: "Tunnel protocol" })).toBeNull();
     selectOption(screen.getByRole("combobox", { name: "Connection provider" }), "cloudflare_named");
+    const protocol = screen.getByRole("combobox", { name: "Tunnel protocol" });
+    expect(protocol).toHaveValue("Automatic");
+    selectOption(protocol, "http2");
+    expect(screen.getByText(/Save the planned HTTPS hostname/)).toBeVisible();
+    expect(screen.getByText("Save the connection to prepare the local address.")).toBeVisible();
+    expect(screen.queryByRole("button", {name:"Copy Service URL"})).toBeNull();
     fireEvent.change(screen.getByLabelText("Name"),{target:{value:"Named"}});
     fireEvent.change(screen.getByLabelText("Tunnel ID"),{target:{value:"named-id"}});
     fireEvent.change(screen.getByLabelText("Fixed HTTPS origin"),{target:{value:"https://mcp.example/"}});
     fireEvent.change(screen.getByLabelText("Tunnel token"),{target:{value:"private-named-token"}});
     fireEvent.click(screen.getByRole("button",{name:"Save"}));
-    await waitFor(()=>expect(saved?.provider).toEqual({kind:"cloudflare_named",public_origin:"https://mcp.example",tunnel_id:"named-id"}));
+    await waitFor(()=>expect(saved?.provider).toEqual({kind:"cloudflare_named",public_origin:"https://mcp.example",tunnel_id:"named-id",protocol:"http2"}));
     expect(saved).toMatchObject({cloudflare_token:"private-named-token",api_key:null,host_mode:"embedded",expected_revision:null});
     expect(screen.getByLabelText("Tunnel token")).toHaveValue("");
     expect(api.saveTunnelProfile.mock.calls[0][0].cloudflare_token).toBeNull();
@@ -36,6 +43,7 @@ describe("Cloudflare connection configuration",()=>{
     api.saveTunnelProfile.mockImplementation(async request=>{saved=structuredClone(request);return {};});
     render(wrap(<ConnectionEditor profile={null} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
     selectOption(screen.getByRole("combobox", { name: "Connection provider" }), "cloudflare_quick");
+    expect(screen.queryByRole("combobox", { name: "Tunnel protocol" })).toBeNull();
     expect(screen.queryByLabelText("API key")).toBeNull();expect(screen.queryByLabelText("Tunnel ID")).toBeNull();expect(screen.queryByLabelText("Tunnel token")).toBeNull();
     expect(screen.getByText(/addresses change on reconnect/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Name"),{target:{value:"Quick"}});
@@ -58,7 +66,16 @@ describe("Cloudflare connection configuration",()=>{
     render(wrap(<ConnectionEditor profile={profile} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
     expect(screen.getByLabelText("Tunnel token")).toHaveValue("");expect(screen.getByRole("combobox", { name: "Connection provider" })).toBeDisabled();expect(screen.getByLabelText("Tunnel ID")).toBeDisabled();
     fireEvent.click(screen.getByRole("button",{name:"Save"}));
-    await waitFor(()=>expect(saved).toMatchObject({id:"cf",expected_revision:4,cloudflare_token:null}));
+    await waitFor(()=>expect(saved).toMatchObject({id:"cf",expected_revision:4,cloudflare_token:null,provider:{protocol:"auto"}}));
+  });
+  it("loads a saved QUIC preference and allows an explicit return to automatic", async () => {
+    const profile = connectionFixture({ id: "cf", revision: 5, provider: { kind: "cloudflare_named", public_origin: "https://current.example", tunnel_id: "named", protocol: "quic" }, tunnel_id: "named", source: "environment", host_mode: "embedded" });
+    render(wrap(<ConnectionEditor profile={profile} persistentLocal onState={vi.fn()} onClose={vi.fn()} />));
+    const protocol = screen.getByRole("combobox", { name: "Tunnel protocol" });
+    expect(protocol).toHaveValue("QUIC");
+    selectOption(protocol, "auto");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.saveTunnelProfile.mock.calls[0][0]).toMatchObject({ expected_revision: 5, cloudflare_token: null, provider: { protocol: "auto" } }));
   });
   it("omits an untouched DCR policy on edit and explains explicit revocation", async () => {
     const profile = connectionFixture({ provider: {kind:"cloudflare_quick"}, oauth_dynamic_registration_enabled: true });
@@ -76,6 +93,16 @@ describe("Cloudflare connection configuration",()=>{
 });
 
 describe("Cloudflare private native controls and OAuth handoff",()=>{
+  it.each([
+    ["cloudflare_probe_http_503", "HTTP 503"],
+    ["cloudflare_probe_denied", "/.well-known/webcodex-connection"],
+    ["cloudflare_version_check_failed", "WEBCODEX_CLOUDFLARED_BIN"],
+  ])("explains %s without publishing a URL", async (reason_code, hint) => {
+    api.cloudflareConnection.mockResolvedValue({...status, lifecycle:"error", public_origin:null, reason_code});
+    render(wrap(<CloudflareConnectionCard profile={connectionFixture({id:"cf",revision:4,provider:{kind:"cloudflare_quick"}})} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} />));
+    expect(await screen.findByRole("alert")).toHaveTextContent(hint);
+    expect(screen.queryByRole("button", {name:"Copy MCP address"})).toBeNull();
+  });
   it("routes an incorrect Runner owner to explicit Runtime repair",async()=>{
     const repair=vi.fn();
     api.cloudflareConnection.mockResolvedValue({...status,lifecycle:"error",public_origin:null,reason_code:"cloudflare_owner_repair_required"});
@@ -307,6 +334,12 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     await waitFor(() => expect(screen.queryByText("https://current.example/mcp")).toBeNull());
     expect(clipboard.writeText).not.toHaveBeenCalled();
   });
+  it("shows the probe status in Gemini setup without offering a public URL", async () => {
+    api.cloudflareConnection.mockResolvedValue({...status, lifecycle: "error", public_origin: null, reason_code: "cloudflare_probe_http_502"});
+    render(wrap(<CloudflareConnectionCard profile={gemini} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} onEnableRegistration={vi.fn()} />));
+    expect(await screen.findByText(/forwarding probe returned HTTP 502/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", {name:"Copy MCP address"})).toBeNull();
+  });
   it("provides a concrete Runtime owner-repair reason instead of implying that a public URL exists", async () => {
     const repair = vi.fn();
     api.cloudflareConnection.mockResolvedValue({...status, lifecycle: "error", public_origin: null, reason_code: "cloudflare_owner_repair_required"});
@@ -346,6 +379,24 @@ describe("Cloudflare private native controls and OAuth handoff",()=>{
     expect(apply).toHaveBeenCalledOnce();
     expect(screen.getByRole("button", {name:"Stop"})).toBeEnabled();
     expect(screen.queryByRole("button", {name:"Open Gemini"})).toBeNull();
+  });
+
+  it("shows only the configured Service URL while status is unavailable", async () => {
+    const named = {...gemini, provider:{kind:"cloudflare_named" as const, public_origin:"https://current.example", tunnel_id:"named"}};
+    api.cloudflareConnection.mockRejectedValue(new Error("offline"));
+    render(wrap(<CloudflareConnectionCard profile={named} ingressPort={38761} canStart busy={false} onEdit={vi.fn()} onDelete={vi.fn()} />));
+    expect(await screen.findByText("http://127.0.0.1:38761")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", {name:"Copy Service URL"}));
+    expect(clipboard.writeText).toHaveBeenCalledWith("http://127.0.0.1:38761");
+    expect(screen.queryByText("https://current.example/mcp")).toBeNull();
+  });
+
+  it("does not imply authorization or ask the user to reconnect after a successful call", async () => {
+    api.cloudflareConnection.mockResolvedValue({...status, registration_available:true, observed_tool_call:true, observed_authorization:false});
+    render(card(gemini));
+    expect(await screen.findByText("Successful MCP tool call observed on this run")).toBeVisible();
+    expect(screen.queryByText("Waiting for an authorized request")).toBeNull();
+    expect(screen.queryByText("OAuth authorization observed")).toBeNull();
   });
 
   it("restores a Named connection and its independent observations on reopening without launching anything", async () => {

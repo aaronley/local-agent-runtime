@@ -111,6 +111,7 @@ try {
             windows = [ordered]@{
                 nsis = [ordered]@{
                     installMode = "currentUser"
+                    installerHooks = (Join-Path $PSScriptRoot "desktop_windows_installer.nsh")
                 }
             }
         }

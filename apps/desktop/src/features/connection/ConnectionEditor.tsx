@@ -3,11 +3,12 @@ import { Alert, Button, Checkbox, Select, PasswordInput, TextInput } from "@mant
 import { desktopApi } from "../../lib/desktop-api";
 import type { DesktopError, DesktopState } from "../../models/topology";
 import { DesktopErrorAlert } from "../../components/DesktopErrorAlert";
-import type { RefreshTokenPolicy, TunnelConnection, TunnelHostMode, TunnelProfileRequest, TunnelProvider } from "../../models/connections-tools";
+import type { CloudflareProtocol, RefreshTokenPolicy, TunnelConnection, TunnelHostMode, TunnelProfileRequest, TunnelProvider } from "../../models/connections-tools";
 import { normalizeDesktopError } from "../../i18n/presentation";
 import { useProduct } from "../../i18n/product";
 import { useLocale } from "../../i18n/locale";
 import { useConnectionsTools } from "../../i18n/connections-tools";
+import { NamedRoute } from "./NamedRoute";
 import { WorkspaceDialog } from "../workspace/WorkspaceDialog";
 
 const FUNNEL_PORTS = [443, 8443, 10000] as const;
@@ -26,9 +27,10 @@ function canonicalTailscaleOrigin(value: string, port: number): string | null {
   }
 }
 
-export function ConnectionEditor({ profile, geminiNamed = false, chatgptPreset = false, initialAutostart = true, environmentId, persistentLocal, onState, onClose, onSetup }: {
+export function ConnectionEditor({ ingressPort, profile, geminiNamed = false, chatgptPreset = false, initialAutostart = true, environmentId, persistentLocal, onState, onClose, onSetup }: {
   profile: TunnelConnection | null;
   persistentLocal: boolean;
+  ingressPort?: number;
   environmentId?: string | null;
   geminiNamed?: boolean;
   chatgptPreset?: boolean;
@@ -47,6 +49,9 @@ export function ConnectionEditor({ profile, geminiNamed = false, chatgptPreset =
   const [publicOrigin, setPublicOrigin] = useState(profile?.provider?.kind === "cloudflare_named" ? profile.provider.public_origin : "");
   const [tailscaleOrigin, setTailscaleOrigin] = useState(profile?.provider?.kind === "tailscale_funnel" ? profile.provider.public_origin : "");
   const [tailscalePort, setTailscalePort] = useState<number>(profile?.provider?.kind === "tailscale_funnel" ? profile.provider.funnel_port : 443);
+  const [protocol, setProtocol] = useState<CloudflareProtocol>(
+    profile?.provider?.kind === "cloudflare_named" ? profile.provider.protocol ?? "auto" : "auto",
+  );
   const [cloudflareToken, setCloudflareToken] = useState("");
   const cloudflare = providerKind !== "openai";
   const cloudflareTunnel = providerKind === "cloudflare_named" || providerKind === "cloudflare_quick";
@@ -92,7 +97,7 @@ export function ConnectionEditor({ profile, geminiNamed = false, chatgptPreset =
       if (environmentId) request.expected_target = { environment_id: environmentId, configuration_id: profile?.configuration_id ?? null };
       if (!profile || dcr !== savedDcr) request.oauth_dynamic_registration_enabled = dcr;
       request.provider = named
-        ? { kind: "cloudflare_named", public_origin: publicOrigin.trim().replace(/\/$/, ""), tunnel_id: tunnelId.trim() }
+        ? { kind: "cloudflare_named", public_origin: publicOrigin.trim().replace(/\/$/, ""), tunnel_id: tunnelId.trim(), protocol }
         : tailscale && canonicalTailscale
           ? { kind: "tailscale_funnel", public_origin: canonicalTailscale, funnel_port: tailscalePort }
           : { kind: "cloudflare_quick" };
@@ -125,6 +130,7 @@ export function ConnectionEditor({ profile, geminiNamed = false, chatgptPreset =
       {!simpleChatgpt && <Select label={c("provider")} aria-label={c("provider")} value={providerKind} allowDeselect={false} onChange={value => { if (!value) return; setProviderKind(value as TunnelProvider["kind"]); setApiKey(""); setCloudflareToken(""); if (value === "tailscale_funnel") { setDcr(true); if (!profile) setKeepSignedIn(true); } }} disabled={busy || profile !== null || geminiNamed} data={providerOptions} />}
       <p className="field-help">{simpleChatgpt ? c("chatgptCredentialsHelp") : tailscale ? c("tailscaleLongLivedHelp") : cloudflareTunnel ? c("cloudflareHelp") : p("tunnelCredentialHelp")}</p>
       {cloudflare && !persistentLocal && <Alert role="status"><p>{c("cloudflareEnvironment")}</p>{onSetup && <Button variant="default" onClick={() => { onClose(); onSetup(); }}>{c("connectGemini")}</Button>}</Alert>}
+      {named && persistentLocal && <NamedRoute editing port={ingressPort} />}
       {canChooseHost && !simpleChatgpt && <fieldset className="connection-owner-choice">
         <legend>{c("connectionLifecycle")}</legend>
         <label data-selected={hostMode === "embedded"}>
@@ -141,6 +147,18 @@ export function ConnectionEditor({ profile, geminiNamed = false, chatgptPreset =
       {(!cloudflare || named) && <TextInput className="field-group" id="connection-profile-tunnel-id" label="Tunnel ID" aria-label="Tunnel ID" name="tunnel_id" value={tunnelId} onChange={event => setTunnelId(event.currentTarget.value)} required maxLength={256} pattern="(?:[A-Za-z0-9_]|-)+" spellCheck={false} autoCapitalize="none" autoFocus={simpleChatgpt} disabled={busy || identityLocked} description={identityLocked ? c("tunnelIdentityLocked") : undefined} />}
       {!cloudflare && <PasswordInput className="field-group" id="connection-profile-api-key" label="API key" aria-label="API key" name="api_key" value={apiKey} onChange={event => setApiKey(event.currentTarget.value)} required={!profile?.credential_present} maxLength={8192} autoComplete="new-password" spellCheck={false} disabled={busy} description={profile?.credential_present ? p("savedKey") : undefined} />}
       {named && <><TextInput label={c("publicOrigin")} aria-label={c("publicOrigin")} type="url" maxLength={2048} required value={publicOrigin} onChange={event => setPublicOrigin(event.currentTarget.value)} placeholder="https://mcp.example.com" disabled={busy} /><PasswordInput label={c("cloudflareToken")} aria-label={c("cloudflareToken")} value={cloudflareToken} onChange={event => setCloudflareToken(event.currentTarget.value)} required={!profile?.credential_present} maxLength={8192} autoComplete="new-password" disabled={busy} description={profile?.credential_present ? p("savedKey") : undefined} /></>}
+      {named && persistentLocal && <Select
+        label={c("tunnelProtocol")}
+        aria-label={c("tunnelProtocol")}
+        description={c("tunnelProtocolHelp")}
+        value={protocol}
+        allowDeselect={false}
+        disabled={busy}
+        data={[{ value: "auto", label: c("protocolAuto") }, { value: "http2", label: "HTTP/2" }, { value: "quic", label: "QUIC" }]}
+        onChange={value => {
+          if (value === "auto" || value === "http2" || value === "quic") setProtocol(value);
+        }}
+      />}
       {tailscale && <>
         <TextInput className="field-group" label={c("tailscaleOrigin")} aria-label={c("tailscaleOrigin")} type="url" required value={tailscaleOrigin} onChange={event => setTailscaleOrigin(event.currentTarget.value)} placeholder="https://computer.tailnet.ts.net" maxLength={2048} spellCheck={false} autoCapitalize="none" disabled={busy} />
         <Select className="field-group" label={c("tailscalePort")} aria-label={c("tailscalePort")} value={String(tailscalePort)} allowDeselect={false} disabled={busy} onChange={value => { if (value) setTailscalePort(Number(value)); }} data={FUNNEL_PORTS.map(port => ({ value: String(port), label: String(port) }))} />

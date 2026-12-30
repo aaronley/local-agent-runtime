@@ -10,6 +10,16 @@ WebCodex 通过 MCP endpoint，让 ChatGPT、Claude 与其他 MCP client 使用�
 
 如果只是临时试用一个仓库，再使用下面的 `share` 路径。
 
+## 可选的 Job 终态事件
+
+普通 Server 默认关闭此功能。启动时设置 `WEBCODEX_MCP_EVENTS_ENABLED=true`，然后重新扫描插件。通过自适应 `/mcp` 入口使用具备 `runtime:read` 和 `project:read` 的托管用户 OAuth 或个人用户令牌。该账户必须能看到目标 Runner。匿名、共享密钥、项目分享和 CLI 连接不公布事件能力。
+
+通过 `server/discover` 或 `initialize` 发现 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events)。在 Job 完成前订阅 `job.terminal`，只指定一个 `job_id` 或完整 `project_id`（例如 `agent:runner:demo`）。项目订阅需要可核验的注册身份。无历史重放。Host 提供 HTTPS 回调地址和签名密钥。Server 需能直接解析 DNS 并通过 HTTPS 访问公网域名。SQLite 数据库和备份含回调地址及签名密钥，请按凭据保护。
+
+订阅最长 24 小时，且不超过凭据有效期。续订时使用同一账户、OAuth 客户端、过滤条件和回调地址。换密钥后双签五分钟。退订使用原过滤条件及地址。每用户最多 32 个订阅，全局最多 512 个订阅、8192 条投递记录，满载时可能丢失通知。重启后可在 Job 保留期和订阅有效期内恢复待投递记录。缺少项目清单或无法读取 Job 时可能无法投递。瞬态故障最多尝试五次。HTTP 410 移除订阅，413 结束该条投递。
+
+2xx 仅确认接收。按 `eventId` 去重后，用 `{"items":[{"job_id":"<data.job_id>"}]}` 调用 `observe_jobs`。不要因事件缺失或重复而重新提交 Job。对话能否唤醒取决于 Host 支持情况和云端任务权限。
+
 ## ChatGPT Host 侧的 Developer MCP 错误
 
 如果 ChatGPT 返回：
@@ -302,6 +312,8 @@ Quick 每次重建都要重新注册并授权，主机名变化时还需更新 M
 
 ## Claude 与其他 MCP client
 
+通过 Desktop 的 Cloudflare 入口连接时，请在授权页核对权限。读取和导出项目文件需要 `project:read`，导出还要求宿主能读取 MCP 资源链接。上传需要 `project:write`。Desktop 默认包含这两项权限，仍须检查项目访问权和 Runner 能力。如果只有附件导入失败，请检查宿主是否提供文件参数，以及[客户端是否受信任](AUTH_MODEL.zh-CN.md#oauth2)。动态注册的客户端即使有写权限，也需要单独配置信任才能导入宿主附件。
+
 使用同一份输出的 `/mcp` URL 与认证值。Claude 中添加 custom connector 并粘贴 MCP URL；
 其他 MCP client 同样使用 CLI 报告的 endpoint 与认证方式。仅本地 client 可用
 `webcodex share --tunnel none`，不需要 `cloudflared`。
@@ -317,15 +329,35 @@ share 的 Project Credential，并不是 PAT/OAuth/shared-key 的通用 query au
 Connection: Tunnel + No authentication；临时 WebCodex Bearer 留在本机，由
 原生 Rust Tunnel client 在内存中注入。
 
-对于通过 OpenAI Secure Tunnel 访问的长期 **loopback-only** Server，可以设置
-`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT=true`，从而信任由明确允许的本地 tunnel
-credential 认证的 ChatGPT host-file rewrite。WebCodex Desktop 自 v0.4.2 起会为它自己管理的
-本机 loopback Server 默认写入该值；已有显式配置不会被覆盖。该例外仅在 `WEBCODEX_ADDR`
-解析为 loopback，且当前 credential 是普通 user API token，或 Desktop regular Tunnel 使用的
-已配置 Server bootstrap credential 时生效。regular Tunnel 从本机 `WEBCODEX_TOKEN` 配置派生
-该 credential，并只把它注入原生 Tunnel 的固定本地 Authorization；用户不应复制或暴露该
-credential。独立/network-accessible Server 仍默认关闭，不应使用它替代 OAuth。
+### 诊断 Secure Tunnel 附件导入
 
+常规 OpenAI Tunnel 将已保存的本地凭据注入发往固定 MCP 目标的请求。新建受管
+profile 使用 Server 的 bootstrap 凭据，独立运行的 Tunnel 服务读取自身生效的
+`WEBCODEX_TOKEN`。轮换控制面凭据时保留原有本地绑定。
+ChatGPT 显示的“无认证”描述 Host 一侧的连接方式。Server 单独判断每次请求的身份。
+
+旧版 Desktop 和持久化 Environment 都为自己管理的本机 loopback Server 默认启用
+`WEBCODEX_MCP_TRUST_LOOPBACK_API_TOKEN_FILE_IMPORT`。恢复 setup 或升级安装包时会
+为缺少该设置的旧 Environment 补齐默认值。显式设置优先，包括 `false`。运行中的
+Server 在启动时读取配置。该例外要求 loopback 监听，且请求使用普通 user API token
+或已配置的 bootstrap 凭据。独立部署的 Server 默认关闭此例外。
+
+1. 调用完整的 `get_runtime_status`，设置 `compact=false` 和 `summary_only=false`。
+   `effective_config.auth.loopback_file_import_enabled` 是该 Server 进程启动时采集的
+   开关值。字段缺失或为 `null` 表示未知。
+2. 使用具有审计读取权限的身份（有 scope 的凭据需要 `account:manage`）查询
+   `POST /api/audit/sessions` 和 `POST /api/audit/session`。限制 `events_limit`，
+   按时间和 Project 找到 `import_host_files` 事件。`summary.host_file_import`
+   记录 Server 判定的认证类型、凭据类别、来源信任结果及原因，以及收到的参数形态。
+   例如 `loopback_file_import_disabled` 表示凭据类别符合要求、开关关闭。旧记录或
+   缺失的记录无法说明该次请求的具体情况。无需启用请求体追踪。
+3. 原生 ChatGPT MCP 在具名工具上声明 `openai/fileParams`，预期由 Host 在发出请求
+   前将选中的字符串转换为文件对象。外部 Host Code Mode callable 即使显示字符串数组，
+   也可能没有完成转换。`received_refs=strings` 表示 Server 收到字符串，
+   `file_objects` 表示每项都有声明的字符串 ID 和下载 URL，`malformed` 表示传入
+   形态不符合声明，`unknown` 表示未观察到该字段。来源信任独立判断。Server 在参数
+   反序列化之后、DNS 查询和下载之前返回 provenance 拒绝。真实 Host 调用方式和对象
+   由谁填充仍是未知。成功的导入结果才给出已提交的目标和摘要。
 
 如果仅监听 loopback 的 Desktop Server 通过本地 HTTP 代理访问外网，并且 OpenAI
 附件域名被代理 DNS 解析成 Fake-IP，可信 tunnel 已通过 Fake-IP 准入检查后，
@@ -474,7 +506,7 @@ schema 详略，`WEBCODEX_MCP_APPS_ENABLED` 独立控制 App 准入，两者都�
 
 普通 client 保持标准 MCP `isError` 语义。对于 `_meta["io.modelcontextprotocol/clientInfo"].name` 精确等于 `openai-mcp`（不限版本）的请求，MCP adapter 会对 WebCodex-owned canonical `ToolResult` failure 应用 **OpenAI structured-failure compatibility projection**：presentation 使用 `isError=false`，但 `structuredContent.success=false` 仍是业务结果的 authoritative truth，完整 output/error 也继续保留。当前 OpenAI Host 会把 `isError=true` 提升成异常而不暴露 `structuredContent`；该兼容层用于保留 machine-actionable failure/recovery data，Host 行为修复后即可移除。JSON-RPC/protocol error 仍然是真错误，第三方 MCP/Plugin passthrough result 也继续保留 provider 自己的语义。
 
-Gemini 可能只向模型展示工具结果中的文本。在默认 Adaptive surface 上，当次 `tools/call` 请求的 HTTP 头为 `User-Agent: Google` 时，普通 WebCodex 工具会将完整的 `structuredContent` JSON 同时写入 `content[0].text`。即使请求没有 `_meta`，适配器也能按当次请求选择格式。该请求头仅用于文本呈现。ChatGPT、其他客户端及未发送 User-Agent 的请求默认收到简短文本。
+Gemini 和 Claude Custom Connector 可能只向模型展示工具结果中的文本。在默认 Adaptive surface 上，当次 `tools/call` 请求的唯一 `User-Agent` 请求头的值为 `Google` 或 `Claude-User` 时，普通 WebCodex 工具会将完整的 `structuredContent` JSON 同时写入 `content[0].text`。即使请求没有 `_meta`，适配器也能按当次请求选择格式。该请求头仅用于文本呈现。ChatGPT、其他客户端及未发送 User-Agent 的请求默认收到简短文本。
 
 将 `WEBCODEX_MCP_TEXT_JSON_COMPAT` 留空（未设置）或设为 `false` 即可启用自动选择。设为 `true` 会强制为所有客户端的普通工具结果附加 JSON 文本副本，适用于隐藏结构化结果的 Claude Custom Connector 等场景。原生图片、资源链接、App 专用内容和第三方透传使用各自的封装。
 

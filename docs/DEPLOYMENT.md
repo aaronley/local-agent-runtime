@@ -568,6 +568,13 @@ used by the regular Desktop Tunnel. That Tunnel derives the credential from the 
 The flag is ignored for non-loopback binds and all other credential classes; leave it
 unset on network-accessible Servers.
 
+A package upgrade or setup resume of an older managed loopback Environment adds
+`WEBCODEX_SERVER_DEFAULTS=managed_loopback` when the import setting is absent.
+Earlier binaries ignore this packaging fallback on rollback. An explicit import
+setting in the process or the Server file takes precedence, including false or
+an invalid value (fail closed). The running process reports the resolved switch.
+[Attachment import diagnostics](MCP.md#diagnosing-attachment-import-through-secure-tunnel)
+
 Only this explicitly trusted loopback provenance may accept a resolved IPv4 address
 in the RFC 2544 benchmark / TUN fake-IP pool (`198.18.0.0/15`), and only when the
 HTTPS hostname matches the existing OpenAI attachment-host allowlist. All other
@@ -590,7 +597,10 @@ To let Gemini or another OAuth client register itself, configure the regular man
 `POST /oauth/register` accepts RFC 7591 JSON with a nonempty `redirect_uris` array. Each registration gets a fresh client ID and exact callbacks. Confidential clients use `client_secret_basic` (default) or `client_secret_post`. Public clients request `none`. All three require an authorization code and S256 PKCE. Clients that need refresh tokens must include `refresh_token` in `grant_types` alongside `authorization_code`. The registration scope defaults to the regular local-user profile and may request a subset. The designated user signs in to delegate scopes. Dynamic registrations never inherit internal admin authority. Removing `WEBCODEX_OAUTH2_DCR_OWNER_USER_ID` or changing the owner or issuer blocks use of the old registration under the new configuration. Revoke a client permanently with `/api/oauth/clients/revoke`.
 
 For Google Persistent Linking, `reusable` refresh tokens are available only to confidential DCR clients (`client_secret_basic` or `client_secret_post`); public (`none`) clients always rotate. Each profile defaults to `rotating`. With the Server-level `WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY` unset or `rotating`, each public-ingress profile can opt into `reusable` independently through `webcodex environment configure-tunnel --dcr-refresh-policy reusable` or Desktop's **Keep Gemini signed in (reusable confidential refresh)** control; Desktop's Gemini setup enables it automatically for new profiles. Setting `WEBCODEX_OAUTH2_DCR_REFRESH_TOKEN_POLICY=reusable` on the owning Server before it starts remains a global opt-in for all confidential DCR registrations on that Server, including Desktop-managed Tailscale Funnel and Cloudflare listeners using its OAuth configuration (backward compatible). The policy is persisted on each new DCR registration and is not a per-client registration request option. Existing registrations retain their stored policy (legacy records without the field default to rotating), and manually provisioned OAuth clients continue to rotate. Revoke and re-register an existing Gemini client to adopt the new policy. Reusable tokens use `WEBCODEX_OAUTH2_REFRESH_TOKEN_TTL_SECS` as their sliding idle window (30 days by default), capped at an absolute 365 days from initial issuance.
-Some OAuth hosts request all permissions advertised in authorization-server discovery, even when their dynamically registered client has a narrower scope ceiling. For dynamic clients only, WebCodex narrows known requested scopes to the registered allow-list and returns the actually granted scopes in the token response; unknown scopes and requests with no permitted WebCodex permission are rejected. This does not widen the client or user authority. Manually provisioned clients retain strict scope matching.
+
+Some hosts request every scope in authorization-server discovery. During authorization, WebCodex limits these requests to the client's registered permissions for dynamic clients and for manual clients on the Cloudflare listener. The consent page and token response show the resulting scopes. Unknown scopes and requests with no permitted WebCodex permission fail. The owner's PAT must cover the resulting permissions.
+
+Cloudflare also applies this rule during dynamic registration, using the local-user profile as the ceiling. Its authorization-server metadata omits `account:manage` and retains `offline_access`. On the regular Server listener, dynamic registration and manual client authorization still require all requested permissions to be allowed.
 
 The register request limit is 16 KiB. The Server retains up to 128 dynamic clients. At capacity it can reclaim a registration at least 24 hours old, or a revoked registration, once its grants have been cleaned up. Otherwise it returns HTTP 429. Desktop-managed Cloudflare and Tailscale Funnel public ingress have separate, default-off OAuth registration switches and a per-profile DCR refresh policy. Temporary Project Share uses its own provisioning flow. [Desktop Cloudflare setup](MCP.md#desktop-cloudflare-setup) [Gemini setup](MCP.md#gemini-web-app)
 

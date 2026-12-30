@@ -1,5 +1,7 @@
 //! Standalone transport owner. Admission and grants remain in the Server.
-use crate::project_entry::cloudflare_transport::{prepare_cloudflared, CloudflareTransport};
+use crate::project_entry::cloudflare_transport::{
+    prepare_cloudflared, start_failure_code, CloudflareTransport,
+};
 use crate::project_entry::tailscale_transport::{PublicIngressTransport, TailscaleFunnelTransport};
 use serde_json::{json, Value};
 use std::{
@@ -88,13 +90,18 @@ pub async fn run_cloudflare_tunnel_with_stop(
     let lifecycle = async {
         let deadline = Instant::now() + Duration::from_secs(60);
         let (origin, mut transport) = match &profile.provider {
-            TunnelProvider::CloudflareNamed { public_origin, .. } => {
+            TunnelProvider::CloudflareNamed {
+                public_origin,
+                protocol,
+                ..
+            } => {
                 let binary = prepare_cloudflared()
                     .await
                     .map_err(|error| error.code.to_owned())?;
                 let transport = CloudflareTransport::start_named(
                     &binary,
                     public_origin,
+                    *protocol,
                     profile
                         .token_file
                         .as_deref()
@@ -102,7 +109,7 @@ pub async fn run_cloudflare_tunnel_with_stop(
                     deadline,
                 )
                 .await
-                .map_err(|_| "cloudflare_start_failed".to_owned())?;
+                .map_err(|error| start_failure_code(error).to_owned())?;
                 (
                     public_origin.clone(),
                     PublicIngressTransport::Cloudflare(transport),
@@ -115,13 +122,7 @@ pub async fn run_cloudflare_tunnel_with_stop(
                 let (origin, transport) =
                     CloudflareTransport::start_quick(&binary, &profile.local_target, deadline)
                         .await
-                        .map_err(|error| {
-                            if error.code == "cloudflare_quick_rate_limited" {
-                                error.code.to_owned()
-                            } else {
-                                "cloudflare_start_failed".to_owned()
-                            }
-                        })?;
+                        .map_err(|error| start_failure_code(error).to_owned())?;
                 (origin, PublicIngressTransport::Cloudflare(transport))
             }
             TunnelProvider::TailscaleFunnel {

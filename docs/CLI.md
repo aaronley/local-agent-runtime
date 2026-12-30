@@ -49,6 +49,7 @@ services. [Lifecycle and compatibility details](implementation/personal-environm
 | `status --json` / `doctor --json` | Inspect saved configuration, Server reachability, Runner/project readiness, and structured diagnostics. |
 | `start COMPONENT` / `stop COMPONENT` / `restart COMPONENT` | Explicitly manage an environment-owned `server`, `runner`, or standalone `tunnel`; use `--profile NAME` for a named standalone Tunnel. |
 | `configure-tunnel [PROFILE] --provider openai\|cloudflare_named\|cloudflare_quick\|tailscale_funnel` | Create or edit a named profile directly under the Server lifecycle or as a separate service. `--funnel-port 443\|8443\|10000` and optional `--public-origin https://<node>.<tailnet>.ts.net[:port]` apply to `tailscale_funnel`; omit `--public-origin` to derive the recommended origin from read-only preflight. `--dcr-refresh-policy rotating\|reusable` applies to any public-ingress provider. Credentials come only from hidden input or a protected file; Tailscale Funnel takes none. |
+| `configure-tunnel PROFILE --expected-revision N --protocol auto\|http2\|quic` | Select the Cloudflare Named transport for the next launch. Omitting this option preserves the saved choice and defaults to auto for new profiles. |
 | `tailscale-preflight [--json]` | Read-only Tailscale Funnel readiness check: installation, sign-in/connectivity, HTTPS certificate, tailnet Funnel capability, allowed/occupied ports, recommended port/origin, and reason code. Saves no credentials. |
 | `tunnel-status [PROFILE]` | Inspect the exact profile identity, owner, readiness and whether an explicit Server restart is required. |
 | `tunnel-host PROFILE --host embedded\|standalone` | Transfer an existing profile only after the previous owner is cleanly stopped and, for standalone, uninstalled. |
@@ -219,6 +220,42 @@ keep their detached-process behavior when `--scope` is omitted.
 | `webcodex server status` | Check authoritative socket/service state, HTTP reachability, and build revisions |
 | `webcodex server logs` | Read the Server service journal |
 | `webcodex server uninstall` | Stop, disable, and remove the managed socket/service pair |
+
+#### Offline status audit cleanup
+
+For installations with large historical runtime snapshots, stop the local Server
+(including socket activation or automatic restart) and close database viewers.
+Use the matching Server executable as the database owner. Confirm the absolute
+path to the existing database in a private, writable directory. Desktop lists
+the configured path under **Settings → Configuration and data**.
+
+```sh
+webcodex-server clean-status-audit "/absolute/path/webcodex.db"
+webcodex-server clean-status-audit "/absolute/path/webcodex.db" --apply
+```
+
+The first command previews the match count and logical summary bytes saved.
+Review these before running the second command. Each invocation scans the
+current file. Only successful legacy HTTP status snapshots with a recognizable
+WebCodex output are eligible. Invalid JSON, duplicate output fields and summaries
+over 1 MiB are skipped. Only the top-level `output` is removed. Events, links,
+other summary fields, MCP records and failures remain.
+
+Allow space for a full backup beside the database and temporary SQLite files.
+Before changing records, the tool creates and checks a private
+`webcodex-before-audit-*.db` copy. Protect it like the original, including
+its credentials. Ignore unfinished `.partial` files. Updates commit in batches
+of up to 128 events. If interrupted, keep the first verified backup and preview
+again before resuming. A later backup may already include earlier batches.
+
+SQLite reuses freed pages. To shrink the file, append `--vacuum` to the
+`--apply` command, either immediately or later. This rebuilds the database
+when free pages exist and may need substantial additional disk space. A rebuild
+failure leaves committed batches in place. Preview again to verify zero remaining
+matches, then restart the Server and check audit history. The backup still
+occupies disk space until moved to private storage or retired. Restoring it
+reverts the entire database, including later changes. Keep the Server offline
+and preserve the current database and its WAL files separately before recovery.
 
 ## Controller (CLI management tool)
 
@@ -470,6 +507,18 @@ PID. Other managers currently fail closed when an exact PID cannot be verified.
 `tunnel_restart_uncertain` requires reconciling prior effects; diagnostics never clear a
 restart fence or replay a write. Readiness schema v1 gains optional `state` and `diagnostic`
 metadata; older files remain readable, with unavailable state omitted.
+
+### Standalone OpenAI Tunnel after a macOS upgrade
+
+Retry `webcodex server tunnel --provider openai --env-file <env> --json` with the original
+Tunnel ID, local endpoint and credentials. For `tunnel_restart_uncertain`, check the optional
+`recovery_detail` and `next_action` fields.
+
+- `tunnel_owner_active` means ownership may still be held. Stop only a confirmed Tunnel through its normal lifecycle.
+- `tunnel_owner_reboot_required` means the v3 marker lacks a process start time. This attempt recorded the current boot session on that marker. Wait for the PID to clear or reboot this Mac **after this observation**, then repeat the command. A different boot proves the old process exited even if the PID was reused. The same binding and valid receipts are still required.
+- `tunnel_owner_unverifiable` means boot evidence is unavailable or invalid. Wait for natural exit and retry. Never kill an unfamiliar process by PID.
+
+Keep the marker, lock and receipt journal intact. Reconcile uncertain effects separately without replaying them. Standalone recovery needs no Environment or Profile.
 
 ### Guarded Tunnel recovery
 
