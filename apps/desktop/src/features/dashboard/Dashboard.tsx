@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ActivityEntry, DesktopState } from "../../models/topology";
 import type { TunnelConnection } from "../../models/connections-tools";
 import { Button } from "@mantine/core";
@@ -12,6 +13,7 @@ import { projectRunnerId } from "../projects/project-device";
 import { needsAttention } from "../activity/session-attention";
 import { projectName, useWorkspace } from "../workspace/WorkspaceContext";
 import { useCloudflareControl } from "../connection/useCloudflareControl";
+import { useActiveGeminiProfile } from "../connection/useActiveGeminiProfile";
 import { defaultGeminiProfile, verifiedPublicOrigin } from "../connection/gemini-status";
 
 function GeminiStatus({ profile, ready }: { profile: TunnelConnection; ready: boolean }) {
@@ -40,7 +42,10 @@ export function Dashboard({ state, chatgptActivityQueryStatus, activity, refresh
   const workspace = useWorkspace();
   const profiles = state.connections?.profiles ?? [];
   const openai = profiles.filter(profile => !profile.provider || profile.provider.kind === "openai");
-  const gemini = defaultGeminiProfile(profiles);
+  const geminiReady = Boolean(state.persistent_environment && state.readiness.server === "ready");
+  const [refreshTick, setRefreshTick] = useState(0);
+  const { activeProfileId, probing } = useActiveGeminiProfile(profiles, geminiReady, `${state.activity_sequence}:${refreshTick}`);
+  const gemini = defaultGeminiProfile(profiles, activeProfileId);
   const chatgpt = state.connections?.config_error ? "common.error"
     : openai.some(profile => profile.ready) && state.readiness.runtime_ready ? "appLink.ready"
     : openai.some(profile => profile.lifecycle === "starting") ? "appLink.start"
@@ -63,11 +68,11 @@ export function Dashboard({ state, chatgptActivityQueryStatus, activity, refresh
     <header className="page-heading-row">
       <div><h1 id="home-title">{p("overview")}</h1>
       </div>
-      <Button variant="default" className="secondary-button" disabled={Boolean(state.current_operation) || refreshing} onClick={() => void onRefresh()}>{p("refresh")}</Button>
+      <Button variant="default" className="secondary-button" disabled={Boolean(state.current_operation) || refreshing} onClick={() => { setRefreshTick(n => n + 1); void onRefresh(); }}>{p("refresh")}</Button>
     </header>
     <div className="dashboard-shortcuts">
       <button type="button" onClick={() => onConnection("chatgpt")}><MessageSquare aria-hidden="true" /><strong>ChatGPT</strong><span>{t(chatgpt)}<br /><ChatgptObservationText state={state} queryStatus={chatgptActivityQueryStatus} /></span><ArrowRight aria-hidden="true" /></button>
-      <button type="button" onClick={() => onConnection("gemini")}><Sparkles aria-hidden="true" /><strong>Gemini</strong><span>{gemini ? <GeminiStatus key={JSON.stringify([gemini.configuration_id, gemini.revision])} profile={gemini} ready={Boolean(state.persistent_environment && state.readiness.server === "ready")} /> : t(state.connections?.config_error ? "common.error" : "appLink.off")}</span><ArrowRight aria-hidden="true" /></button>
+      <button type="button" onClick={() => onConnection("gemini")}><Sparkles aria-hidden="true" /><strong>Gemini</strong><span>{gemini && probing ? t("common.checking") : gemini ? <GeminiStatus key={JSON.stringify([gemini.id, gemini.configuration_id, gemini.revision])} profile={gemini} ready={geminiReady} /> : t(state.connections?.config_error ? "common.error" : "appLink.off")}</span><ArrowRight aria-hidden="true" /></button>
       <button type="button" onClick={() => onNavigate("projects")}><Folder aria-hidden="true" /><strong>{p("projects")}</strong><span>{workspace.projects.length}</span><ArrowRight aria-hidden="true" /></button>
       <button type="button" onClick={() => onNavigate("activity", "system")}><History aria-hidden="true" /><strong>{p("serviceEvents")}</strong><span>{latest ? activityMessage(latest, t) + " · " + formatTime(latest.timestamp_ms) : p("noDesktopEvents")}</span><ArrowRight aria-hidden="true" /></button>
     </div>

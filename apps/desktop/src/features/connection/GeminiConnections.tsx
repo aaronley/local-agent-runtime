@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../../lib/desktop-api";
 import { useConnectionsTools } from "../../i18n/connections-tools";
-import type { CloudflareConnectionStatus, GeminiProviderPreference, TailscaleFunnelPreflight, TunnelConnection } from "../../models/connections-tools";
+import type { GeminiProviderPreference, TailscaleFunnelPreflight, TunnelConnection } from "../../models/connections-tools";
 import { defaultGeminiProfile, tailscalePreflightMessageKey } from "./gemini-status";
+import { useActiveGeminiProfile } from "./useActiveGeminiProfile";
 import { CloudflareConnectionCard } from "./CloudflareConnectionCard";
 import { RuntimeCredentialCopy } from "../../components/RuntimeCredentialCopy";
 import type { DesktopState } from "../../models/topology";
@@ -36,9 +37,7 @@ function tailscaleOrigin(dnsName: string, port: number) {
 export function GeminiConnections({ state, profiles, preparation, busy, preparing, canStart, onPrepare, onNamed, onRepair, onRestartServer, onEdit, onDelete }: Props) {
   const c = useConnectionsTools();
   const [selection, setSelection] = useState<{ id: string } | { kind: "tailscale_funnel" | "cloudflare_named" | "cloudflare_quick" } | null>(null);
-  const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
-  const activeProbeSequence = useRef(0);
-  const profileProbeKey = profiles.map(profile => `${profile.id}:${profile.revision}`).join("|");
+  const { activeProfileId } = useActiveGeminiProfile(profiles, canStart, state.activity_sequence);
   const providerLabel = (profile: TunnelConnection) => {
     switch (profile.provider?.kind) {
       case "tailscale_funnel": return c("tailscaleFunnel");
@@ -62,32 +61,8 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
   const preflightSequence = useRef(0);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; ++preflightSequence.current; ++activeProbeSequence.current; };
+    return () => { mounted.current = false; ++preflightSequence.current; };
   }, []);
-  useEffect(() => {
-    const attempt = ++activeProbeSequence.current;
-    if (!canStart || profiles.length <= 1) {
-      setActiveProfileId(null);
-      return;
-    }
-    void Promise.allSettled(profiles.map(profile => desktopApi.cloudflareConnection({ action: "status", profile_id: profile.id })))
-      .then(results => {
-        if (!mounted.current || attempt !== activeProbeSequence.current) return;
-        const activeIndex = results.findIndex((result, index) => {
-          if (result.status !== "fulfilled" || !result.value || typeof result.value !== "object") return false;
-          const status = result.value as CloudflareConnectionStatus;
-          const profile = profiles[index];
-          return Boolean(profile)
-            && status.profile_id === profile.id
-            && (!profile.configuration_id || status.configuration_id === profile.configuration_id)
-            && (status.lifecycle === "running" || status.lifecycle === "starting" || status.lifecycle === "disconnected");
-        });
-        setActiveProfileId(activeIndex >= 0 ? profiles[activeIndex].id : null);
-      })
-      .catch(() => {
-        if (mounted.current && attempt === activeProbeSequence.current) setActiveProfileId(null);
-      });
-  }, [canStart, profileProbeKey]);
   const checkPreflight = useCallback(async () => {
     const attempt = ++preflightSequence.current;
     setPreflightState("loading");

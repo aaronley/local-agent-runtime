@@ -21,13 +21,46 @@ export function tailscalePreflightMessageKey(reason: string | null | undefined):
   }
 }
 
+export function isGeminiProfile(profile: TunnelConnection | null | undefined): profile is TunnelConnection {
+  return Boolean(profile?.provider && profile.provider.kind !== "openai");
+}
+
 export function defaultGeminiProfile(profiles: TunnelConnection[], activeProfileId?: string | null) {
-  const candidates = profiles.filter(profile => profile.provider && profile.provider.kind !== "openai");
+  const candidates = profiles.filter(isGeminiProfile);
   return candidates.find(profile => activeProfileId != null && profile.id === activeProfileId)
     ?? candidates.find(profile => profile.autostart)
     ?? candidates.find(profile => profile.provider?.kind === "tailscale_funnel")
     ?? candidates.find(profile => profile.oauth_dynamic_registration_enabled)
     ?? candidates[0];
+}
+
+function activeLifecycleRank(lifecycle: unknown): number {
+  switch (lifecycle) {
+    case "running": return 4;
+    case "starting": return 3;
+    case "disconnected": return 2;
+    case "error": return 1;
+    default: return 0;
+  }
+}
+
+export function selectActiveGeminiProfileId(
+  profiles: TunnelConnection[],
+  statuses: readonly (CloudflareConnectionStatus | null | undefined)[],
+): string | null {
+  let activeId: string | null = null;
+  let activeRank = 0;
+  profiles.forEach((profile, index) => {
+    const status = statuses[index];
+    if (!isGeminiProfile(profile) || !status || typeof status !== "object") return;
+    if (status.profile_id !== profile.id) return;
+    if (profile.configuration_id && status.configuration_id !== profile.configuration_id) return;
+    const rank = activeLifecycleRank(status.lifecycle);
+    if (!rank || rank <= activeRank) return;
+    activeRank = rank;
+    activeId = profile.id;
+  });
+  return activeId;
 }
 
 export function verifiedPublicOrigin(profile: TunnelConnection, status: CloudflareConnectionStatus | null, requireRegistration: boolean) {
