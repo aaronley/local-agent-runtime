@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::task::Poll;
 use webcodex_environment::unified_update::{
     DownloadPhase, InstallerTarget, ReleaseNotice, RuntimePlatform, UpdateCompatibility,
+    OFFICIAL_REPOSITORY,
 };
 
 fn fixture() -> (tempfile::TempDir, AppState) {
@@ -17,7 +18,10 @@ fn release(version: &str) -> ReleaseNotice {
     ReleaseNotice {
         version: version.into(),
         runtime_version: DESKTOP_VERSION.into(),
-        release_url: format!("https://github.com/yyjeqhc/webcodex/releases/tag/v{version}"),
+        release_url: format!(
+            "https://github.com/{}/releases/tag/v{version}",
+            OFFICIAL_REPOSITORY
+        ),
         compatibility: UpdateCompatibility::RuntimeCompatible,
     }
 }

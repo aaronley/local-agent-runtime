@@ -1,4 +1,4 @@
-use super::{UpdateError, UpdateResult};
+use super::{UpdateError, UpdateResult, OFFICIAL_REPOSITORY};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use webcodex_core::desktop_runtime_contract::{
@@ -47,11 +47,11 @@ pub fn valid_notice(notice: &ReleaseNotice) -> bool {
         return false;
     }
     let expected = format!(
-        "https://github.com/yyjeqhc/webcodex/releases/tag/v{}",
+        "https://github.com/{OFFICIAL_REPOSITORY}/releases/tag/v{}",
         notice.version
     );
     let alternate = format!(
-        "https://github.com/yyjeqhc/webcodex/releases/tag/{}",
+        "https://github.com/{OFFICIAL_REPOSITORY}/releases/tag/{}",
         notice.version
     );
     notice.release_url == expected || notice.release_url == alternate
@@ -89,7 +89,7 @@ pub fn project_release(release: &GithubRelease, manifest: Option<&[u8]>) -> Opti
         version: version.clone(),
         runtime_version: version.clone(),
         release_url: format!(
-            "https://github.com/yyjeqhc/webcodex/releases/tag/{}",
+            "https://github.com/{OFFICIAL_REPOSITORY}/releases/tag/{}",
             release.tag_name
         ),
         compatibility: UpdateCompatibility::Unknown,
@@ -115,13 +115,7 @@ pub fn project_release(release: &GithubRelease, manifest: Option<&[u8]>) -> Opti
     valid_notice(&notice).then_some(notice)
 }
 
-async fn bounded_json(client: &reqwest::Client, url: &str) -> UpdateResult<Vec<u8>> {
-    let mut response = client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|_| UpdateError::NetworkUnavailable)?;
+async fn bounded_json_response(mut response: reqwest::Response) -> UpdateResult<Vec<u8>> {
     if !response.status().is_success()
         || response
             .content_length()
@@ -143,6 +137,54 @@ async fn bounded_json(client: &reqwest::Client, url: &str) -> UpdateResult<Vec<u
     Ok(bytes)
 }
 
+async fn bounded_json(client: &reqwest::Client, url: &str) -> UpdateResult<Vec<u8>> {
+    let response = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| UpdateError::NetworkUnavailable)?;
+    bounded_json_response(response).await
+}
+
+async fn fetch_latest_from(
+    client: &reqwest::Client,
+    latest_url: &str,
+) -> UpdateResult<Option<ReleaseNotice>> {
+    let response = client
+        .get(latest_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| UpdateError::NetworkUnavailable)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let bytes = bounded_json_response(response).await?;
+    let release: GithubRelease =
+        serde_json::from_slice(&bytes).map_err(|_| UpdateError::ManifestInvalid)?;
+    let Some(base) = project_release(&release, None) else {
+        return Ok(None);
+    };
+    let manifest = if release
+        .assets
+        .iter()
+        .take(128)
+        .any(|asset| asset.name == MANIFEST_NAME)
+    {
+        // Never trust browser_download_url from cache or an unrecognized
+        // asset. Construct the fixed official repository/tag asset route.
+        let url = format!(
+            "https://github.com/{OFFICIAL_REPOSITORY}/releases/download/{}/{MANIFEST_NAME}",
+            release.tag_name
+        );
+        bounded_json(client, &url).await.ok()
+    } else {
+        None
+    };
+    Ok(project_release(&release, manifest.as_deref()).or(Some(base)))
+}
+
 pub async fn fetch_latest() -> UpdateResult<Option<ReleaseNotice>> {
     // One wall-clock budget covers both API and optional manifest, including
     // redirects. Missing manifest is unknown compatibility, not a failure.
@@ -160,33 +202,9 @@ pub async fn fetch_latest() -> UpdateResult<Option<ReleaseNotice>> {
             }))
             .build()
             .map_err(|_| UpdateError::NetworkUnavailable)?;
-        let bytes = bounded_json(
-            &client,
-            "https://api.github.com/repos/yyjeqhc/webcodex/releases/latest",
-        )
-        .await?;
-        let release: GithubRelease =
-            serde_json::from_slice(&bytes).map_err(|_| UpdateError::ManifestInvalid)?;
-        let Some(base) = project_release(&release, None) else {
-            return Ok(None);
-        };
-        let manifest = if release
-            .assets
-            .iter()
-            .take(128)
-            .any(|asset| asset.name == MANIFEST_NAME)
-        {
-            // Never trust browser_download_url from cache or an unrecognized
-            // asset. Construct the fixed official repository/tag asset route.
-            let url = format!(
-                "https://github.com/yyjeqhc/webcodex/releases/download/{}/{MANIFEST_NAME}",
-                release.tag_name
-            );
-            bounded_json(&client, &url).await.ok()
-        } else {
-            None
-        };
-        Ok(project_release(&release, manifest.as_deref()).or(Some(base)))
+        let latest_url =
+            format!("https://api.github.com/repos/{OFFICIAL_REPOSITORY}/releases/latest");
+        fetch_latest_from(&client, &latest_url).await
     })
     .await
     .map_err(|_| UpdateError::NetworkUnavailable)?
@@ -268,5 +286,73 @@ mod tests {
                 .compatibility,
             UpdateCompatibility::Unknown
         );
+    }
+
+    #[test]
+    fn valid_notice_is_bound_to_the_fork_repository() {
+        let mut notice = ReleaseNotice {
+            version: "0.5.3".into(),
+            runtime_version: "0.5.3".into(),
+            release_url: "https://github.com/aaronley/local-agent-runtime/releases/tag/v0.5.3"
+                .into(),
+            compatibility: UpdateCompatibility::Unknown,
+        };
+        assert!(valid_notice(&notice));
+        notice.release_url =
+            "https://github.com/aaronley/local-agent-runtime/releases/tag/0.5.3".into();
+        assert!(valid_notice(&notice));
+        notice.version = "0.5.2".into();
+        notice.release_url = "https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.2".into();
+        assert!(!valid_notice(&notice));
+    }
+
+    #[test]
+    fn project_release_links_to_the_fork_repository() {
+        let notice = project_release(&release("v0.5.3"), None).unwrap();
+        assert_eq!(
+            notice.release_url,
+            "https://github.com/aaronley/local-agent-runtime/releases/tag/v0.5.3"
+        );
+    }
+
+    async fn latest_status(status: &'static str) -> UpdateResult<Option<ReleaseNotice>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response =
+            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        fetch_latest_from(&client, &format!("http://{address}/releases/latest")).await
+    }
+
+    #[tokio::test]
+    async fn latest_not_found_means_no_published_release() {
+        assert_eq!(latest_status("404 Not Found").await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn latest_server_errors_remain_network_unavailable() {
+        for status in [
+            "403 Forbidden",
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+        ] {
+            assert_eq!(
+                latest_status(status).await,
+                Err(UpdateError::NetworkUnavailable),
+                "{status}"
+            );
+        }
     }
 }

@@ -158,7 +158,7 @@ fn duplicate_json_keys_and_unbounded_manifest_fail_closed() {
 fn urls_cannot_smuggle_paths_credentials_ports_or_redirect_hosts() {
     assert_eq!(
         release_asset_url("1.2.3", "manifest.json").unwrap(),
-        "https://github.com/yyjeqhc/webcodex/releases/download/v1.2.3/manifest.json"
+        format!("https://github.com/{OFFICIAL_REPOSITORY}/releases/download/v1.2.3/manifest.json")
     );
     for value in [
         "../manifest.json",
@@ -239,7 +239,7 @@ pub(crate) fn source(platform: RuntimePlatform) -> Value {
         ]
         .map(|path| json!({"path":path,"sha256":"b".repeat(64)})));
     }
-    json!({"schema_version":1,"version":"1.2.3","source_sha":"a".repeat(40),"platform":platform,"target":platform.target(),"architecture":platform.architecture(),"source_workflow_run_id":123,"source_workflow_ref":"yyjeqhc/webcodex/.github/workflows/release-build.yml@refs/tags/v1.2.3","desktop_runtime_contract":{"min_generation":1,"max_generation":1},"artifacts":components,"desktop_payload":desktop})
+    json!({"schema_version":1,"version":"1.2.3","source_sha":"a".repeat(40),"platform":platform,"target":platform.target(),"architecture":platform.architecture(),"source_workflow_run_id":123,"source_workflow_ref":format!("{OFFICIAL_REPOSITORY}/.github/workflows/release-build.yml@refs/tags/v1.2.3"),"desktop_runtime_contract":{"min_generation":1,"max_generation":1},"artifacts":components,"desktop_payload":desktop})
 }
 
 #[test]

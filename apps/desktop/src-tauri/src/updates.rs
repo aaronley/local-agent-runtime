@@ -78,7 +78,7 @@ impl UpdateCache {
                 "check_failed"
             } else if update_available {
                 "update_available"
-            } else if latest.is_some() {
+            } else if latest.is_some() || self.last_success_at_ms.is_some() {
                 "up_to_date"
             } else {
                 "not_checked"
@@ -162,12 +162,54 @@ mod tests {
             latest: Some(ReleaseNotice {
                 version: "0.5.0".into(),
                 runtime_version: "0.4.9".into(),
-                release_url: "https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.0".into(),
+                release_url: format!(
+                    "https://github.com/{}/releases/tag/v0.5.0",
+                    webcodex_environment::unified_update::OFFICIAL_REPOSITORY
+                ),
                 compatibility: UpdateCompatibility::RuntimeCompatible,
             }),
             ..UpdateCache::default()
         };
         assert!(cache.status("0.4.9", 100, true, None).update_available);
         assert!(!cache.status("0.5.0", 100, true, None).update_available);
+    }
+    #[test]
+    fn stale_upstream_notice_is_rejected_fail_closed() {
+        let cache = UpdateCache {
+            last_success_at_ms: Some(1000),
+            latest: Some(ReleaseNotice {
+                version: "0.5.2".into(),
+                runtime_version: "0.5.2".into(),
+                release_url: "https://github.com/yyjeqhc/webcodex/releases/tag/v0.5.2".into(),
+                compatibility: UpdateCompatibility::RuntimeCompatible,
+            }),
+            ..UpdateCache::default()
+        };
+        let status = cache.status("0.5.1", 2000, true, None);
+        assert!(status.latest.is_none());
+        assert!(!status.update_available);
+        assert!(!status.show_banner);
+        assert_eq!(status.state, "up_to_date");
+    }
+    #[test]
+    fn successful_check_without_release_is_up_to_date() {
+        let cache = UpdateCache {
+            last_success_at_ms: Some(1000),
+            latest: None,
+            ..UpdateCache::default()
+        };
+        let status = cache.status("0.5.3", 2000, true, None);
+        assert!(status.latest.is_none());
+        assert!(!status.update_available);
+        assert!(!status.show_banner);
+        assert_eq!(status.state, "up_to_date");
+    }
+    #[test]
+    fn unchecked_cache_remains_not_checked() {
+        let cache = UpdateCache::default();
+        let status = cache.status("0.5.3", 2000, false, None);
+        assert_eq!(status.state, "not_checked");
+        assert!(!status.update_available);
+        assert!(!status.show_banner);
     }
 }

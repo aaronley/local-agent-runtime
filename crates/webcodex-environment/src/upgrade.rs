@@ -1132,6 +1132,7 @@ pub fn verify_upgrade_candidate(root: &Path) -> SetupResultValue<UpgradeCandidat
     if !local_preview
         && (manifest.get("local_preview").is_some()
             || ![
+                "aaronley/local-agent-runtime/.github/workflows/release-build.yml@",
                 "yyjeqhc/webcodex/.github/workflows/release-build.yml@",
                 "Xiiiing/webcodex/.github/workflows/release-build.yml@",
             ]
@@ -3128,11 +3129,24 @@ async fn verify_published_provenance(candidate: &UpgradeCandidate) -> SetupResul
     // from the candidate's self-asserted manifest/checksum pair.
     let repo = if candidate
         .source_workflow_ref
+        .starts_with("aaronley/local-agent-runtime/")
+    {
+        "aaronley/local-agent-runtime"
+    } else if candidate
+        .source_workflow_ref
         .starts_with("yyjeqhc/webcodex/")
     {
         "yyjeqhc/webcodex"
-    } else {
+    } else if candidate
+        .source_workflow_ref
+        .starts_with("Xiiiing/webcodex/")
+    {
         "Xiiiing/webcodex"
+    } else {
+        return Err(error(
+            "candidate_provenance",
+            "Candidate build provenance does not identify an approved publisher",
+        ));
     };
     let platform = crate::unified_update::RuntimePlatform::ALL
         .into_iter()
