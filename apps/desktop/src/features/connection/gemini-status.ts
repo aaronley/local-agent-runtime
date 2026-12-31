@@ -21,9 +21,10 @@ export function tailscalePreflightMessageKey(reason: string | null | undefined):
   }
 }
 
-export function defaultGeminiProfile(profiles: TunnelConnection[]) {
+export function defaultGeminiProfile(profiles: TunnelConnection[], activeProfileId?: string | null) {
   const candidates = profiles.filter(profile => profile.provider && profile.provider.kind !== "openai");
-  return candidates.find(profile => profile.autostart)
+  return candidates.find(profile => activeProfileId != null && profile.id === activeProfileId)
+    ?? candidates.find(profile => profile.autostart)
     ?? candidates.find(profile => profile.provider?.kind === "tailscale_funnel")
     ?? candidates.find(profile => profile.oauth_dynamic_registration_enabled)
     ?? candidates[0];

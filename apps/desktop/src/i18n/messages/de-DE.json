@@ -511,5 +511,7 @@
   "error.diag.retryBlocked": "Automatische Wiederholung ist deaktiviert, bis der Zustand geprüft wurde.",
   "error.tailscaleTitle": "Tailscale Funnel ist nicht bereit",
   "error.tailscaleAction": "Prüfe Installation, Anmeldung, HTTPS-Zertifikate und Funnel-Richtlinie in der Tailscale-Verwaltungskonsole und prüfe dann erneut.",
-  "error.stage.tailscale_preflight": "Tailscale-Funnel-Vorabprüfung"
+  "error.stage.tailscale_preflight": "Tailscale-Funnel-Vorabprüfung",
+  "error.publicIngressActiveTitle": "Eine andere öffentliche Verbindung ist bereits aktiv",
+  "error.publicIngressActiveAction": "Beende zuerst die aktuell aktive öffentliche Verbindung und starte dann diese."
 }

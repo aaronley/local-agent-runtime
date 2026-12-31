@@ -511,5 +511,7 @@
   "error.diag.retryBlocked": "実際の状態を確認するまで自動再試行は無効です。",
   "error.tailscaleTitle": "Tailscale Funnel の準備ができていません",
   "error.tailscaleAction": "Tailscale 管理コンソールでインストール、サインイン、HTTPS 証明書、Funnel ポリシーを確認してから再確認してください。",
-  "error.stage.tailscale_preflight": "Tailscale Funnel の事前確認"
+  "error.stage.tailscale_preflight": "Tailscale Funnel の事前確認",
+  "error.publicIngressActiveTitle": "別の公開接続がすでに実行中です",
+  "error.publicIngressActiveAction": "現在実行中の公開接続を先に停止してから、この接続を開始してください。"
 }

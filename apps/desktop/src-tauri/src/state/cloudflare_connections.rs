@@ -473,8 +473,28 @@ async fn control_response(
                             None,
                         ));
                     }
-                    "cloudflare_already_active"
-                    | "cloudflare_identity_repair_required"
+                    "cloudflare_already_active" => {
+                        return Err(DesktopError::new(
+                            conflict.error,
+                            "Another public connection is already running",
+                            "Stop the currently active public connection before starting this one.",
+                        )
+                        .with_component(crate::error::ErrorComponent::Tunnel)
+                        .with_stage(stage)
+                        .with_http_status(status.as_u16())
+                        .with_recovery(
+                            crate::error::RecoveryKind::UserAction,
+                            crate::error::SafeRecoveryAction::CheckConnection,
+                            false,
+                        )
+                        .with_operation_context(
+                            None,
+                            None,
+                            Some(profile_id),
+                            None,
+                        ));
+                    }
+                    "cloudflare_identity_repair_required"
                     | "cloudflare_owner_repair_required"
                     | "cloudflare_revision_conflict"
                     | "cloudflare_stale_attempt" => {

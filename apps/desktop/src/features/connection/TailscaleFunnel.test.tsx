@@ -12,6 +12,7 @@ import { selectOption } from "../../test/select-option";
 import { ConnectionEditor } from "./ConnectionEditor";
 import { CloudflareConnectionCard } from "./CloudflareConnectionCard";
 import { ConnectionPanel } from "./ConnectionPanel";
+import { GeminiConnections } from "./GeminiConnections";
 import { defaultGeminiProfile, verifiedPublicOrigin } from "./gemini-status";
 
 const api = vi.hoisted(() => ({
@@ -313,7 +314,7 @@ describe("Tailscale Funnel Gemini connection UX", () => {
       oauth_dynamic_registration_enabled: true, dcr_refresh_token_policy: "reusable",
     });
     api.cloudflareConnection.mockImplementation(async (request: { profile_id?: string }) => ({
-      ...storedStatus, profile_id: request.profile_id ?? "ts", configuration_id: "cf-version", lifecycle: "running",
+      ...storedStatus, profile_id: request.profile_id ?? "ts", configuration_id: "cf-version", lifecycle: "stopped",
       public_origin: "https://node.tailnet.ts.net", registration_available: true, configured_revision: 2, applied_revision: 2, reason_code: null,
     }));
     render(wrap(<ConnectionPanel state={{ ...state(), connections: connectionSnapshot(cli, quick, tail) }} onState={vi.fn()} onSettings={vi.fn()} />));
@@ -389,6 +390,69 @@ describe("Tailscale Funnel Gemini connection UX", () => {
     fireEvent.click(screen.getByRole("button", { name: "Use a fixed address" }));
     expect(await screen.findByRole("button", { name: "Save" })).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: "Allow automatic OAuth client registration" })).toBeChecked();
+  });
+
+  it("prefers the observed active profile over an autostart profile in default selection", () => {
+    const quick = connectionFixture({
+      id: "quick", name: "Gemini", autostart: true, oauth_dynamic_registration_enabled: true,
+      provider: { kind: "cloudflare_quick" },
+    });
+    const tail = connectionFixture({
+      id: "ts", name: "Gemini", autostart: false, oauth_dynamic_registration_enabled: true,
+      provider: { kind: "tailscale_funnel", public_origin: "https://node.tailnet.ts.net", funnel_port: 443 },
+    });
+    expect(defaultGeminiProfile([quick, tail], "ts")?.id).toBe("ts");
+    expect(defaultGeminiProfile([quick, tail])?.id).toBe("quick");
+  });
+
+  it("selects the running Tailscale profile over a stopped autostart profile and labels options by provider", async () => {
+    const quick = connectionFixture({
+      id: "quick", name: "Gemini", autostart: true, revision: 2, credential_present: false, host_mode: "embedded",
+      provider: { kind: "cloudflare_quick" }, oauth_dynamic_registration_enabled: true,
+    });
+    const tail = connectionFixture({
+      id: "ts", name: "Gemini", autostart: false, revision: 2, credential_present: false, host_mode: "embedded",
+      provider: { kind: "tailscale_funnel", public_origin: "https://node.tailnet.ts.net", funnel_port: 443 },
+      oauth_dynamic_registration_enabled: true, dcr_refresh_token_policy: "reusable",
+    });
+    api.cloudflareConnection.mockImplementation(async (request: { profile_id?: string }) => ({
+      ...storedStatus,
+      profile_id: request.profile_id ?? "ts",
+      lifecycle: request.profile_id === "ts" ? "running" as const : "stopped" as const,
+      public_origin: request.profile_id === "ts" ? "https://node.tailnet.ts.net" : "https://quick.example",
+      registration_available: true, configured_revision: 2, applied_revision: 2, reason_code: null,
+    }));
+    const { container } = render(wrap(<GeminiConnections
+      state={state()} profiles={[quick, tail]} busy={false} preparing={false} canStart
+      onPrepare={vi.fn()} onNamed={vi.fn()} onRepair={vi.fn()} onEdit={vi.fn()} onDelete={vi.fn()} />));
+    await waitFor(() => expect(container.querySelector('[data-tunnel-profile-id="ts"]')).not.toBeNull());
+    expect(container.querySelector('[data-tunnel-profile-id="quick"]')).toBeNull();
+    fireEvent.click(screen.getByText("Other connection methods"));
+    const select = screen.getByRole("combobox", { name: connectionsToolsText("en-US", "chooseProfile") });
+    const options = Array.from(select.querySelectorAll("option")).map(option => option.textContent);
+    expect(options).toEqual([
+      `Gemini · ${connectionsToolsText("en-US", "cloudflareQuick")}`,
+      `Gemini · ${connectionsToolsText("en-US", "tailscaleFunnel")}`,
+    ]);
+  });
+
+  it("classifies cloudflare_already_active with active-connection guidance", () => {
+    const error = {
+      code: "cloudflare_already_active",
+      message: "Another public connection is already running",
+      next_action: "Stop the currently active public connection before starting this one.",
+    };
+    const diagnostics = extractSafeErrorDiagnostics(error);
+    expect(diagnostics).toMatchObject({
+      component: "tunnel", recoveryKind: "user_action", safeAction: "check_connection", retryAllowed: false,
+    });
+    const resolved = resolveDesktopError(error, key => key);
+    expect(resolved.title).toBe("error.publicIngressActiveTitle");
+    expect(resolved.action).toBe("error.publicIngressActiveAction");
+    expect(resolved.secondaryAction).toBe("open_diagnostics");
+    expect(resolved.diagnostics).toMatchObject({
+      component: "tunnel", recoveryKind: "user_action", safeAction: "check_connection", retryAllowed: false,
+    });
   });
 
   it("classifies Tailscale Funnel preflight failures with safe actionable errors", () => {

@@ -891,6 +891,17 @@ function classifyRule(error: DesktopError, diag: {
       retryAllowed: false,
     };
   }
+  if (code === "cloudflare_already_active") {
+    return {
+      titleKey: "error.publicIngressActiveTitle",
+      actionKey: "error.publicIngressActiveAction",
+      component: "tunnel",
+      recoveryKind: "user_action",
+      safeAction: "check_connection",
+      secondaryAction: "open_diagnostics",
+      retryAllowed: false,
+    };
+  }
   if (code === "tunnel_server_owned" || code === "tunnel_host_busy" || code === "cloudflare_ingress_not_applied") {
     return {
       titleKey: "error.tunnelServerOwnedTitle",

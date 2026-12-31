@@ -511,5 +511,7 @@
   "error.diag.retryBlocked": "在確認真實狀態之前已禁止自動重試。",
   "error.tailscaleTitle": "Tailscale Funnel 尚未就緒",
   "error.tailscaleAction": "請在 Tailscale 管理控制台檢查安裝、登入狀態、HTTPS 憑證與 Funnel 原則，然後重新檢查。",
-  "error.stage.tailscale_preflight": "Tailscale Funnel 預檢"
+  "error.stage.tailscale_preflight": "Tailscale Funnel 預檢",
+  "error.publicIngressActiveTitle": "已有另一個公網連線正在執行",
+  "error.publicIngressActiveAction": "請先停止目前正在執行的公網連線，再啟動此連線。"
 }

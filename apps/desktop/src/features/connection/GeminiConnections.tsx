@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../../lib/desktop-api";
 import { useConnectionsTools } from "../../i18n/connections-tools";
-import type { GeminiProviderPreference, TailscaleFunnelPreflight, TunnelConnection } from "../../models/connections-tools";
+import type { CloudflareConnectionStatus, GeminiProviderPreference, TailscaleFunnelPreflight, TunnelConnection } from "../../models/connections-tools";
 import { defaultGeminiProfile, tailscalePreflightMessageKey } from "./gemini-status";
 import { CloudflareConnectionCard } from "./CloudflareConnectionCard";
 import { RuntimeCredentialCopy } from "../../components/RuntimeCredentialCopy";
@@ -36,13 +36,24 @@ function tailscaleOrigin(dnsName: string, port: number) {
 export function GeminiConnections({ state, profiles, preparation, busy, preparing, canStart, onPrepare, onNamed, onRepair, onRestartServer, onEdit, onDelete }: Props) {
   const c = useConnectionsTools();
   const [selection, setSelection] = useState<{ id: string } | { kind: "tailscale_funnel" | "cloudflare_named" | "cloudflare_quick" } | null>(null);
+  const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+  const activeProbeSequence = useRef(0);
+  const profileProbeKey = profiles.map(profile => `${profile.id}:${profile.revision}`).join("|");
+  const providerLabel = (profile: TunnelConnection) => {
+    switch (profile.provider?.kind) {
+      case "tailscale_funnel": return c("tailscaleFunnel");
+      case "cloudflare_named": return c("cloudflareNamed");
+      case "cloudflare_quick": return c("cloudflareQuick");
+      default: return null;
+    }
+  };
   const preferredId = selection && !("id" in selection) && selection.kind === "tailscale_funnel" ? "gemini-tailscale"
     : selection && !("id" in selection) && selection.kind === "cloudflare_quick" ? "gemini-quick"
     : null;
   const selected = profiles.find(profile => selection && ("id" in selection ? profile.id === selection.id : profile.provider?.kind === selection.kind
       && (!preferredId || profile.id === preferredId)))
     ?? profiles.find(profile => selection && !("id" in selection) && profile.provider?.kind === selection.kind)
-    ?? defaultGeminiProfile(profiles);
+    ?? defaultGeminiProfile(profiles, activeProfileId);
   const named = selected?.provider?.kind === "cloudflare_named";
   const ingressPort = state.topology?.server.kind === "local" ? state.connections?.cloudflare_ingress_port : undefined;
   const [preflight, setPreflight] = useState<TailscaleFunnelPreflight | null>(null);
@@ -51,8 +62,32 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
   const preflightSequence = useRef(0);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; ++preflightSequence.current; };
+    return () => { mounted.current = false; ++preflightSequence.current; ++activeProbeSequence.current; };
   }, []);
+  useEffect(() => {
+    const attempt = ++activeProbeSequence.current;
+    if (!canStart || profiles.length <= 1) {
+      setActiveProfileId(null);
+      return;
+    }
+    void Promise.allSettled(profiles.map(profile => desktopApi.cloudflareConnection({ action: "status", profile_id: profile.id })))
+      .then(results => {
+        if (!mounted.current || attempt !== activeProbeSequence.current) return;
+        const activeIndex = results.findIndex((result, index) => {
+          if (result.status !== "fulfilled" || !result.value || typeof result.value !== "object") return false;
+          const status = result.value as CloudflareConnectionStatus;
+          const profile = profiles[index];
+          return Boolean(profile)
+            && status.profile_id === profile.id
+            && (!profile.configuration_id || status.configuration_id === profile.configuration_id)
+            && (status.lifecycle === "running" || status.lifecycle === "starting" || status.lifecycle === "disconnected");
+        });
+        setActiveProfileId(activeIndex >= 0 ? profiles[activeIndex].id : null);
+      })
+      .catch(() => {
+        if (mounted.current && attempt === activeProbeSequence.current) setActiveProfileId(null);
+      });
+  }, [canStart, profileProbeKey]);
   const checkPreflight = useCallback(async () => {
     const attempt = ++preflightSequence.current;
     setPreflightState("loading");
@@ -160,7 +195,10 @@ export function GeminiConnections({ state, profiles, preparation, busy, preparin
         onRepair={onRepair} onRestartServer={onRestartServer} onEnableRegistration={() => onPrepare(selected)} />}
       {selected && <details className="connection-details"><summary>{c("otherConnectionMethods")}</summary>
         {profiles.length > 1 && <label>{c("chooseProfile")} <select disabled={busy} value={selected?.id} onChange={event => setSelection({ id: event.currentTarget.value })}>
-          {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+          {profiles.map(profile => {
+            const label = providerLabel(profile);
+            return <option key={profile.id} value={profile.id}>{label ? `${profile.name} · ${label}` : profile.name}</option>;
+          })}
         </select></label>}
         {selected.provider?.kind === "tailscale_funnel" ? <div className="connection-actions">
           <button type="button" className="secondary-button" disabled={busy} onClick={() => { setSelection({ kind: "cloudflare_quick" }); onPrepare(null, { provider_preference: "cloudflare_quick" }); }}>{c("quickTrial")}</button>

@@ -242,6 +242,7 @@ impl ErrorDiagnostic {
             "tunnel_server_owned" | "tunnel_host_busy" => {
                 (Tunnel, ConfirmationRequired, OpenRuntimeSettings, false)
             }
+            "cloudflare_already_active" => (Tunnel, UserAction, CheckConnection, false),
             "cloudflare_ingress_not_applied" => {
                 (Tunnel, ConfirmationRequired, RestartServer, false)
             }
@@ -872,6 +873,30 @@ mod tests {
             );
             assert!(!diagnostic.retry_allowed, "{code}");
         }
+    }
+
+    #[test]
+    fn cloudflare_already_active_blocks_retry_with_safe_guidance() {
+        let error = DesktopError::new(
+            "cloudflare_already_active",
+            "Another public connection is already running",
+            "Stop the currently active public connection before starting this one.",
+        )
+        .with_stage("cloudflare_start")
+        .with_http_status(409);
+        let diagnostic = error.diagnostic_ref().unwrap();
+        assert_eq!(diagnostic.component, ErrorComponent::Tunnel);
+        assert_eq!(diagnostic.recovery_kind, RecoveryKind::UserAction);
+        assert_eq!(diagnostic.safe_action, SafeRecoveryAction::CheckConnection);
+        assert!(!diagnostic.retry_allowed);
+        assert_eq!(error.message, "Another public connection is already running");
+        assert_eq!(
+            error.next_action,
+            "Stop the currently active public connection before starting this one."
+        );
+        let projected = serde_json::to_string(&error).unwrap();
+        assert!(!projected.to_lowercase().contains("token"));
+        assert!(!projected.to_lowercase().contains("secret"));
     }
 
     #[test]

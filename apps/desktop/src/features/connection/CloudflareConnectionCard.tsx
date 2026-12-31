@@ -192,13 +192,13 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     {!awaitingGeminiUrl && diagnostic && (!tailscale || !routeMismatch) && <p role="alert">{diagnostic}</p>}
     {!tailscale && !awaitingGeminiUrl && reason === "cloudflare_binary_unavailable" && <p role="alert">{c("installCloudflared")}</p>}
     {routeMismatch && !quick && (!tailscale || !awaitingGeminiUrl) && <p role="alert">{tailscale ? c("tailscaleRouteHelp") : c("namedRouteHelp")}</p>}
-    {reason === "cloudflare_already_active" && <p role="alert">{c("otherCloudflareActive")}</p>}
+    {reason === "cloudflare_already_active" && !failure && <p role="alert">{t("error.publicIngressActiveAction")}</p>}
     {(ingressNotApplied || profile.server_restart_required) && <div className="server-owned-apply shell-notice warning" role="status">
       <strong>{c("serverRestartRequired")}</strong>
       <p>{c(ingressNotApplied ? "serverRestartHelp" : "profileRestartHelp")}</p>
       {onRestartServer && <button type="button" className="primary-button" disabled={disabled} onClick={onRestartServer}>{c("restartServer")}</button>}
     </div>}
-    {failure && !ingressNotApplied && !identityRepair && reason !== "cloudflare_already_active" && (
+    {failure && !ingressNotApplied && !identityRepair && (
       <DesktopErrorAlert
         error={failure}
         disabled={disabled}

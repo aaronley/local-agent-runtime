@@ -184,6 +184,11 @@ async fn cloudflare_native_http_preserves_only_explicit_ingress_restart_handoff(
         ),
         (
             "409 Conflict",
+            r#"{"error":"cloudflare_already_active"}"#,
+            "cloudflare_already_active",
+        ),
+        (
+            "409 Conflict",
             r#"{"error":"cloudflare_owner_repair_required"}"#,
             "cloudflare_owner_repair_required",
         ),
@@ -257,6 +262,29 @@ async fn cloudflare_native_http_preserves_only_explicit_ingress_restart_handoff(
         .await
         .unwrap_err();
         assert_eq!(error.code, expected_code);
+        if expected_code == "cloudflare_already_active" {
+            assert_eq!(
+                error.message,
+                "Another public connection is already running"
+            );
+            assert_eq!(
+                error.next_action,
+                "Stop the currently active public connection before starting this one."
+            );
+            let diagnostic = error.diagnostic_ref().unwrap();
+            assert_eq!(diagnostic.http_status, Some(409));
+            assert_eq!(diagnostic.stage.as_deref(), Some("cloudflare_status"));
+            assert_eq!(
+                diagnostic.recovery_kind,
+                crate::error::RecoveryKind::UserAction
+            );
+            assert_eq!(
+                diagnostic.safe_action,
+                crate::error::SafeRecoveryAction::CheckConnection
+            );
+            assert!(!diagnostic.retry_allowed);
+            assert_eq!(diagnostic.resource_id.as_deref(), Some("profile"));
+        }
         if expected_code.starts_with("tailscale_") {
             let diagnostic = error.diagnostic_ref().unwrap();
             assert_eq!(diagnostic.http_status, Some(409));

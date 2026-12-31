@@ -511,5 +511,7 @@
   "error.diag.retryBlocked": "La nouvelle tentative automatique est désactivée tant que l'état n'est pas vérifié.",
   "error.tailscaleTitle": "Tailscale Funnel n’est pas prêt",
   "error.tailscaleAction": "Vérifiez l’installation, la connexion, les certificats HTTPS et la stratégie Funnel dans la console d’administration Tailscale, puis revérifiez.",
-  "error.stage.tailscale_preflight": "Vérification préalable de Tailscale Funnel"
+  "error.stage.tailscale_preflight": "Vérification préalable de Tailscale Funnel",
+  "error.publicIngressActiveTitle": "Une autre connexion publique est déjà active",
+  "error.publicIngressActiveAction": "Arrêtez d’abord la connexion publique active, puis démarrez celle-ci."
 }

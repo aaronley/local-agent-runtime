@@ -511,5 +511,7 @@
   "error.diag.retryBlocked": "실제 상태를 확인하기 전까지 자동 재시도가 차단되었습니다.",
   "error.tailscaleTitle": "Tailscale Funnel이 준비되지 않았습니다",
   "error.tailscaleAction": "Tailscale 관리 콘솔에서 설치, 로그인, HTTPS 인증서, Funnel 정책을 확인한 뒤 다시 확인하세요.",
-  "error.stage.tailscale_preflight": "Tailscale Funnel 사전 점검"
+  "error.stage.tailscale_preflight": "Tailscale Funnel 사전 점검",
+  "error.publicIngressActiveTitle": "다른 공개 연결이 이미 실행 중입니다",
+  "error.publicIngressActiveAction": "현재 실행 중인 공개 연결을 먼저 중지한 다음 이 연결을 시작하세요."
 }
