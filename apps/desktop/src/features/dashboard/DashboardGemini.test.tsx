@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DesktopMantineProvider } from "../../components/DesktopMantineProvider";
 import { LocaleProvider } from "../../i18n/locale";
@@ -6,6 +6,7 @@ import type { CloudflareConnectionStatus, TunnelConnection } from "../../models/
 import { EMPTY_MCP_PROVIDERS } from "../../models/connections-tools";
 import type { DesktopState } from "../../models/topology";
 import { connectionFixture, connectionSnapshot } from "../../test/connections-fixtures";
+import { ACTIVE_PROFILE_PROBE_TIMEOUT_MS } from "../connection/useActiveGeminiProfile";
 import { Dashboard } from "./Dashboard";
 
 const api = vi.hoisted(() => ({ cloudflareConnection: vi.fn() }));
@@ -99,6 +100,8 @@ describe("Dashboard active Gemini profile detection", () => {
     release();
     await waitFor(() => expect(button).toHaveTextContent("Connection ready"));
     observer.disconnect();
+    expect(observed.length).toBeGreaterThan(0);
+    expect(observed.some(text => text.includes("Connection ready"))).toBe(true);
     expect(observed.every(text => !text.includes("Not connected"))).toBe(true);
     expect(button).not.toHaveTextContent("Not connected");
     expect(screen.queryByText("Not connected")).toBeNull();
@@ -212,5 +215,38 @@ describe("Dashboard active Gemini profile detection", () => {
     const button = geminiButton();
     expect(button).toHaveTextContent("Not connected");
     expect(api.cloudflareConnection).not.toHaveBeenCalled();
+  });
+
+  it("recovers from a hung IPC status probe after the bounded timeout without sticking on Checking", async () => {
+    vi.useFakeTimers();
+    try {
+      const quick = quickProfile();
+      const tail = tailProfile();
+      let quickHung = true;
+      api.cloudflareConnection.mockImplementation((request: { profile_id?: string }) => {
+        if (request.profile_id === quick.id && quickHung) return new Promise<CloudflareConnectionStatus>(() => {});
+        if (request.profile_id === quick.id) return Promise.resolve(statusFor(quick, "stopped"));
+        if (request.profile_id === tail.id) return Promise.resolve(statusFor(tail, "running"));
+        return Promise.reject(new Error(`unexpected profile probe: ${request.profile_id}`));
+      });
+      const view = render(element(state({ connections: connectionSnapshot(quick, tail) })));
+      const button = geminiButton();
+      expect(button).toHaveTextContent("Checking…");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_PROFILE_PROBE_TIMEOUT_MS);
+      });
+      expect(button).toHaveTextContent("Connection ready");
+      quickHung = false;
+      const callsBefore = api.cloudflareConnection.mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(api.cloudflareConnection.mock.calls.length).toBeGreaterThan(callsBefore);
+      expect(button).toHaveTextContent("Connection ready");
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

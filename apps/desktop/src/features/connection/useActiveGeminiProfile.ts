@@ -8,7 +8,8 @@ export interface ActiveGeminiProfile {
   probing: boolean;
 }
 
-const ACTIVE_PROFILE_POLL_MS = 5000;
+export const ACTIVE_PROFILE_POLL_MS = 5000;
+export const ACTIVE_PROFILE_PROBE_TIMEOUT_MS = 8000;
 
 export function useActiveGeminiProfile(
   profiles: TunnelConnection[],
@@ -46,10 +47,35 @@ export function useActiveGeminiProfile(
     const candidates = geminiProfiles;
     let disposed = false;
     let pendingRefresh = false;
+    const activeTimeouts = new Set<number>();
     const settle = (next: string | null) => {
       if (disposed || !mounted.current || attempt !== sequence.current) return;
       setActiveProfileId(next);
       setResolvedKey(probeKey);
+    };
+    const boundedProbe = (profileId: string): Promise<CloudflareConnectionStatus | null> => {
+      let request: Promise<CloudflareConnectionStatus>;
+      try {
+        request = desktopApi.cloudflareConnection({ action: "status", profile_id: profileId });
+      } catch {
+        return Promise.resolve(null);
+      }
+      return new Promise(resolve => {
+        let done = false;
+        const finish = (value: CloudflareConnectionStatus | null) => {
+          if (done) return;
+          done = true;
+          activeTimeouts.delete(timeoutId);
+          window.clearTimeout(timeoutId);
+          resolve(value);
+        };
+        const timeoutId = window.setTimeout(() => finish(null), ACTIVE_PROFILE_PROBE_TIMEOUT_MS);
+        activeTimeouts.add(timeoutId);
+        void Promise.resolve(request).then(
+          value => finish(value !== null && typeof value === "object" ? value : null),
+          () => finish(null),
+        );
+      });
     };
     const poll = (queueIfBusy = false) => {
       if (disposed || !mounted.current) return;
@@ -58,22 +84,8 @@ export function useActiveGeminiProfile(
         return;
       }
       inFlight.current = true;
-      let requests: Promise<CloudflareConnectionStatus>[];
-      try {
-        requests = candidates.map(profile => desktopApi.cloudflareConnection({ action: "status", profile_id: profile.id }));
-      } catch {
-        inFlight.current = false;
-        settle(null);
-        return;
-      }
-      void Promise.allSettled(requests)
-        .then(results => {
-          const statuses = results.map(result =>
-            result.status === "fulfilled" && result.value !== null && typeof result.value === "object"
-              ? result.value as CloudflareConnectionStatus
-              : null);
-          settle(selectActiveGeminiProfileId(candidates, statuses));
-        })
+      void Promise.all(candidates.map(profile => boundedProbe(profile.id)))
+        .then(statuses => settle(selectActiveGeminiProfileId(candidates, statuses)))
         .catch(() => settle(null))
         .finally(() => {
           if (attempt !== sequence.current) return;
@@ -84,7 +96,8 @@ export function useActiveGeminiProfile(
           }
         });
     };
-    pollRef.current = () => poll(true);
+    const triggerRefresh = () => poll(true);
+    pollRef.current = triggerRefresh;
     poll(false);
     const timer = window.setInterval(() => poll(false), ACTIVE_PROFILE_POLL_MS);
     return () => {
@@ -92,7 +105,9 @@ export function useActiveGeminiProfile(
       ++sequence.current;
       inFlight.current = false;
       window.clearInterval(timer);
-      if (pollRef.current === poll) pollRef.current = null;
+      for (const timeoutId of activeTimeouts) window.clearTimeout(timeoutId);
+      activeTimeouts.clear();
+      if (pollRef.current === triggerRefresh) pollRef.current = null;
     };
   }, [probeEnabled, probeKey]);
 

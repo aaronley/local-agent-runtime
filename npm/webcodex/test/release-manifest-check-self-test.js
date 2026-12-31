@@ -7,6 +7,7 @@ const path = require("path");
 const packageJson = require("../package.json");
 const install = require("../install");
 const {
+  OFFICIAL_REPOSITORY,
   EXPECTED_BINARIES,
   SUPPORTED_PLATFORMS,
   expectedArtifactUrl,
@@ -48,10 +49,14 @@ function main() {
   for (const platform of ["darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64"]) {
     assert.strictEqual(
       expectedArtifactUrl(packageJson.version, platform),
-      `https://github.com/yyjeqhc/webcodex/releases/download/v${packageJson.version}/webcodex-v${packageJson.version}-${platform}.tar.gz`
+      `https://github.com/${OFFICIAL_REPOSITORY}/releases/download/v${packageJson.version}/webcodex-v${packageJson.version}-${platform}.tar.gz`
     );
     assert.strictEqual(validateReleaseManifest(validFixture([platform])), true);
   }
+
+  const upstreamUrl = validFixture(["win32-x64"]);
+  upstreamUrl.artifacts["win32-x64"].url = `https://github.com/yyjeqhc/webcodex/releases/download/v${packageJson.version}/webcodex-v${packageJson.version}-win32-x64.tar.gz`;
+  assertInvalid(upstreamUrl, /URL must match version and platform/);
 
   assertInvalid({ version: packageJson.version, binaries: EXPECTED_BINARIES, artifacts: {} }, /at least one artifact/);
 

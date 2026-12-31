@@ -6,12 +6,13 @@ const path = require("path");
 const packageJson = require("../package.json");
 const install = require("../install");
 
+const OFFICIAL_REPOSITORY = "aaronley/local-agent-runtime";
 const EXPECTED_BINARIES = Object.freeze(["webcodex", "webcodex-server", "webcodex-runner"]);
 const SUPPORTED_PLATFORMS = Object.freeze(install.SUPPORTED_PLATFORM_KEYS.slice());
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 function expectedArtifactUrl(version, platform) {
-  return `https://github.com/yyjeqhc/webcodex/releases/download/v${version}/webcodex-v${version}-${platform}.tar.gz`;
+  return `https://github.com/${OFFICIAL_REPOSITORY}/releases/download/v${version}/webcodex-v${version}-${platform}.tar.gz`;
 }
 
 function validateReleaseManifest(manifest, version = packageJson.version) {
@@ -61,6 +62,7 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
+  OFFICIAL_REPOSITORY,
   EXPECTED_BINARIES,
   SUPPORTED_PLATFORMS,
   expectedArtifactUrl,
