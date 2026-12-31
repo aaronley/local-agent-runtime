@@ -21,6 +21,7 @@ function canonicalTailscaleOrigin(value: string, port: number): string | null {
     if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
         (url.pathname !== "/" && url.pathname !== "") || !host.endsWith(".ts.net") ||
         labels.length < 4 || labels.some(label => !label)) return null;
+    if (url.port && Number(url.port) !== port) return null;
     return `https://${host}${port === 443 ? "" : `:${port}`}`;
   } catch {
     return null;

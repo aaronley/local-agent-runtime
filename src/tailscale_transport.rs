@@ -232,6 +232,12 @@ impl TailscaleFunnelTransport {
             tokio::time::sleep(PROCESS_POLL).await;
         }
         self.stop().await?;
+        if self.permission_denied() {
+            return Err(reason_error(
+                "tailscale_permission_denied",
+                "Tailscale Funnel permission was denied",
+            ));
+        }
         Err(tunnel_error("Tailscale Funnel connector exited"))
     }
 
@@ -540,6 +546,11 @@ fn main() {
         std::thread::sleep(Duration::from_millis(1200));
         std::process::exit(7);
     }
+    if mode.as_deref() == Some(b"deny_late") {
+        std::thread::sleep(Duration::from_millis(600));
+        let _ = std::io::stderr().write_all(b"access is denied\n");
+        std::process::exit(1);
+    }
     if let Some(stderr) = value(&format!("{key}_stderr")) {
         let _ = std::io::stderr().write_all(&stderr);
     }
@@ -723,6 +734,31 @@ mod tests {
             .await
             .expect_err("stopped child must report exit");
         assert_eq!(exited.code, "tunnel_unavailable");
+        std::env::remove_var("WEBCODEX_TAILSCALE_BIN");
+    }
+
+    #[tokio::test]
+    async fn tailscale_transport_preserves_late_permission_denied_after_startup_health() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut entries = ready_entries("{}", "{}");
+        entries.push(("funnel_run_mode", "deny_late"));
+        let (_directory, binary) = fake_tailscale(&entries);
+        std::env::set_var("WEBCODEX_TAILSCALE_BIN", &binary);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut started = TailscaleFunnelTransport::start(
+            "https://node.tailnet.ts.net",
+            443,
+            "http://127.0.0.1:45678",
+            deadline,
+        )
+        .await
+        .expect("child should outlive the startup health window");
+        let exited = started
+            .wait_for_exit()
+            .await
+            .expect_err("late permission denial must fail closed");
+        assert_eq!(exited.code, "tailscale_permission_denied");
+        assert!(!format!("{exited:?}").contains("access is denied"));
         std::env::remove_var("WEBCODEX_TAILSCALE_BIN");
     }
 

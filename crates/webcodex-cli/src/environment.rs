@@ -332,6 +332,16 @@ fn configure_tunnel_host_mode(
     requested.or(existing).unwrap_or(TunnelHostMode::Standalone)
 }
 
+fn tailscale_local_target(environment_dir: Option<&Path>) -> Option<String> {
+    let root = match environment_dir {
+        Some(path) => absolute(path).ok()?,
+        None => default_environment_dir().ok()?,
+    };
+    let store = EnvironmentStore::open_existing(root).ok()??;
+    let port = cloudflare_ingress_port(&store).ok()??;
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
 pub(crate) async fn run(args: &[String]) -> Result<String, String> {
     // Setup and update branches carry large domain futures. Keep the public
     // adapter's future small on the default executor/test thread stack.
@@ -349,12 +359,14 @@ pub(crate) async fn run(args: &[String]) -> Result<String, String> {
 async fn run_inner(args: &[String]) -> Result<String, String> {
     if args.first().map(String::as_str) == Some("tailscale-preflight") {
         let mut json = false;
+        let mut environment_dir: Option<PathBuf> = None;
         let mut iter = args.iter().skip(1);
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--json" => json = true,
                 "--environment-dir" => {
-                    iter.next().ok_or("Missing option value")?;
+                    environment_dir =
+                        Some(PathBuf::from(iter.next().ok_or("Missing option value")?));
                 }
                 _ => {
                     return Err(
@@ -363,7 +375,8 @@ async fn run_inner(args: &[String]) -> Result<String, String> {
                 }
             }
         }
-        let report = webcodex_environment::tailscale_funnel::preflight(None);
+        let local_target = tailscale_local_target(environment_dir.as_deref());
+        let report = webcodex_environment::tailscale_funnel::preflight(local_target.as_deref());
         if json {
             return serde_json::to_string_pretty(&report)
                 .map_err(|_| "Could not encode Tailscale preflight".into());

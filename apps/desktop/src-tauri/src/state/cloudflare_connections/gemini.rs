@@ -200,10 +200,7 @@ async fn prepare_profile(
             TunnelProvider::TailscaleFunnel { funnel_port, .. }
                 if request.funnel_port.is_some_and(|port| port != *funnel_port)
         );
-        if profile.oauth_dynamic_registration_enabled
-            && profile.dcr_refresh_token_policy == RefreshTokenPolicy::Reusable
-            && !changes_port
-        {
+        if profile.oauth_dynamic_registration_enabled && !changes_port {
             return Ok(profile.clone());
         }
     }
@@ -282,7 +279,7 @@ async fn prepare_profile(
                     |p| p.autostart,
                 ),
                 oauth_dynamic_registration_enabled: Some(true),
-                dcr_refresh_token_policy: Some(RefreshTokenPolicy::Reusable),
+                dcr_refresh_token_policy: dcr_refresh_token_policy_for(existing),
                 token: None,
                 ingress_port: None,
             },
@@ -290,6 +287,17 @@ async fn prepare_profile(
         .await
         .map_err(environment::desktop_error)?;
     Ok(result.profile)
+}
+
+fn dcr_refresh_token_policy_for(
+    existing: Option<&TunnelProfileSnapshot>,
+) -> Option<RefreshTokenPolicy> {
+    // Editing an existing DCR profile preserves its saved policy. Only a new
+    // profile or the first DCR enablement on a non-DCR profile defaults to Reusable.
+    match existing {
+        Some(profile) if profile.oauth_dynamic_registration_enabled => None,
+        None | Some(_) => Some(RefreshTokenPolicy::Reusable),
+    }
 }
 
 fn provider_preference_matches(preference: &str, provider: &TunnelProvider) -> bool {
@@ -478,6 +486,45 @@ mod tests {
         assert!(provider_preference_matches("cloudflare_named", &named));
         assert!(!provider_preference_matches("cloudflare_quick", &named));
         assert!(!provider_preference_matches("tailscale_funnel", &TunnelProvider::Openai));
+    }
+
+    fn profile(
+        oauth_dynamic_registration_enabled: bool,
+        dcr_refresh_token_policy: RefreshTokenPolicy,
+    ) -> TunnelProfileSnapshot {
+        TunnelProfileSnapshot {
+            oauth_dynamic_registration_enabled,
+            dcr_refresh_token_policy,
+            profile_id: "gemini-tailscale".into(),
+            configuration_id: Some("configuration".into()),
+            provider: TunnelProvider::CloudflareQuick,
+            ingress_port: Some(12345),
+            name: "Gemini".into(),
+            tunnel_id: String::new(),
+            credential_present: false,
+            host_mode: TunnelHostMode::Embedded,
+            autostart: true,
+            revision: 1,
+            installed: false,
+            started: false,
+        }
+    }
+
+    #[test]
+    fn gemini_preserves_existing_dcr_policy_and_only_defaults_new_profiles() {
+        let rotating = profile(true, RefreshTokenPolicy::Rotating);
+        let reusable = profile(true, RefreshTokenPolicy::Reusable);
+        let non_dcr = profile(false, RefreshTokenPolicy::Rotating);
+        assert_eq!(dcr_refresh_token_policy_for(Some(&rotating)), None);
+        assert_eq!(dcr_refresh_token_policy_for(Some(&reusable)), None);
+        assert_eq!(
+            dcr_refresh_token_policy_for(Some(&non_dcr)),
+            Some(RefreshTokenPolicy::Reusable)
+        );
+        assert_eq!(
+            dcr_refresh_token_policy_for(None),
+            Some(RefreshTokenPolicy::Reusable)
+        );
     }
 
     #[test]

@@ -815,13 +815,12 @@ impl CloudflareControl {
                     tokio::pin!(exited);
                     tokio::select! {
                         result = &mut activation => result?,
-                        _ = &mut exited => return Err("cloudflare_process_exited"),
+                        result = &mut exited => return Err(ingress_exit_reason(result)),
                     }
                 };
                 drop(activated);
                 drop(control);
-                let _ = transport.wait_for_exit().await;
-                Err("cloudflare_process_exited")
+                Err(ingress_exit_reason(transport.wait_for_exit().await))
             }
             .await;
             if let (Some(control), Err(reason)) = (weak.upgrade(), result) {
@@ -844,6 +843,13 @@ impl CloudflareControl {
         }
         task.abort();
         Err("cloudflare_stale_attempt")
+    }
+}
+
+fn ingress_exit_reason(result: Result<(), crate::project_entry::ProductError>) -> &'static str {
+    match result {
+        Err(error) if error.code == "tailscale_permission_denied" => "tailscale_permission_denied",
+        _ => "cloudflare_process_exited",
     }
 }
 

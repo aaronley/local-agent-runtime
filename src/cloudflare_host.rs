@@ -158,10 +158,13 @@ pub async fn run_cloudflare_tunnel_with_stop(
             "process_generation":generation,"origin":origin}),
         )
         .await?;
-        transport
-            .wait_for_exit()
-            .await
-            .map_err(|_| "cloudflare_process_exited".to_owned())
+        transport.wait_for_exit().await.map_err(|error| {
+            if error.code == "tailscale_permission_denied" {
+                "tailscale_permission_denied".to_owned()
+            } else {
+                "cloudflare_process_exited".to_owned()
+            }
+        })
     };
     let heartbeat = async {
         loop {

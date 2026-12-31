@@ -146,6 +146,7 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
   const missingUrlReason = ingressNotApplied || profile.server_restart_required ? c("serverRestartHelp")
     : tailscale && routeMismatch ? c("tailscaleRouteHelp")
     : tailscale && reason?.startsWith("tailscale_") ? c(tailscalePreflightMessageKey(reason))
+    : tailscale && reason === "cloudflare_start_failed" ? c("tailscaleStartFailure")
     : diagnostic ?? (reason && cloudflarePreparationMessages[reason] ? t(cloudflarePreparationMessages[reason])
     : reason === "cloudflare_revision_conflict" ? t("gemini.applyConnection")
     : onEnableRegistration && !dcr ? c("publicUrlRegistration")
@@ -153,7 +154,7 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     : reason === "cloudflare_runner_unavailable" ? t("gemini.runnerOffline")
     : identityRepair ? c("cloudflareIdentityRepair")
     : reason === "cloudflare_binary_unavailable" ? c("installCloudflared")
-    : reason === "cloudflare_discovery_unavailable" || verifying || status?.lifecycle === "starting" || actionPending ? c("publicUrlPending")
+    : reason === "cloudflare_discovery_unavailable" || verifying || status?.lifecycle === "starting" || actionPending ? c(tailscale ? "tailscalePending" : "publicUrlPending")
     : registrationUnavailable ? c("registrationUnavailable")
     : status?.lifecycle === "disconnected" ? c(quick ? "publicUrlDisconnectedQuick" : "publicUrlDisconnected")
     : status?.lifecycle === "stopped" ? c("publicUrlStopped")
@@ -183,7 +184,7 @@ function CloudflareProfile({ ingressPort, profile, canStart, busy, onEdit, onDel
     {!awaitingGeminiUrl && status?.lifecycle === "disconnected" && <p role="status" className="workspace-notice">{c(quick ? "publicUrlDisconnectedQuick" : "publicUrlDisconnected")}</p>}
     {quick && (status?.lifecycle === "stopped" || status?.lifecycle === "error") && status.process_generation > 0 && <p role="status" className="workspace-notice">{c("quickStoppedNotice")}</p>}
     {tailscale ? <p className="field-help">{c("tailscaleLongLivedHelp")}</p> : quick ? <p className="workspace-notice">{c("quickReauthorize")}</p> : <p className="field-help">{c("namedLongLivedHelp")}</p>}
-    {unselectedService && <p className="workspace-notice">{c("cloudflareSelectService")}</p>}
+    {unselectedService && <p className="workspace-notice">{c(tailscale ? "tailscaleSelectService" : "cloudflareSelectService")}</p>}
     {!advanced && <p>{status?.oauth_configured ? c("oauthConfigured") : c("oauthNotConfigured")}</p>}
     {!(origin && status?.observed_tool_call) && ((origin && dcr) || !advanced) && <p>{status?.observed_authorization ? c("oauthObserved") : c(dcr ? "awaitAuthorization" : "oauthNotObserved")}</p>}
     {origin && status?.observed_tool_call && <p>{c("toolObserved")}</p>}

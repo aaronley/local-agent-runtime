@@ -39,8 +39,12 @@ pub fn canonical_tailscale_origin(dns_name: &str, port: u16) -> Result<String, S
         return Err("tailscale_funnel_port".into());
     }
     let dns_name = dns_name.trim_end_matches('.');
+    let labels = dns_name.split('.').collect::<Vec<_>>();
     if dns_name.is_empty()
         || dns_name.len() > 253
+        || !dns_name.ends_with(".ts.net")
+        || labels.len() < 4
+        || labels.iter().any(|label| label.is_empty())
         || dns_name.chars().any(|c| {
             c.is_control() || c.is_whitespace() || matches!(c, ':' | '/' | '\\' | '@' | '?' | '#')
         })
@@ -157,34 +161,46 @@ fn run_bounded(binary: &Path, args: &[&str]) -> Result<ExecOutput, ()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    let mut child = command.spawn().map_err(|_| ())?;
-    let stdout = child.stdout.take().ok_or(())?;
-    let stderr = child.stderr.take().ok_or(())?;
-    let stdout_reader = std::thread::spawn(move || read_capped(stdout));
-    let stderr_reader = std::thread::spawn(move || read_capped(stderr));
+    let options = webcodex_process::SpawnOptions {
+        windows_creation_flags: windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        ..Default::default()
+    };
+    #[cfg(not(windows))]
+    let options = webcodex_process::SpawnOptions::default();
+    let mut child = webcodex_process::ManagedChild::spawn_with_options(&mut command, options)
+        .map_err(|_| ())?;
+    let stdout = child.child_mut().stdout.take().ok_or(())?;
+    let stderr = child.child_mut().stderr.take().ok_or(())?;
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(read_capped(stdout));
+    });
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send(read_capped(stderr));
+    });
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                let _ = child.terminate_tree();
                 let _ = child.wait();
                 break None;
             }
             Ok(None) => std::thread::sleep(POLL_INTERVAL),
             Err(_) => {
-                let _ = child.kill();
+                let _ = child.terminate_tree();
                 let _ = child.wait();
                 break None;
             }
         }
     };
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    // A leaked descendant may keep a pipe open. Never block the caller
+    // indefinitely waiting for the reader threads to observe EOF.
+    let collect_timeout = Duration::from_millis(250);
+    let stdout = stdout_rx.recv_timeout(collect_timeout).unwrap_or_default();
+    let stderr = stderr_rx.recv_timeout(collect_timeout).unwrap_or_default();
     let status = status.ok_or(())?;
     Ok(ExecOutput {
         success: status.success(),
@@ -719,6 +735,32 @@ fn main() {
                 ("serve_stdout", serve_json),
             ],
         );
+    }
+
+    #[test]
+    fn canonical_origin_requires_a_four_label_ts_net_host() {
+        assert_eq!(
+            canonical_tailscale_origin("node.tailnet.ts.net", 443).unwrap(),
+            "https://node.tailnet.ts.net"
+        );
+        assert_eq!(
+            canonical_tailscale_origin("node.tailnet.ts.net.", 8443).unwrap(),
+            "https://node.tailnet.ts.net:8443"
+        );
+        for host in [
+            "node.example.com",
+            "tailnet.ts.net",
+            "node.ts.net",
+            "node.tailnet.ts.net.evil",
+            "node..ts.net",
+            ".ts.net",
+            "ts.net",
+        ] {
+            assert!(
+                canonical_tailscale_origin(host, 443).is_err(),
+                "{host} must be rejected"
+            );
+        }
     }
 
     #[test]
