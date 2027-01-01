@@ -11,7 +11,10 @@ use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{GracefulTermination, SpawnOptions};
+use crate::{
+    GracefulTermination, ProcessResourceLimits, ProcessSandboxCapabilities,
+    ProcessSandboxEnforcementLevel, ProcessSandboxMode, SpawnOptions,
+};
 
 /// Poll interval used by `wait_tree_exit` and bounded drop reaping.
 const TREE_POLL: Duration = Duration::from_millis(20);
@@ -27,6 +30,7 @@ pub struct ManagedChild {
     // unrelated process group, so later operations must never probe or signal
     // it again.
     tree_exited: AtomicBool,
+    enforcement: ProcessSandboxEnforcementLevel,
 }
 
 impl std::fmt::Debug for ManagedChild {
@@ -44,23 +48,69 @@ impl ManagedChild {
         Self::spawn_with_options(command, SpawnOptions::default())
     }
 
-    /// Like [`ManagedChild::spawn`]. `options` is accepted for API symmetry;
-    /// it has no Unix effect.
-    pub fn spawn_with_options(command: &mut Command, _options: SpawnOptions) -> io::Result<Self> {
-        // The child becomes the leader of a new process group whose id equals
+    /// Like [`ManagedChild::spawn`], applying optional Unix rlimits and
+    /// parent-death signaling.
+    pub fn spawn_with_options(command: &mut Command, options: SpawnOptions) -> io::Result<Self> {
+        Self::spawn_with_policy(command, options)
+    }
+
+    /// Spawn with a resource-limit and sandbox policy.
+    ///
+    /// Unix has no implemented native OS sandbox: `require_os_sandbox = true`
+    /// fails closed with `os_sandbox_unavailable`.
+    pub fn spawn_with_policy(command: &mut Command, options: SpawnOptions) -> io::Result<Self> {
+        crate::strip_isolated_env_marker(command);
+        if let Some(spec) = options.sandbox.as_ref() {
+            if spec.require_os_sandbox && spec.mode != ProcessSandboxMode::OsSandbox {
+                return Err(os_sandbox_unavailable(
+                    "require_os_sandbox is set but sandbox mode is not os_sandbox",
+                ));
+            }
+            if spec.mode == ProcessSandboxMode::OsSandbox && spec.require_os_sandbox {
+                return Err(os_sandbox_unavailable(
+                    "native Unix OS sandbox is not implemented on this host",
+                ));
+            }
+        }
+
+        // The child becomes the leader of a new private process group whose id equals
         // the child's pid; every descendant it spawns inherits the group.
-        // Keep this on CommandExt rather than a pre_exec closure: adding any
-        // pre_exec hook changes normal Command spawn semantics for ENOEXEC.
-        // Callers that need a conflicting setsid pre_exec require a dedicated
-        // future spawn mode rather than changing the default contract.
         command.process_group(0);
+
+        let limits = options.resource_limits.clone();
+        let apply_limits = limits.as_ref().is_some_and(|limits| !limits.is_empty());
+        configure_unix_resource_limits(command, limits.as_ref())?;
+
         let child = command.spawn()?;
         let pgid = child.id();
+        let enforcement = if apply_limits {
+            ProcessSandboxEnforcementLevel::ResourceLimitsOnly
+        } else {
+            ProcessSandboxEnforcementLevel::None
+        };
         Ok(Self {
             child,
             pgid,
             tree_exited: AtomicBool::new(false),
+            enforcement,
         })
+    }
+
+    /// Enforcement level actually achieved for this child.
+    pub fn enforcement_level(&self) -> ProcessSandboxEnforcementLevel {
+        self.enforcement
+    }
+
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
     }
 
     /// PID of the direct child (which is also the process group id).
@@ -206,6 +256,118 @@ impl Drop for ManagedChild {
             }
         }
     }
+}
+
+/// Install Unix child limits (`RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_FSIZE`,
+/// `RLIMIT_AS`) and Linux `PR_SET_PDEATHSIG(SIGKILL)` via `pre_exec`.
+///
+/// Used by [`ManagedChild`] and by PTY-backed spawn surfaces that own their
+/// own process-group setup.
+pub fn configure_unix_resource_limits(
+    command: &mut Command,
+    limits: Option<&ProcessResourceLimits>,
+) -> io::Result<()> {
+    let apply_limits = limits.is_some_and(|limits| !limits.is_empty());
+    #[cfg(target_os = "linux")]
+    let need_pre_exec = true;
+    #[cfg(not(target_os = "linux"))]
+    let need_pre_exec = apply_limits;
+    if !need_pre_exec {
+        return Ok(());
+    }
+    let limit_values = limits.map(UnixLimitValues::from_limits);
+    #[cfg(target_os = "linux")]
+    let parent_pid = std::process::id() as libc::pid_t;
+    // SAFETY: the closure only invokes async-signal-safe libc calls.
+    unsafe {
+        command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Close the fork/prctl race: if the parent died before
+                // PR_SET_PDEATHSIG took effect, getppid() no longer matches
+                // and the child must exit immediately instead of running
+                // orphaned.
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+            }
+            if let Some(values) = limit_values {
+                values.apply()?;
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+fn os_sandbox_unavailable(detail: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("os_sandbox_unavailable: {detail}"),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct UnixLimitValues {
+    cpu_secs: Option<u64>,
+    address_space_bytes: Option<u64>,
+    nofile: Option<u64>,
+    fsize_bytes: Option<u64>,
+}
+
+impl UnixLimitValues {
+    fn from_limits(limits: &ProcessResourceLimits) -> Self {
+        Self {
+            cpu_secs: limits.wall_time_secs.filter(|value| *value > 0),
+            address_space_bytes: limits
+                .process_memory_bytes
+                .or(limits.job_memory_bytes)
+                .filter(|value| *value > 0),
+            nofile: Some(4096),
+            fsize_bytes: Some(2 * 1024 * 1024 * 1024),
+        }
+    }
+
+    fn apply(&self) -> io::Result<()> {
+        unsafe fn set_limit(resource: libc::c_int, value: Option<u64>) -> io::Result<()> {
+            let Some(value) = value else {
+                return Ok(());
+            };
+            let rlim = libc::rlimit {
+                rlim_cur: value as libc::rlim_t,
+                rlim_max: value as libc::rlim_t,
+            };
+            // SAFETY: valid resource id and rlimit pointer.
+            if libc::setrlimit(resource, &rlim as *const libc::rlimit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        set_limit(libc::RLIMIT_CPU, self.cpu_secs)?;
+        set_limit(libc::RLIMIT_AS, self.address_space_bytes)?;
+        set_limit(libc::RLIMIT_NOFILE, self.nofile)?;
+        set_limit(libc::RLIMIT_FSIZE, self.fsize_bytes)?;
+        Ok(())
+    }
+}
+
+/// Report the Unix host's sandbox capabilities honestly.
+pub fn host_sandbox_capabilities() -> ProcessSandboxCapabilities {
+    ProcessSandboxCapabilities {
+        os_sandbox_supported: false,
+        restricted_token_supported: false,
+        resource_limits_supported: true,
+        kernel_deny_all_egress_supported: false,
+        kernel_allowlist_egress_supported: false,
+    }
+}
+
+/// Unix has no persistent sandbox artifacts to sweep.
+pub fn sweep_orphaned_sandboxes(_journal_dir: &std::path::Path) -> io::Result<usize> {
+    Ok(0)
 }
 
 #[cfg(target_os = "macos")]

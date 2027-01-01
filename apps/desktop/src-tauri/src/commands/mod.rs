@@ -654,6 +654,33 @@ pub async fn workspace_query(
 }
 
 #[tauri::command]
+pub async fn local_operator_approval_access(
+    state: State<'_, AppState>,
+) -> DesktopResult<crate::workspace::LocalOperatorAccess> {
+    state.local_operator_access().await
+}
+
+#[tauri::command]
+pub async fn list_human_approvals(
+    status: Option<String>,
+    state: State<'_, AppState>,
+) -> DesktopResult<serde_json::Value> {
+    state.list_human_approvals(status).await
+}
+
+#[tauri::command]
+pub async fn decide_human_approval(
+    approval_id: String,
+    decision: String,
+    reason: Option<String>,
+    state: State<'_, AppState>,
+) -> DesktopResult<serde_json::Value> {
+    state
+        .decide_human_approval(approval_id, decision, reason)
+        .await
+}
+
+#[tauri::command]
 pub async fn get_runtime_settings(
     state: State<'_, AppState>,
 ) -> DesktopResult<crate::runtime_selection::RuntimeSettings> {

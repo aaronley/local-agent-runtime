@@ -119,8 +119,8 @@ pub(super) fn terminate_child_without_output(mut child: ManagedChild) -> Result<
     // The direct child has been reaped above. Closing the local pipe handles
     // is sufficient on error paths where the response intentionally has no
     // command output.
-    drop(child.child_mut().stdout.take());
-    drop(child.child_mut().stderr.take());
+    drop(child.take_stdout());
+    drop(child.take_stderr());
     result
 }
 

@@ -182,6 +182,11 @@ pub(crate) struct DetachedLaunchSpec {
     #[serde(default)]
     pub(crate) env: Vec<(String, String)>,
     pub(crate) timeout_secs: u64,
+    /// Runner policy Job/rlimit limits for the detached payload. Detached
+    /// breakaway processes cannot be placed inside an AppContainer, so the
+    /// strongest applicable limits are carried explicitly to the supervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resource_limits: Option<webcodex_core::security_plane::ProcessResourceLimits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -90,6 +90,7 @@ impl Fixture {
             shutdown_timeout,
             idle_ttl,
             background_reaper,
+            default_spawn_options: None,
         });
         Self {
             supervisor,

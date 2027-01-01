@@ -301,61 +301,25 @@ pub(crate) fn validate_streamable_http_header_name(
 }
 
 pub(crate) fn ipv4_is_public(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _d] = ip.octets();
-    !(a == 0
-        || a == 10
-        || a == 127
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 224)
-}
-
-fn ipv6_mapped_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
-    let segments = ip.segments();
-    if segments[..6] == [0, 0, 0, 0, 0, 0xffff] {
-        return Some(Ipv4Addr::new(
-            (segments[6] >> 8) as u8,
-            segments[6] as u8,
-            (segments[7] >> 8) as u8,
-            segments[7] as u8,
-        ));
-    }
-    None
+    webcodex_core::egress_policy::ipv4_is_public(ip)
 }
 
 pub(crate) fn ipv6_is_public(ip: Ipv6Addr) -> bool {
-    // Fail-closed allowlist: admit only IPv4-mapped public IPv4 (`::ffff:0:0/96`)
-    // or Global Unicast (`2000::/3`) excluding IETF special-purpose/documentation
-    // prefixes. This rejects loopback, ULA, link-local, multicast, NAT64,
-    // RFC 2765 SIIT (`::ffff:0:0:0/96`), deprecated IPv4-compatible (`::/96`),
-    // SRv6 (`5f00::/16`), and unallocated ranges.
-    if let Some(ipv4) = ipv6_mapped_ipv4(ip) {
-        return ipv4_is_public(ipv4);
-    }
-    let segments = ip.segments();
-    let first = segments[0];
-    if first & 0xe000 != 0x2000 {
-        return false;
-    }
-    !(first == 0x2002 // 6to4
-        || (first == 0x2001 && segments[1] <= 0x01ff) // IETF protocol assignments (Teredo/ORCHID/benchmarking)
-        || (first == 0x2001 && segments[1] == 0x0db8) // documentation 2001:db8::/32
-        || (first == 0x3fff && segments[1] & 0xf000 == 0)) // documentation 3fff::/20
+    webcodex_core::egress_policy::ipv6_is_public(ip)
 }
 
 pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ipv4_is_public(ip),
-        IpAddr::V6(ip) => ipv6_is_public(ip),
-    }
+    webcodex_core::egress_policy::ip_is_public(ip)
+}
+
+fn policy_allows_endpoint(
+    policy: &webcodex_core::egress_policy::EgressPolicy,
+    url: &url::Url,
+    port: u16,
+) -> Result<(), &'static str> {
+    let host = url.host_str().ok_or("provider_endpoint_blocked")?;
+    webcodex_core::egress_policy::evaluate_egress_host_port(policy, Some(url.scheme()), host, port)
+        .map_err(|_| "provider_endpoint_blocked")
 }
 
 fn validate_secret_header_value(raw: &str) -> Result<HeaderValue, &'static str> {
@@ -479,11 +443,54 @@ pub(crate) async fn resolve_and_pin_endpoint(
     raw_url: &str,
     timeout: Duration,
 ) -> Result<(ValidatedEndpoint, Option<Vec<u8>>), &'static str> {
+    resolve_and_pin_endpoint_inner(raw_url, timeout, None).await
+}
+
+/// Resolve and pin an endpoint under a full production egress policy. DenyAll
+/// rejects before DNS; Allowlist fails closed on an empty allowlist and checks
+/// the URL's actual port (never a hardcoded 443).
+pub(crate) async fn resolve_and_pin_endpoint_with_policy(
+    raw_url: &str,
+    timeout: Duration,
+    policy: &webcodex_core::egress_policy::EgressPolicy,
+) -> Result<(ValidatedEndpoint, Option<Vec<u8>>), &'static str> {
+    resolve_and_pin_endpoint_inner(raw_url, timeout, Some(policy)).await
+}
+
+/// Resolve and pin an endpoint, optionally enforcing an allowed-hosts allowlist
+/// on top of the shared SSRF rules. `Some(&[])` fails closed.
+pub(crate) async fn resolve_and_pin_endpoint_with_allowlist(
+    raw_url: &str,
+    timeout: Duration,
+    allowed_hosts: Option<&[String]>,
+) -> Result<(ValidatedEndpoint, Option<Vec<u8>>), &'static str> {
+    let policy = allowed_hosts.map(|hosts| webcodex_core::egress_policy::EgressPolicy {
+        mode: webcodex_core::egress_policy::EgressMode::Allowlist,
+        allowed_hosts: hosts
+            .iter()
+            .map(|pattern| webcodex_core::egress_policy::EgressHostRule::new(pattern, Vec::new()))
+            .collect(),
+        allow_loopback: false,
+        allow_private_ips: false,
+        enforce_https_only: true,
+        require_kernel_egress_enforcement: false,
+    });
+    resolve_and_pin_endpoint_inner(raw_url, timeout, policy.as_ref()).await
+}
+
+async fn resolve_and_pin_endpoint_inner(
+    raw_url: &str,
+    timeout: Duration,
+    policy: Option<&webcodex_core::egress_policy::EgressPolicy>,
+) -> Result<(ValidatedEndpoint, Option<Vec<u8>>), &'static str> {
     let url =
         validate_streamable_http_url_static(raw_url).map_err(|_| "provider_endpoint_blocked")?;
     let port = url
         .port_or_known_default()
         .ok_or("provider_endpoint_blocked")?;
+    if let Some(policy) = policy {
+        policy_allows_endpoint(policy, &url, port)?;
+    }
     match url.host() {
         Some(Host::Ipv4(ip)) => {
             if !ipv4_is_public(ip) {

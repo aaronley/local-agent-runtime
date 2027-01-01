@@ -209,6 +209,18 @@ pub(crate) fn enforce_token_surface(
     ctx: &AuthContext,
     path: &str,
 ) -> Result<(), (StatusCode, &'static str)> {
+    if super::local_operator::is_security_plane_admin_path(path) {
+        // The strict local-operator guard in the security-plane handlers is
+        // the sole authority gate for this surface and emits the canonical
+        // `approval_requires_local_operator` 403 for every other credential.
+        return Ok(());
+    }
+    if matches!(ctx.kind, super::AuthKind::LocalOperatorSession) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "local operator sessions are restricted to the security-plane admin API",
+        ));
+    }
     // Lightweight principals, project credentials, and project/lightweight
     // OAuth subjects must never reach account-control management surfaces.
     if (ctx.is_lightweight()
@@ -330,6 +342,35 @@ impl Handler for AuthMiddleware {
             .is_some_and(super::ProjectAuthState::is_configured);
         let project_share_query_token = project_share_mcp_query_token(req, project_mode);
         let project_share_query_token_used = project_share_query_token.is_some();
+        // Distinct per-boot local human approver credential. Recognized only
+        // as AuthKind::LocalOperatorSession and never falls through to shared
+        // key or ordinary bearer verification.
+        if let Some(operator_token) = super::local_operator::extract_operator_token(req) {
+            let operator_auth = depot
+                .obtain::<Arc<super::LocalOperatorAuth>>()
+                .ok()
+                .and_then(|state| state.authenticate(&operator_token));
+            let Some(ctx) = operator_auth else {
+                res.status_code(StatusCode::UNAUTHORIZED);
+                res.render(Json(serde_json::json!({"error": "Unauthorized"})));
+                ctrl.skip_rest();
+                return;
+            };
+            if let Err((status, msg)) = enforce_request_surface(&ctx, req.uri().path()) {
+                reject(res, ctrl, status, msg);
+                return;
+            }
+            if let Err((scope, description)) =
+                scopes::enforce_route_scope(&ctx, req.method().as_str(), req.uri().path())
+            {
+                render_scope_forbidden(res, Some(&ctx), scope, description);
+                ctrl.skip_rest();
+                return;
+            }
+            depot.inject(ctx);
+            ctrl.call_next(req, depot, res).await;
+            return;
+        }
         let token = project_share_query_token.or_else(|| bearer_token(req));
 
         // Explicit --open grants a non-admin open-group context.

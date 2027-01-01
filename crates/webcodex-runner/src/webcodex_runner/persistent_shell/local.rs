@@ -11,7 +11,7 @@ impl PersistentShellManager {
         operation: &PersistentShellRequest,
         project: &RunnerProjectShellContext,
     ) -> PersistentShellResult {
-        let launch = match build_launch(policy, shell, client_id, operation, project) {
+        let mut launch = match build_launch(policy, shell, client_id, operation, project) {
             Ok(launch) => launch,
             Err((code, message)) => {
                 return error_result(
@@ -22,6 +22,36 @@ impl PersistentShellManager {
                     message,
                 )
             }
+        };
+        let egress_proxy = if matches!(
+            policy.egress.mode,
+            webcodex_core::egress_policy::EgressMode::Allowlist
+                | webcodex_core::egress_policy::EgressMode::PublicOnly
+        ) && policy.sandbox.mode
+            != webcodex_core::security_plane::SandboxMode::OsSandbox
+        {
+            match EgressProxy::start(policy.egress_policy()) {
+                Ok(proxy) => {
+                    let proxy_url = proxy.proxy_url();
+                    for (key, value) in
+                        crate::webcodex_runner::egress_proxy::proxy_env_pairs(&proxy_url)
+                    {
+                        launch.env.insert(key.to_string(), value.to_string());
+                    }
+                    Some(proxy)
+                }
+                Err(error) => {
+                    return error_result(
+                        &operation.shell_id,
+                        &operation.workflow_session_id,
+                        &operation.runtime_project_id,
+                        "egress_proxy_unavailable",
+                        format!("egress_proxy_unavailable: {error}"),
+                    )
+                }
+            }
+        } else {
+            None
         };
         match self.processes.open(launch) {
             Ok(summary) => {
@@ -51,6 +81,9 @@ impl PersistentShellManager {
                     result.error = Some(message);
                     result
                 } else {
+                    if let Some(proxy) = egress_proxy {
+                        self.store_egress_proxy(ShellKey::from_request(operation), proxy);
+                    }
                     summary_result(summary, "opened", false)
                 }
             }
@@ -81,6 +114,7 @@ impl PersistentShellManager {
                 &operation.runtime_project_id,
                 code,
             );
+            self.remove_egress_proxy(&ShellKey::from_request(operation));
             return error_result(
                 &operation.shell_id,
                 &operation.workflow_session_id,
@@ -139,7 +173,10 @@ impl PersistentShellManager {
                 &operation.runtime_project_id,
             ) {
                 Ok(summary) => summary_error_result(summary, error.code, error.message),
-                Err(_) => shell_error_result(operation, error),
+                Err(_) => {
+                    self.remove_egress_proxy(&ShellKey::from_request(operation));
+                    shell_error_result(operation, error)
+                }
             },
         }
     }
@@ -153,6 +190,7 @@ impl PersistentShellManager {
         mut result: ShellExecResult,
     ) -> PersistentShellResult {
         if result.shell_state != ShellState::Running {
+            self.remove_egress_proxy(&ShellKey::from_request(operation));
             return exec_result(operation, result);
         }
         let boundary = self
@@ -175,6 +213,7 @@ impl PersistentShellManager {
                 )
                 .map(|closed| closed.summary.state)
                 .unwrap_or(ShellState::Poisoned);
+            self.remove_egress_proxy(&ShellKey::from_request(operation));
             result.shell_state = terminal_state;
             result.error_code = Some("shell_reset_required".to_string());
             result.error = Some(format!(

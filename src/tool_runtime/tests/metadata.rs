@@ -1481,6 +1481,12 @@ async fn list_projects_shows_shell_profile_resolution() {
         shell_profiles: Some(summary),
         tool_providers: None,
         mcp_gateway_providers: None,
+        sandbox_mode: None,
+        sandbox_enforcement_level: None,
+        require_os_sandbox: None,
+        os_sandbox_active: None,
+        os_sandbox_supported: None,
+        egress_mode: None,
     };
     let mut configured = registered_project("rust-proj", "/root/git/rust");
     configured.shell_profile = Some("rust".to_string());
@@ -1617,6 +1623,12 @@ async fn runtime_status_shell_profiles_summary_is_sanitized() {
                 shell_profiles: Some(summary),
                 tool_providers: None,
                 mcp_gateway_providers: None,
+                sandbox_mode: None,
+                sandbox_enforcement_level: None,
+                require_os_sandbox: None,
+                os_sandbox_active: None,
+                os_sandbox_supported: None,
+                egress_mode: None,
             }),
             ..crate::test_support::runner_registration(
                 "profile-agent",
@@ -2958,6 +2970,12 @@ async fn runtime_status_includes_sanitized_policy_summary() {
             config_reload: RunnerConfigReloadStatus::default(),
         }),
         mcp_gateway_providers: None,
+        sandbox_mode: None,
+        sandbox_enforcement_level: None,
+        require_os_sandbox: None,
+        os_sandbox_active: None,
+        os_sandbox_supported: None,
+        egress_mode: None,
     });
     registry.register(registration).await.unwrap();
     let current_provider = ToolProvidersStatus {
@@ -3389,6 +3407,12 @@ async fn list_runners_includes_sanitized_policy_summary() {
         shell_profiles: None,
         tool_providers: None,
         mcp_gateway_providers: None,
+        sandbox_mode: None,
+        sandbox_enforcement_level: None,
+        require_os_sandbox: None,
+        os_sandbox_active: None,
+        os_sandbox_supported: None,
+        egress_mode: None,
     });
     registry.register(registration).await.unwrap();
     let runtime = ToolRuntime::new(registry, Arc::new(RuntimeInfo::default()));

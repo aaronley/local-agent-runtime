@@ -21,11 +21,294 @@ use crate::runner_http::{
     effective_register_owner, enforce_register_owner, require_runner_transport_scope,
     RunnerRegistry, RunnerStreamMetricOutcome, RunnerTransport,
 };
-use crate::runner_protocol::{RunnerEnvelope, RunnerPollRequest, RunnerRegisterRequest};
-use std::sync::Arc;
+use crate::runner_protocol::{
+    ExecutionSecurityContext, RevokeSecretLeaseRequest, RunnerEnvelope, RunnerPollRequest,
+    RunnerRegisterRequest, RunnerRequest,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
+
+static RUNNER_CONTROL_CHANNELS: OnceLock<StdMutex<HashMap<String, mpsc::Sender<RunnerEnvelope>>>> =
+    OnceLock::new();
+
+const MAX_HUB_REVOCATIONS: usize = 10_000;
+
+#[derive(Default)]
+struct RevocationHub {
+    revocations: BTreeMap<String, RevokeSecretLeaseRequest>,
+    delivered: HashMap<String, HashSet<String>>,
+    acked: HashMap<String, HashSet<String>>,
+}
+
+static RUNNER_REVOCATION_HUBS: OnceLock<StdMutex<HashMap<PathBuf, RevocationHub>>> =
+    OnceLock::new();
+
+fn revocation_hubs() -> &'static StdMutex<HashMap<PathBuf, RevocationHub>> {
+    RUNNER_REVOCATION_HUBS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn revocation_db_key(db: &crate::Database) -> PathBuf {
+    db.state_path().to_path_buf()
+}
+
+fn pending_revocation_requests(db: &crate::Database) -> Vec<RevokeSecretLeaseRequest> {
+    match db.list_pending_secret_lease_revocations(500) {
+        Ok(records) => records
+            .into_iter()
+            .map(|record| RevokeSecretLeaseRequest {
+                lease_id: record.lease_id,
+                target_kind: record.target_kind,
+                target_id: record.target_id,
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "failed to query pending secret lease revocations");
+            Vec::new()
+        }
+    }
+}
+
+pub(crate) fn record_revocation_in_hub(db: &crate::Database, request: RevokeSecretLeaseRequest) {
+    let mut hubs = revocation_hubs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hub = hubs.entry(revocation_db_key(db)).or_default();
+    hub.revocations.insert(request.lease_id.clone(), request);
+    while hub.revocations.len() > MAX_HUB_REVOCATIONS {
+        if let Some(oldest) = hub.revocations.keys().next().cloned() {
+            hub.revocations.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+fn cache_pending_revocations(db: &crate::Database) {
+    for request in pending_revocation_requests(db) {
+        record_revocation_in_hub(db, request);
+    }
+}
+
+/// Pending revocations not yet delivered to this polling Runner client.
+pub(crate) fn pending_revocations_for_poll(
+    db: &Arc<crate::Database>,
+    client_id: &str,
+) -> Vec<RevokeSecretLeaseRequest> {
+    cache_pending_revocations(db);
+    let mut hubs = revocation_hubs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hub = hubs.entry(revocation_db_key(db)).or_default();
+    let mut candidates = Vec::new();
+    for (lease_id, request) in &hub.revocations {
+        if hub
+            .acked
+            .get(client_id)
+            .is_some_and(|acked| acked.contains(lease_id))
+            || hub
+                .delivered
+                .get(client_id)
+                .is_some_and(|delivered| delivered.contains(lease_id))
+        {
+            continue;
+        }
+        candidates.push(request.clone());
+    }
+    if !candidates.is_empty() {
+        let delivered = hub.delivered.entry(client_id.to_string()).or_default();
+        for request in &candidates {
+            delivered.insert(request.lease_id.clone());
+        }
+    }
+    candidates
+}
+
+/// Pending revocations for one streaming Runner connection. Un-acked entries
+/// re-deliver on reconnect until that exact client acknowledges them.
+pub(crate) fn pending_revocations_for_stream(
+    db: &Arc<crate::Database>,
+    client_id: &str,
+) -> Vec<RevokeSecretLeaseRequest> {
+    cache_pending_revocations(db);
+    let mut hubs = revocation_hubs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hub = hubs.entry(revocation_db_key(db)).or_default();
+    let mut candidates = Vec::new();
+    for (lease_id, request) in &hub.revocations {
+        if hub
+            .acked
+            .get(client_id)
+            .is_some_and(|acked| acked.contains(lease_id))
+        {
+            continue;
+        }
+        candidates.push(request.clone());
+    }
+    if !candidates.is_empty() {
+        let delivered = hub.delivered.entry(client_id.to_string()).or_default();
+        for request in &candidates {
+            delivered.insert(request.lease_id.clone());
+        }
+    }
+    candidates
+}
+
+pub(crate) fn mark_revocation_acked_in_hub(db: &crate::Database, client_id: &str, lease_id: &str) {
+    let mut hubs = revocation_hubs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hub = hubs.entry(revocation_db_key(db)).or_default();
+    hub.acked
+        .entry(client_id.to_string())
+        .or_default()
+        .insert(lease_id.to_string());
+}
+
+fn control_channels() -> &'static StdMutex<HashMap<String, mpsc::Sender<RunnerEnvelope>>> {
+    RUNNER_CONTROL_CHANNELS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Register the live outbound channel for one connected streaming Runner.
+/// Shared by WebSocket and QUIC sessions in this Server process.
+pub(crate) fn register_control_channel(connection_id: &str, tx: mpsc::Sender<RunnerEnvelope>) {
+    control_channels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(connection_id.to_string(), tx);
+}
+
+pub(crate) fn unregister_control_channel(connection_id: &str) {
+    control_channels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(connection_id);
+}
+
+/// Best-effort real-time push of one control envelope to every connected
+/// streaming Runner session. Returns the number of sessions that accepted it.
+/// A saturated or closed channel leaves the durable revocation un-acked for
+/// reconnect delivery.
+pub(crate) fn broadcast_control_envelope(envelope: &RunnerEnvelope) -> usize {
+    let senders = {
+        let mut channels = control_channels()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut senders = Vec::with_capacity(channels.len());
+        let mut closed = Vec::new();
+        for (connection_id, sender) in channels.iter() {
+            if sender.is_closed() {
+                closed.push(connection_id.clone());
+            } else {
+                senders.push(sender.clone());
+            }
+        }
+        for connection_id in closed {
+            channels.remove(&connection_id);
+        }
+        senders
+    };
+    let mut delivered = 0usize;
+    for sender in senders {
+        if sender.try_send(envelope.clone()).is_ok() {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+pub(crate) async fn push_pending_revocations(
+    db: &Arc<crate::Database>,
+    out_tx: &mpsc::Sender<RunnerEnvelope>,
+) -> usize {
+    push_pending_revocations_for_client(db, "__legacy_stream_client__", out_tx).await
+}
+
+pub(crate) async fn push_pending_revocations_for_client(
+    db: &Arc<crate::Database>,
+    client_id: &str,
+    out_tx: &mpsc::Sender<RunnerEnvelope>,
+) -> usize {
+    let requests = pending_revocations_for_stream(db, client_id);
+    let mut delivered = 0usize;
+    for request in requests {
+        let envelope = RunnerEnvelope::RevokeSecretLease { request };
+        if out_tx.send(envelope).await.is_ok() {
+            delivered += 1;
+        } else {
+            break;
+        }
+    }
+    delivered
+}
+
+/// Attach the Server-derived execution security context for the request's
+/// canonical runtime project and exact operation lease target.
+pub(crate) fn attach_execution_security_context(
+    db: &Arc<crate::Database>,
+    request: &mut RunnerRequest,
+) {
+    if request.security_context.is_some() {
+        return;
+    }
+    let lease_target = request.execution_lease_target();
+    let context_project = request
+        .job_context
+        .as_ref()
+        .and_then(|context| context.runtime_project_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let project = lease_target
+        .as_ref()
+        .and_then(|target| target.project.clone())
+        .or(context_project);
+    let policy = project
+        .as_deref()
+        .and_then(|project| db.get_project_security_policy(project).ok().flatten());
+    let now = chrono::Utc::now().timestamp();
+    let lease = lease_target.as_ref().and_then(|target| {
+        let leases = match project.as_deref() {
+            Some(project) => db.list_secret_leases(Some(project), 100),
+            None => db.list_secret_leases(None, 100),
+        }
+        .ok()?;
+        leases.into_iter().find_map(|lease| {
+            if lease.status_at(now) != webcodex_core::security_plane::SecretLeaseStatus::Active
+                || lease.target_kind != target.kind
+                || lease.target_id != target.target_id
+            {
+                return None;
+            }
+            if let Some(expected_project) = target.project.as_deref() {
+                if lease.project.as_deref() != Some(expected_project) {
+                    return None;
+                }
+            }
+            Some(webcodex_core::security_plane::OpaqueSecretLeaseRef {
+                lease_id: lease.lease_id,
+                secret_ref: lease.secret_ref,
+                target_kind: lease.target_kind,
+                target_id: lease.target_id,
+                project: lease.project,
+                expires_at: lease.expires_at,
+                binding_digest: lease.binding_digest,
+            })
+        })
+    });
+    if policy.is_none() && lease.is_none() {
+        return;
+    }
+    request.security_context = Some(ExecutionSecurityContext {
+        sandbox_override: policy.as_ref().and_then(|policy| policy.sandbox_override),
+        egress_policy: policy.as_ref().map(|policy| policy.egress_policy.clone()),
+        secret_lease: lease,
+    });
+}
 
 /// Channel capacity for outgoing envelopes (requests + pongs). Provides
 /// backpressure if the Runner reads slowly. Shared by both transports.
@@ -158,8 +441,22 @@ pub(crate) async fn run_runner_session(
     reader: impl RunnerReader,
     writer_task: JoinHandle<WriterExit>,
 ) {
-    let pump_task = spawn_request_pump(&ctx, out_tx.clone());
-    run_runner_session_with_pump(ctx, out_tx, reader, writer_task, pump_task).await;
+    run_runner_session_with_db(ctx, out_tx, reader, writer_task, None).await;
+}
+
+pub(crate) async fn run_runner_session_with_db(
+    ctx: SessionContext<'_>,
+    out_tx: mpsc::Sender<RunnerEnvelope>,
+    reader: impl RunnerReader,
+    writer_task: JoinHandle<WriterExit>,
+    db: Option<Arc<crate::Database>>,
+) {
+    register_control_channel(ctx.connection_id, out_tx.clone());
+    if let Some(db) = db.as_ref() {
+        push_pending_revocations_for_client(db, ctx.client_id, &out_tx).await;
+    }
+    let pump_task = spawn_request_pump(&ctx, out_tx.clone(), db.clone());
+    run_runner_session_with_pump(ctx, out_tx, reader, writer_task, pump_task, db).await;
 }
 
 fn classify_pump_poll_error(error: &str) -> PumpExit {
@@ -175,6 +472,7 @@ fn classify_pump_poll_error(error: &str) -> PumpExit {
 fn spawn_request_pump(
     ctx: &SessionContext<'_>,
     pump_tx: mpsc::Sender<RunnerEnvelope>,
+    db: Option<Arc<crate::Database>>,
 ) -> JoinHandle<PumpExit> {
     let pump_registry = Arc::clone(ctx.registry);
     let pump_client_id = ctx.client_id.to_string();
@@ -195,7 +493,10 @@ fn spawn_request_pump(
                 .poll_for_connection(poll_req, &pump_connection_id)
                 .await
             {
-                Ok(Some(request)) => {
+                Ok(Some(mut request)) => {
+                    if let Some(db) = db.as_ref() {
+                        attach_execution_security_context(db, &mut request);
+                    }
                     // Preserve the canonical awaited-send ordering semantics.
                     // SendError payloads are never logged because requests can
                     // contain command/stdin data.
@@ -235,6 +536,7 @@ async fn run_runner_session_with_pump(
     mut reader: impl RunnerReader,
     writer_task: JoinHandle<WriterExit>,
     pump_task: JoinHandle<PumpExit>,
+    db: Option<Arc<crate::Database>>,
 ) {
     let SessionContext {
         registry,
@@ -316,6 +618,7 @@ async fn run_runner_session_with_pump(
                             connection_id,
                             &out_tx,
                             transport,
+                            db.as_ref(),
                         )
                         .await;
                         if is_goodbye {
@@ -348,6 +651,7 @@ async fn run_runner_session_with_pump(
         }
     }
 
+    unregister_control_channel(connection_id);
     drop(out_tx);
     if !writer_observed {
         match tokio::time::timeout(STREAM_TASK_JOIN_TIMEOUT, &mut writer_task).await {
@@ -399,6 +703,7 @@ async fn dispatch_inbound(
     connection_id: &str,
     out_tx: &mpsc::Sender<RunnerEnvelope>,
     transport: RunnerTransport,
+    db: Option<&Arc<crate::Database>>,
 ) {
     let envelope_kind = env.kind();
     let transport_label = transport.as_str();
@@ -700,6 +1005,53 @@ async fn dispatch_inbound(
         }
         RunnerEnvelope::ProjectInventoryStatus { .. } => {
             // Server-to-Runner only; ignore if a peer reflects it.
+        }
+        RunnerEnvelope::RevokeSecretLeaseAck { ack } => {
+            if matches!(
+                ack.status,
+                webcodex_core::security_plane::SecretLeaseStatus::Revoked
+            ) {
+                if let Some(db) = db {
+                    if let Ok(Some(lease)) = db.get_secret_lease(&ack.lease_id) {
+                        record_revocation_in_hub(
+                            db,
+                            RevokeSecretLeaseRequest {
+                                lease_id: lease.lease_id,
+                                target_kind: lease.target_kind,
+                                target_id: lease.target_id,
+                            },
+                        );
+                    }
+                    mark_revocation_acked_in_hub(db, client_id, &ack.lease_id);
+                    let now = chrono::Utc::now().timestamp();
+                    match db.mark_secret_lease_revocation_acked(&ack.lease_id, now) {
+                        Ok(true) => {
+                            tracing::debug!(
+                                client_id = client_id,
+                                lease_id = %ack.lease_id,
+                                retired_sessions = ack.retired_sessions,
+                                "runner {} acknowledged secret lease revocation",
+                                transport_label
+                            );
+                        }
+                        Ok(false) => {
+                            tracing::debug!(
+                                client_id = client_id,
+                                lease_id = %ack.lease_id,
+                                "runner {} revocation ack was stale or already recorded",
+                                transport_label
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                client_id = client_id,
+                                %error,
+                                "failed to persist secret lease revocation ack"
+                            );
+                        }
+                    }
+                }
+            }
         }
         RunnerEnvelope::Goodbye { reason } => {
             tracing::debug!(

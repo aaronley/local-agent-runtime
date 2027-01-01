@@ -173,6 +173,9 @@ fn prepare_action_tools_call_response(
     if let Some(job_trace) = correlation.job_audit_summary() {
         summary["job_trace"] = job_trace;
     }
+    if let Some(authority_event) = correlation.authority_event_summary() {
+        summary["authority_event"] = authority_event;
+    }
     let mut event = ActionAuditRecord::new(tool.to_string(), response.success, status)
         .error(response.error.clone())
         .summary(summary);

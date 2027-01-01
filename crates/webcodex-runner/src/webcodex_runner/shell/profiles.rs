@@ -12,7 +12,7 @@ pub(super) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-pub(super) fn parse_env_payload(
+pub(crate) fn parse_env_payload(
     payload: &[u8],
     profile_name: &str,
 ) -> Result<HashMap<String, String>, String> {
@@ -134,6 +134,7 @@ pub(super) fn capture_profile_env_snapshot(
         cmd.env(key, value);
     }
     super::environment::ensure_native_powershell_environment(&mut cmd, dialect, false)?;
+    webcodex_process::mark_command_environment_isolated(&mut cmd);
     let (status, stdout, stderr) =
         run_prepare_command(cmd, timeout, stop_requested).map_err(|e| {
             format!(

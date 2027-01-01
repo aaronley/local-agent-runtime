@@ -59,6 +59,7 @@ async fn call(runtime: &ToolRuntime, auth: &AuthContext, arguments: Value) -> To
             record_oauth_scope_denials: true,
             host_file_import_trust: HostFileImportTrust::Untrusted,
         },
+        None,
     )
     .await
     .unwrap()

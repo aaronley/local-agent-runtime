@@ -56,6 +56,7 @@ mod runner_tokens_http;
 mod runner_ws;
 mod runtime_console_http;
 mod runtime_http;
+mod security_plane_http;
 mod upgrade_http;
 mod upgrade_maintenance_store;
 pub(crate) use webcodex_store::ServerInstanceGuard;
@@ -384,6 +385,9 @@ explicitly allow remote shared-key auth."
     salvo::http::request::set_global_secure_max_size(config.max_text_size);
 
     let cors = Cors::permissive();
+    let local_operator_auth = Arc::new(
+        auth::LocalOperatorAuth::initialize(&config.data_dir).map_err(std::io::Error::other)?,
+    );
     let config = Arc::new(config);
     let db = Arc::new(db);
     if config::env_flag("WEBCODEX_MCP_EVENTS_ENABLED") == Some(true) {
@@ -427,6 +431,7 @@ explicitly allow remote shared-key auth."
             .with_model_workflow_policy(model_workflow_policy)
             .with_project_quality_policies(project_quality_policies)
             .with_window_activity_database(db.clone())
+            .with_security_db(db.clone())
             .with_memory_database(db.clone())
             .with_project_reference_database(db.clone())
             .with_communication_database(db.clone())
@@ -519,6 +524,7 @@ explicitly allow remote shared-key auth."
         )
         .push(runtime_console_http::routes())
         .push(admin_http::routes())
+        .push(security_plane_http::routes())
         .push(
             Router::with_path(route_metadata::api_path(RouteId::ToolsList))
                 .post(runtime_http::tools_list),
@@ -721,6 +727,7 @@ explicitly allow remote shared-key auth."
         .hoop(affix_state::inject(tool_runtime.clone()))
         .hoop(affix_state::inject(cloudflare_control))
         .hoop(affix_state::inject(project_auth.clone()))
+        .hoop(affix_state::inject(local_operator_auth.clone()))
         .hoop(affix_state::inject(console_asset_source))
         .hoop(cors.into_handler())
         .push(api_router)

@@ -36,6 +36,7 @@ impl JobManager {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            webcodex_process::mark_command_environment_isolated(&mut command);
             Ok::<_, String>((command, launch.timeout_secs))
         })();
         let (command, timeout_secs) = match prepared {

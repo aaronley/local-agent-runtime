@@ -54,6 +54,7 @@ fn apply_text_edits_request(
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 

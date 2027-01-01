@@ -283,6 +283,7 @@ pub(in crate::webcodex_runner::detached_job) fn run_accepted_payload(
 
     let mut payload_command = Command::new(&launch.process.executable);
     payload_command.args(&launch.process.args).env_clear();
+    webcodex_process::mark_command_environment_isolated(&mut payload_command);
     for (key, value) in &launch.env {
         payload_command.env(key, value);
     }
@@ -298,6 +299,23 @@ pub(in crate::webcodex_runner::detached_job) fn run_accepted_payload(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     payload_command.process_group(tree_pid as i32);
+    let resource_limits =
+        launch
+            .resource_limits
+            .as_ref()
+            .map(|limits| webcodex_process::ProcessResourceLimits {
+                active_process_limit: limits.active_process_limit,
+                process_memory_bytes: limits.process_memory_bytes,
+                job_memory_bytes: limits.job_memory_bytes,
+                cpu_rate_percent: limits.cpu_rate_percent,
+                wall_time_secs: limits.wall_time_secs,
+                restrict_ui: limits.restrict_ui,
+            });
+    webcodex_process::configure_unix_resource_limits(
+        &mut payload_command,
+        resource_limits.as_ref(),
+    )
+    .map_err(|error| format!("failed to configure detached payload limits: {error}"))?;
     let mut payload = payload_command
         .spawn()
         .map_err(|error| format!("failed to spawn detached payload: {error}"))?;

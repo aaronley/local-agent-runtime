@@ -23,6 +23,7 @@
   "nav.home": "Accueil",
   "nav.projects": "Projets",
   "nav.activity": "Activité",
+  "nav.approvals": "Approbations",
   "nav.settings": "Paramètres",
   "locale.label": "Langue",
   "appearance.label": "Apparence",
@@ -513,5 +514,14 @@
   "error.tailscaleAction": "Vérifiez l’installation, la connexion, les certificats HTTPS et la stratégie Funnel dans la console d’administration Tailscale, puis revérifiez.",
   "error.stage.tailscale_preflight": "Vérification préalable de Tailscale Funnel",
   "error.publicIngressActiveTitle": "Une autre connexion publique est déjà active",
-  "error.publicIngressActiveAction": "Arrêtez d’abord la connexion publique active, puis démarrez celle-ci."
+  "error.publicIngressActiveAction": "Arrêtez d’abord la connexion publique active, puis démarrez celle-ci.",
+  "approvals.title": "Approbations",
+  "approvals.pendingCount": "{{count}} approbations en attente",
+  "approvals.empty": "Aucune approbation en attente",
+  "approvals.error": "Impossible de charger ou de mettre à jour les approbations.",
+  "approvals.approve": "Approuver",
+  "approvals.deny": "Refuser",
+  "approvals.expiresIn": "Expire dans {{time}}",
+  "approvals.expired": "Expiré",
+  "approvals.localOnly": "Les approbations ne sont disponibles que pour le Server WebCodex local."
 }

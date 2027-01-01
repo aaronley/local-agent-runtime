@@ -49,6 +49,7 @@ fn dispatch_request_run_shell_sends_result_over_sink() {
             plugin_gateway: None,
             coding_agent: None,
             persistent_shell: None,
+            security_context: None,
         };
         let ran = dispatch_request(
             &sink,
@@ -124,6 +125,7 @@ fn dispatch_request_detached_process_job_enters_job_manager_without_generic_resu
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
 
     assert!(dispatch_request(
@@ -210,6 +212,7 @@ fn dispatch_request_internal_search_uses_posix_runtime_not_configured_shell_pars
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
 
     assert!(dispatch_request(
@@ -291,6 +294,7 @@ fn dispatch_request_internal_posix_script_ignores_configured_shell_parser() {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
 
     assert!(dispatch_request(
@@ -363,6 +367,7 @@ fn dispatch_request_run_shell_rejects_oversized_wire_command_before_start() {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
 
     assert!(dispatch_request(
@@ -469,6 +474,7 @@ fn dispatch_request_structured_process_uses_typed_argv_and_never_shell_fallback(
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     assert!(dispatch_request(
         &sink,
@@ -529,6 +535,7 @@ fn dispatch_request_structured_process_uses_typed_argv_and_never_shell_fallback(
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     assert!(dispatch_request(
         &sink,
@@ -608,6 +615,7 @@ fn dispatch_request_structured_script_uses_typed_file_and_never_shell_fallback()
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     let mut malformed = request.clone();
     malformed.request_id = "req-structured-script-malformed".to_string();

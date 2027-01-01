@@ -297,6 +297,7 @@ pub(in crate::webcodex_runner::detached_job) fn run_accepted_payload(
         launch.cwd.as_deref().map(Path::new),
     )?;
     payload_command.env_clear();
+    webcodex_process::mark_command_environment_isolated(&mut payload_command);
     for (key, value) in &launch.env {
         payload_command.env(key, value);
     }
@@ -315,9 +316,30 @@ pub(in crate::webcodex_runner::detached_job) fn run_accepted_payload(
     // ManagedChild is created inside the detached supervisor. Its private
     // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE Job Object therefore belongs to the
     // supervisor rather than the Runner. If the supervisor dies, Windows closes
-    // its last Job handle and kills the complete payload tree.
-    let mut payload = ManagedChild::spawn_background(&mut payload_command)
-        .map_err(|error| format!("failed to spawn detached Windows payload: {error}"))?;
+    // its last Job handle and kills the complete payload tree. Detached
+    // breakaway payloads cannot use AppContainer, so configured operator Job
+    // limits are applied explicitly here.
+    let resource_limits =
+        launch
+            .resource_limits
+            .as_ref()
+            .map(|limits| webcodex_process::ProcessResourceLimits {
+                active_process_limit: limits.active_process_limit,
+                process_memory_bytes: limits.process_memory_bytes,
+                job_memory_bytes: limits.job_memory_bytes,
+                cpu_rate_percent: limits.cpu_rate_percent,
+                wall_time_secs: limits.wall_time_secs,
+                restrict_ui: limits.restrict_ui,
+            });
+    let spawn_options = webcodex_process::SpawnOptions {
+        windows_creation_flags: 0x0800_0000, // CREATE_NO_WINDOW
+        windows_silent_child_breakaway: false,
+        resource_limits,
+        sandbox: None,
+    };
+    let mut payload =
+        webcodex_process::ManagedChild::spawn_with_policy(&mut payload_command, spawn_options)
+            .map_err(|error| format!("failed to spawn detached Windows payload: {error}"))?;
     let payload_started = unix_ms();
     let tree_pid = payload.id();
     let tree_identity = DetachedProcessIdentity {

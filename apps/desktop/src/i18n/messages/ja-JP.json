@@ -23,6 +23,7 @@
   "nav.home": "ホーム",
   "nav.projects": "プロジェクト",
   "nav.activity": "アクティビティ",
+  "nav.approvals": "承認",
   "nav.settings": "設定",
   "locale.label": "言語",
   "appearance.label": "外観",
@@ -513,5 +514,14 @@
   "error.tailscaleAction": "Tailscale 管理コンソールでインストール、サインイン、HTTPS 証明書、Funnel ポリシーを確認してから再確認してください。",
   "error.stage.tailscale_preflight": "Tailscale Funnel の事前確認",
   "error.publicIngressActiveTitle": "別の公開接続がすでに実行中です",
-  "error.publicIngressActiveAction": "現在実行中の公開接続を先に停止してから、この接続を開始してください。"
+  "error.publicIngressActiveAction": "現在実行中の公開接続を先に停止してから、この接続を開始してください。",
+  "approvals.title": "承認",
+  "approvals.pendingCount": "{{count}} 件の承認待ち",
+  "approvals.empty": "承認待ちのリクエストはありません",
+  "approvals.error": "承認リクエストを読み込みまたは更新できませんでした。",
+  "approvals.approve": "承認",
+  "approvals.deny": "拒否",
+  "approvals.expiresIn": "あと {{time}} で期限切れ",
+  "approvals.expired": "期限切れ",
+  "approvals.localOnly": "承認はローカル WebCodex Server でのみ利用できます。"
 }

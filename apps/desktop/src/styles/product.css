@@ -778,3 +778,12 @@ input[type="checkbox"].desktop-switch:hover:not(:disabled):not(:checked) { backg
   .home-project { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 8px; }
   .home-project span { grid-column: 2; grid-row: 2; }
 }
+
+.nav-badge { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--ui-accent-soft); color: var(--ui-on-accent-soft); font: 600 11px/1 var(--ui-font-mono); }
+.approvals-panel { display: grid; gap: 16px; padding: 24px; max-width: 860px; }
+.approvals-header { display: flex; align-items: center; gap: 12px; }
+.approvals-badge { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 999px; background: var(--ui-accent-soft); color: var(--ui-on-accent-soft); font-weight: 600; }
+.approvals-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.approvals-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 14px 16px; border: 1px solid var(--ui-border); border-radius: 10px; }
+.approvals-summary { display: grid; gap: 4px; min-width: 0; }
+.approvals-actions { display: flex; gap: 8px; flex: 0 0 auto; }

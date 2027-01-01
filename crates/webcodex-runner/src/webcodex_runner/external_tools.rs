@@ -1126,8 +1126,9 @@ impl McpConnection {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         apply_safe_environment(&mut command);
-        let mut managed = ManagedChild::spawn_background(&mut command)
-            .map_err(|_| ProviderError::new("claude_code_spawn_failed"))?;
+        let mut managed =
+            crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command)
+                .map_err(|_| ProviderError::new("claude_code_spawn_failed"))?;
         let stdin = match managed.child_mut().stdin.take() {
             Some(stdin) => Arc::new(Mutex::new(stdin)),
             None => {
@@ -1516,6 +1517,7 @@ fn fail_pending(pending: &Mutex<HashMap<u64, PendingSender>>, error: ProviderErr
 
 fn apply_safe_environment(command: &mut Command) {
     command.env_clear();
+    webcodex_process::mark_command_environment_isolated(command);
     for key in "PATH HOME LANG LC_ALL TMPDIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME CLAUDE_CONFIG_DIR"
         .split_whitespace()
     {

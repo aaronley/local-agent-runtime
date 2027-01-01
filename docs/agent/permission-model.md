@@ -96,6 +96,156 @@ decision for consequential tools.
   (`policy=invalid`, `status=denied`, `reason=invalid_authority_mode:...`).
   Invalid configuration never falls back to allow.
 
+## 2.1 Orthogonal security profile and human approval gate (Phase 2)
+
+`WEBCODEX_AUTHORITY_MODE=restricted` remains a hard deny-only mode and is never
+an approval queue. The optional human approval gate is configured orthogonally:
+
+```text
+WEBCODEX_SECURITY_PROFILE = standard | guarded
+WEBCODEX_APPROVAL_GATE    = off | high_risk | all_consequential
+```
+
+| Rule | Behavior |
+|---|---|
+| Unset / empty profile | `standard` |
+| Unset / empty gate | `high_risk` when `guarded`; `off` when `standard` |
+| Unknown profile | Fail closed: `invalid_security_profile:{value}` |
+| Unknown gate | Fail closed: `invalid_approval_gate:{value}` |
+| `guarded` + explicit `off` | Fail closed |
+
+When the gate is active, governance evaluates an argument-bound seven-class
+classifier **after** canonical project binding and all session/scope/hard-safety
+checks and **before** tool execution. This applies uniformly to ordinary tools,
+specialized gateways (`plugin_tool`, `manage_ssh_resource`, `observe_browser`,
+`control_browser`, `observe_computer`, `control_computer`), the MCP gateway
+(`mcp_tool` action `call`), and the Workbench adapters
+(`update_workbench_settings`, `submit_workbench_work`). A supplied `approval_id`
+is never silently dropped: it is validated and consumed authoritatively even
+when the active gate would not otherwise require approval. `mcp_tool` and
+consequential Workbench calls also record the write-once execution outcome after
+execution (`completed`, `failed`, or `outcome_unknown`) and emit the bounded
+`authority_auto_authorized` event when `trusted_agent` auto-authorizes them.
+
+- `protected_path_write`
+- `destructive_mutation`
+- `release_or_external_push`
+- `external_account_write`
+- `sensitive_data_access`
+- `network_or_credential_expansion`
+- `security_policy_mutation`
+
+A required approval returns `success=false`, `execution_state="not_started"`,
+`failure_kind="human_approval_required"` with a bounded pending `wc_appr_*`
+identifier, risk class, expiry, and a single next action. Permission state is
+`requested` (never `auto_approved`). The execution binding hash includes tool
+name, canonical project, canonicalized business arguments, requester principal,
+and the project `policy_epoch`. The v2 preimage uses length-prefixed fields over
+a distinct `webcodex-approval-v2` domain so embedded NUL bytes cannot collide
+two different bindings; any tamper, project swap, principal swap, epoch bump,
+expiry, replay, or concurrent second retry fails closed.
+
+Retry admission is surface-specific:
+
+- Full MCP admits `_wc.approval_id` only for consequential tools; read-only and
+  empty-field tools reject it with `invalid_approval_id_surface`.
+- Execution-only CLI keeps `_wc` prohibited and accepts a top-level
+  `approval_id` field or `X-WebCodex-Approval-Id` header, stripped before
+  canonical hashing.
+
+Approval consumption is a one-shot `BEGIN IMMEDIATE` transition. Execution
+outcomes are recorded write-once as `completed`, `failed`, `outcome_unknown`,
+or `cancelled`; `outcome_unknown` leaves the row consumed and non-replayable.
+Revocations persist `approver_principal`, `approver_kind`, `approver_channel`,
+and `approver_peer_ip` exactly like approve/deny decisions.
+
+### Distinct local human approver credential
+
+The security-plane admin API (`/api/admin/projects/{project}/security-policy`,
+`/api/admin/secrets*`, `/api/admin/secret-leases*`, `/api/admin/approvals*`,
+`/api/admin/egress-audit`) requires a per-boot local operator session:
+
+1. Loopback peer IP and zero proxy/tunnel forwarding headers
+   (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`,
+   `Tailscale-User-Login`);
+2. `AuthKind::LocalOperatorSession` only (never Bootstrap, even admin API/OAuth
+   tokens, agent tokens, shared keys, project credentials, or anonymous);
+3. `X-WebCodex-Operator-Confirm: 1` and a local/desktop `Origin` when present;
+   `Origin` is parsed with a URL parser and only exact
+   `http(s)://localhost[:port]`, `http(s)://127.0.0.1[:port]`,
+   `http(s)://[::1][:port]`, `http(s)://tauri.localhost`, and
+   `tauri://localhost` origins are accepted (arbitrary bracketed hosts, paths,
+   queries, fragments, and userinfo are rejected);
+4. A random per-boot `wc_op_*` token whose SHA-256 digest lives in memory and
+   whose plaintext file is protected under the state directory.
+
+Failures return HTTP 403 with code `approval_requires_local_operator`.
+
+### Secret leases, vault, and universal data egress
+
+Secrets live only in the shared `webcodex-environment` protected vault at the
+canonical `<data_dir>/secret-vault.v1.json` path, shared by Server and Runner.
+The Server holds one shared vault instance and zeroizes the incoming plaintext
+write buffer after storage. On Windows the vault uses current-user DPAPI
+ciphertext, a protected DACL, and reparse-point rejection. On Unix the vault file
+is atomically replaced with `O_NOFOLLOW` open, `fstat` regular-file and `0600`
+mode checks, and its parent directory is created/verified `0700`; Unix uses a
+versioned SHA-256 integrity envelope plus file-permission protection and **does
+not provide at-rest confidentiality** (no plaintext encryption on Unix). All
+read-modify-write and read operations also serialize through a sidecar `.lock`
+file with OS-level shared/exclusive locking, in addition to the in-process
+mutex. SQLite stores metadata-only `secret_leases` bound to secret ref, target
+kind/id, and project; verification runs in one `BEGIN IMMEDIATE` transaction
+that rechecks revocation before updating `last_used_at` and rejects
+cross-target or cross-provider use with `lease_binding_mismatch`. Revocation is
+immediate in SQLite: the Server pushes `RevokeSecretLease` to every connected
+streaming Runner, marks the Rust-side revocation state when the Runner
+acknowledges with `RevokeSecretLeaseAck`, and delivers un-acked pending
+revocations from the durable ledger on Runner registration/reconnect. Polling
+Runners receive revocations in `RunnerPollResponse.pending_secret_lease_revocations`
+(processed immediately on poll), and in-memory per-`client_id` delivery/ack
+tracking ensures one Runner's acknowledgement never suppresses delivery to a
+different disconnected Runner. Leases are attached and validated against the
+exact decoded operation target (`McpProvider`, `NativePlugin`, `AcpAgent`, or
+`Task`) and canonical project; cross-target leases fail closed with
+`lease_binding_mismatch`. A project identifier is bounded to 1–256 printable
+non-control bytes across the security-plane store tables.
+
+All outbound tool results, resource reads, specialized gateway results, MCP
+gateway results, workbench adapter results, and ACP prompt instructions pass
+through the universal `DataEgressGate` before SQLite session recording, Action
+Audit, telemetry, projection, or MCP/HTTP emission (including error/denial
+paths). Redaction scans both JSON object keys and string values; a secret-like
+key is replaced with a collision-safe redacted key, and non-object payloads
+that were redacted receive a wrapper carrying `egress_redacted: true` and
+`egress_redacted_count`. Default policy redacts detected secret spans; block
+policy returns `data_egress_blocked`. Per-response byte limits, bulk export
+file/byte sliding-window caps, provider allowlists, and the same caps for plain
+outbound text fail closed. `data_egress_audit` records pre-redaction
+`bytes_scanned`, emitted bytes, and match counts without raw secret material.
+
+The secret scanner also redacts a PEM private key whose `END` marker is missing
+through its consecutive key/header body lines, matches URI credentials for any
+scheme (`scheme://user:pass@`), recognizes standalone `token` key-value
+assignments, uses an exact placeholder token list (never substring matching
+`string`, `option`, or `serde`), and requires a non-alphanumeric left boundary
+for `sk-` tokens. High-risk path classification parses `apply_patch`,
+`apply_unified_diff`, and `git diff` target headers and uses the shared
+`webcodex_workspace::path_policy::sensitive_path` vocabulary.
+
+Server→Runner capability checks run independently of the approval gate mode and
+fail closed with `failure_kind="runner_security_capability_missing"`
+(`not_started`) whenever the `guarded` profile is active, or an active project
+security policy requires `OsSandbox` or non-unrestricted egress, or a SQL
+`EXISTS` query finds any active secret lease for the canonical project, and the
+connected Runner does not advertise `sandbox_policy_v1`, `egress_policy_v1`, or
+`secret_leases_v1`. The Desktop shell mounts the Approvals panel under its own
+navigation item with a live pending count badge; it obtains the local operator
+token for owned-local runtimes through the native desktop bridge and sends
+`X-WebCodex-Operator-Confirm: 1` on every approvals API request.
+
+---
+
 ## 3. Hard boundaries not relaxed by `trusted_agent`
 
 Authority mode is a decision layer above hard safety, never a replacement for
@@ -221,7 +371,9 @@ results or stdout/stderr.
 
 ## 8. Non-goals
 
-- No approval UI or notification system for `trusted_agent`.
+- No approval UI or notification system for `trusted_agent`; the Desktop
+  Approvals panel applies only to explicit opt-in `guarded`/approval-gate
+  requests approved by the local operator.
 - No multi-person approval, RBAC, or distributed policy engine.
 - No per-tool authority overrides in env; one global mode plus tool metadata.
 - No restoration of the former permission system; only the unambiguous

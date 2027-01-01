@@ -308,6 +308,8 @@ pub(crate) struct PluginInvocationResult {
     operation: PluginOperation,
     result: Result<GatewaySuccess, GatewayError>,
     delegation: Option<Value>,
+    canonical_project: Option<String>,
+    authority_event: Option<Value>,
 }
 
 impl PluginInvocationResult {
@@ -339,6 +341,25 @@ impl PluginInvocationResult {
             Ok(GatewaySuccess::ToolResult(result)) if result.is_error => Some("plugin_tool_error"),
             Err(error) => Some(error.code.as_str()),
             _ => None,
+        }
+    }
+
+    pub(crate) fn canonical_project(&self) -> Option<&str> {
+        self.canonical_project.as_deref()
+    }
+
+    pub(crate) fn authority_event(&self) -> Option<&Value> {
+        self.authority_event.as_ref()
+    }
+
+    pub(crate) fn into_tool_result_with_meta(
+        self,
+    ) -> super::tool_runtime::specialized::SpecializedGatewayMeta {
+        let result = self.to_tool_result();
+        super::tool_runtime::specialized::SpecializedGatewayMeta {
+            result,
+            canonical_project: self.canonical_project.clone(),
+            authority_event: self.authority_event.clone(),
         }
     }
 
@@ -394,10 +415,12 @@ pub(crate) async fn invoke(
     recording_session_id: Option<&str>,
     auth: Option<&AuthContext>,
     transport: SessionTransport,
+    approval_id: Option<&str>,
 ) -> Result<PluginInvocationResult, SpecializedGovernanceDenial> {
     let operation = PluginOperation::from(request.action);
     let policy = operation.policy();
     let audit = audit_request_with_identity(runtime, &request, auth).await;
+    let business_args = serde_json::to_value(&request).unwrap_or(Value::Null);
     let target = invocation_project(runtime, &request, auth).await;
     let target_project = target
         .as_ref()
@@ -410,7 +433,7 @@ pub(crate) async fn invoke(
             "provider":binding.provider_id,"provider_instance":binding.provider_instance_id,"project":project}))
     });
     let permit = runtime
-        .govern_specialized_invocation_on_project(
+        .govern_specialized_invocation_on_project_with_approval(
             PLUGIN_TOOL_NAME,
             policy,
             transport,
@@ -418,8 +441,11 @@ pub(crate) async fn invoke(
             auth,
             &audit,
             target_project,
+            approval_id,
+            &business_args,
         )
         .await?;
+    let canonical_project = permit.canonical_project().map(str::to_string);
 
     let result = match target {
         Ok(_) => execute_business(runtime, operation, request, auth).await,
@@ -429,14 +455,19 @@ pub(crate) async fn invoke(
         operation,
         result,
         delegation,
+        canonical_project,
+        authority_event: None,
     };
-    runtime.finish_specialized_invocation(
+    let authority_event = runtime.finish_specialized_invocation(
         permit,
         invocation.success(),
         invocation.dispatch_certainty(),
         invocation.failure_kind(),
     );
-    Ok(invocation)
+    Ok(PluginInvocationResult {
+        authority_event,
+        ..invocation
+    })
 }
 
 async fn execute_business(
@@ -1376,6 +1407,8 @@ mod tests {
             delegation: Some(
                 json!({"project":"agent:runner:authorized", "provider":"pi", "provider_instance":"exact-instance"}),
             ),
+            canonical_project: None,
+            authority_event: None,
         };
         let mcp = invocation.to_mcp_result();
         assert_eq!(mcp["structuredContent"], native);

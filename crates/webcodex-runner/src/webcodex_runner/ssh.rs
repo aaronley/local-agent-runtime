@@ -521,6 +521,10 @@ impl SshConnectionPool {
                 .arg("LogLevel=ERROR")
                 .arg(&resource.host)
                 .arg(shell_program);
+            crate::webcodex_runner::config::scrub_sensitive_env_from_command_preserving(
+                &mut ssh,
+                &["SSH_AUTH_SOCK"],
+            );
             Ok(PreparedPersistentShellCommand {
                 command: ssh,
                 default_cwd: resource.default_cwd.clone(),
@@ -590,10 +594,20 @@ impl SshConnectionPool {
         {
             let test_executable = lock_unpoison(&self.state).test_executable.clone();
             if let Some(executable) = test_executable {
-                return Command::new(executable);
+                let mut command = Command::new(executable);
+                crate::webcodex_runner::config::scrub_sensitive_env_from_command_preserving(
+                    &mut command,
+                    &["SSH_AUTH_SOCK"],
+                );
+                return command;
             }
         }
-        Command::new(ssh_executable())
+        let mut command = Command::new(ssh_executable());
+        crate::webcodex_runner::config::scrub_sensitive_env_from_command_preserving(
+            &mut command,
+            &["SSH_AUTH_SOCK"],
+        );
+        command
     }
 
     #[cfg(unix)]
@@ -1010,11 +1024,15 @@ fn ssh_command(connection: &SshConnection) -> Command {
     ssh_command_with_config(connection.config_path.as_deref())
 }
 
-fn ssh_command_with_config(config_path: Option<&Path>) -> Command {
+pub(crate) fn ssh_command_with_config(config_path: Option<&Path>) -> Command {
     let mut command = Command::new(ssh_executable());
     if let Some(config_path) = config_path {
         command.arg("-F").arg(config_path);
     }
+    crate::webcodex_runner::config::scrub_sensitive_env_from_command_preserving(
+        &mut command,
+        &["SSH_AUTH_SOCK"],
+    );
     command
 }
 
@@ -1039,9 +1057,13 @@ pub(super) fn probe_ssh_version(program: &std::ffi::OsStr) -> std::io::Result<Ex
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    crate::webcodex_runner::config::scrub_sensitive_env_from_command_preserving(
+        &mut command,
+        &["SSH_AUTH_SOCK"],
+    );
     #[cfg(windows)]
     {
-        ManagedChild::spawn_background(&mut command)?.wait()
+        crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command)?.wait()
     }
     #[cfg(not(windows))]
     {
@@ -1170,7 +1192,7 @@ fn spawn_piped_ssh_child(command: &mut Command) -> std::io::Result<PipedSshChild
     }
     #[cfg(windows)]
     {
-        ManagedChild::spawn_background(command)
+        crate::webcodex_runner::config::spawn_background_with_default_policy(command)
     }
 }
 

@@ -9,6 +9,7 @@ pub(crate) mod config;
 pub(crate) mod configured_skills;
 pub(crate) mod detached_job;
 pub(crate) mod dispatch;
+pub(crate) mod egress_proxy;
 pub(crate) mod execution_io;
 #[cfg(windows)]
 pub(crate) mod exit_diagnostics;
@@ -35,6 +36,7 @@ mod project_format_tests;
 pub(crate) mod projects;
 pub(crate) mod runner_instructions;
 pub(crate) mod runner_skills;
+pub(crate) mod secret_leases;
 // Remote persistent shells always run POSIX sh/bash on the SSH target. Their
 // local child ownership is platform-specific: Unix uses a private process group,
 // while Windows owns ssh.exe through ManagedChild's Job Object.
@@ -54,6 +56,9 @@ pub(crate) mod util {
     };
 }
 pub(crate) mod validation;
+
+#[cfg(test)]
+mod wave2_security_tests;
 
 #[cfg(test)]
 pub(crate) use artifacts::is_artifact_request_kind;

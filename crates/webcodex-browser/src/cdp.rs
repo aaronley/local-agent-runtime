@@ -513,6 +513,21 @@ impl CdpBackend {
         headless: bool,
     ) -> BrowserResult<Self> {
         let mut command = Command::new(executable);
+        // Never hand Runner credentials or ambient cloud/AI secrets to the
+        // Chromium process tree.
+        for (key, _) in std::env::vars_os() {
+            let Some(key_text) = key.to_str() else {
+                continue;
+            };
+            let upper = key_text.to_ascii_uppercase();
+            if webcodex_core::security_plane::is_webcodex_sensitive_env_key(key_text)
+                || webcodex_core::security_plane::is_ambient_secret_env_key(key_text)
+                || upper.starts_with("DESKTOP_MCP_ENV_")
+                || upper.starts_with("WEBCODEX_")
+            {
+                command.env_remove(&key);
+            }
+        }
         #[cfg(target_os = "windows")]
         if crate::profiles::runner_is_elevated()? {
             // Only owned launches from elevated Runners need this workaround.
@@ -534,12 +549,36 @@ impl CdpBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = ManagedChild::spawn(&mut command).map_err(|error| {
-            BrowserError::not_started(
-                "launch_failed",
-                format!("could not start Browser runtime: {error}"),
-            )
-        })?;
+        // Chromium owns its own multi-process sandbox; do NOT wrap it in an
+        // AppContainer. Apply only Job Object resource limits (never UI
+        // restrictions, which break browser rendering).
+        let spawn_options = webcodex_process::SpawnOptions {
+            windows_creation_flags: 0,
+            windows_silent_child_breakaway: false,
+            resource_limits: Some(webcodex_process::ProcessResourceLimits {
+                active_process_limit: None,
+                process_memory_bytes: None,
+                job_memory_bytes: Some(4 * 1024 * 1024 * 1024),
+                cpu_rate_percent: None,
+                wall_time_secs: None,
+                restrict_ui: false,
+            }),
+            sandbox: Some(webcodex_process::ProcessSandboxSpec {
+                mode: webcodex_process::ProcessSandboxMode::ResourceLimitsOnly,
+                require_os_sandbox: false,
+                writable_roots: vec![profile.path().to_path_buf()],
+                readonly_roots: Vec::new(),
+                allow_network: true,
+                journal_dir: None,
+            }),
+        };
+        let mut child =
+            ManagedChild::spawn_with_policy(&mut command, spawn_options).map_err(|error| {
+                BrowserError::not_started(
+                    "launch_failed",
+                    format!("could not start Browser runtime: {error}"),
+                )
+            })?;
         let active_port = profile.path().join("DevToolsActivePort");
         let deadline = Instant::now() + LAUNCH_TIMEOUT;
         let (port, websocket_path) = loop {

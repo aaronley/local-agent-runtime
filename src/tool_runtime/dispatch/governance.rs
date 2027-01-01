@@ -55,6 +55,8 @@ impl ToolRuntime {
                     recorder_metadata.recording_session_id.as_deref(),
                     auth,
                     transport,
+                    context.approval_id.as_deref(),
+                    correlation,
                 )
                 .await;
         }
@@ -65,6 +67,8 @@ impl ToolRuntime {
                     recorder_metadata.recording_session_id.as_deref(),
                     auth,
                     transport,
+                    context.approval_id.as_deref(),
+                    correlation,
                 )
                 .await;
         }
@@ -509,6 +513,79 @@ impl ToolRuntime {
                 project.clone_from(&resolved.resolved_id);
             }
         }
+        let canonical_project = resolved_project
+            .map(|resolved| resolved.resolved_id.clone())
+            .or_else(|| call.project().map(str::to_string));
+        let runner_client_id = resolved_project.map(|resolved| resolved.config.client_id.clone());
+        let authority_action_hash = {
+            let canonical_args = serde_json::to_value(&call)
+                .ok()
+                .and_then(|value| value.get("params").cloned())
+                .unwrap_or(Value::Null);
+            let canonical =
+                webcodex_core::security_plane::canonicalize_approval_args(canonical_args);
+            use sha2::Digest;
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(
+                    serde_json::to_vec(&canonical)
+                        .unwrap_or_default()
+                        .as_slice()
+                )
+            )
+        };
+        let gate_outcome = self
+            .enforce_human_approval_gate(
+                &call,
+                auth,
+                context.approval_id.as_deref(),
+                canonical_project.as_deref(),
+                runner_client_id.as_deref(),
+                transport.as_str(),
+                permission,
+            )
+            .await;
+        let (permission, consumed_approval_id) = match gate_outcome {
+            crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Continue {
+                permission,
+                consumed_approval_id,
+            } => (permission, consumed_approval_id),
+            crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Stop {
+                mut result,
+                permission,
+            } => {
+                decorate_structured_execution_prestart_denial(
+                    call.tool_name(),
+                    &mut result,
+                    "human_approval_required",
+                );
+                if let Some(decision) = permission.as_ref() {
+                    if let Some(start) = session_start.as_mut() {
+                        self.sessions
+                            .record_permission_decision(start, decision.clone());
+                    }
+                }
+                if let Some(session_id) = session_id.as_deref() {
+                    let failure_kind = result
+                        .output
+                        .get("failure_kind")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.record_dispatch_session_result(
+                        &mut result,
+                        session_id,
+                        session_start,
+                        call.tool_name(),
+                        failure_kind.as_deref(),
+                        inner_model_facing_recording,
+                        inner_ack_observation.as_ref(),
+                        inner_ack_requested,
+                    )
+                    .await;
+                }
+                return result;
+            }
+        };
         let read_scope = crate::tool_runtime::read_cache::ReadScope::new(
             auth,
             session_id.as_deref().or(trusted_recording_session_id),
@@ -527,6 +604,18 @@ impl ToolRuntime {
                 .execute(self, correlation, &mut bootstrap_context),
             )
             .await;
+        self.record_approval_execution_outcome_from_result(
+            consumed_approval_id.as_deref(),
+            &result,
+        );
+        self.data_egress.enforce_tool_result(
+            self.security_db.as_ref(),
+            canonical_project.as_deref(),
+            tool_name,
+            transport.as_str(),
+            "local",
+            &mut result,
+        );
         if let Some(requested_project) = requested_project_output {
             if result.output.get("project").is_some() {
                 result.output["project"] = serde_json::Value::String(requested_project);
@@ -552,6 +641,30 @@ impl ToolRuntime {
                     .record_permission_decision(start, permission.clone());
             }
             permissions::add_permission_to_result(&mut result, permission);
+            if permission.status == "auto_approved"
+                && permission.required
+                && (crate::tool_runtime::permissions::high_risk::is_consequential_tool(tool_name))
+            {
+                let summary = webcodex_store::bound_redacted_action_summary(&format!(
+                    "{} {}",
+                    tool_name,
+                    canonical_project.as_deref().unwrap_or("")
+                ));
+                let principal = auth
+                    .map(crate::auth::AuthContext::canonical_principal_key)
+                    .unwrap_or_else(|| "anonymous:unauthenticated".to_string());
+                correlation.authority_event = Some(serde_json::json!({
+                    "event_type": "authority_auto_authorized",
+                    "mode": permission.policy,
+                    "source": self.permission_evaluator.authority_source_name(),
+                    "resolved_rule": permission.reason,
+                    "action_hash": authority_action_hash,
+                    "action_summary": summary,
+                    "risk": permission.risk,
+                    "principal": principal,
+                    "project": canonical_project,
+                }));
+            }
         }
         if let Some(session_id) = session_id.as_deref() {
             self.record_dispatch_session_result(

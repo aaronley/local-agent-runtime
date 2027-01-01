@@ -632,7 +632,7 @@ fn sync_file_request(request_id: &str) -> RunnerRequest {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
-    }
+    security_context: None,}
 }
 
 #[cfg(unix)]
@@ -668,7 +668,7 @@ fn polling_shell_request(request_id: &str, cwd: &Path, command: String) -> Runne
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
-    }
+    security_context: None,}
 }
 
 #[cfg(all(unix, feature = "runner-real-process-tests"))]

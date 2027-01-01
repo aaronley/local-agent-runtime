@@ -69,6 +69,7 @@ pub(super) async fn call(
     arguments: Value,
     auth: Option<&AuthContext>,
     window: Option<&crate::client_window::ClientWindow>,
+    permission: Option<crate::tool_runtime::permissions::PermissionDecision>,
 ) -> ToolResult {
     match name {
         "read_workbench_state" => {
@@ -117,7 +118,12 @@ pub(super) async fn call(
                 Value::String(value) => Some(value),
                 _ => return invalid(),
             };
-            runtime.update_workbench_settings(value, auth)
+            match permission {
+                Some(permission) => {
+                    runtime.update_workbench_settings_with_permission(value, auth, permission)
+                }
+                None => runtime.update_workbench_settings(value, auth),
+            }
         }
         "submit_workbench_work" => runtime.submit_workbench_work(arguments, auth, window).await,
         _ => invalid(),

@@ -253,6 +253,7 @@ fn dispatch_request_edit_routes_to_file_handler() {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     let pdir = project_registry_dir(&cfg).unwrap();
     let lsp = webcodex_runner::LspSupervisor::default();

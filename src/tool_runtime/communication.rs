@@ -108,6 +108,9 @@ pub(super) fn communication_principal(
                 })?,
             ),
             AuthKind::OpenAnonymous => ("open", "open-anonymous".to_string()),
+            AuthKind::LocalOperatorSession => {
+                ("local_operator_session", auth.canonical_principal_key())
+            }
             AuthKind::ApiToken | AuthKind::AccountCredential | AuthKind::OAuth2Token => {
                 if auth.is_oauth_project_subject() {
                     return Err(communication_principal_unavailable(

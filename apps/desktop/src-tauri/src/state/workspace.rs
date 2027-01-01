@@ -71,6 +71,54 @@ impl AppState {
 }
 
 impl AppState {
+    async fn local_approval_runtime(&self) -> DesktopResult<(StoredRuntime, bool)> {
+        let slot = self.core.lock().await;
+        let core = slot.as_ref().ok_or_else(crate::workspace::unavailable)?;
+        let runtime = core
+            .config
+            .runtime
+            .clone()
+            .ok_or_else(crate::workspace::unavailable)?;
+        let owned_local = core.config.topology.as_ref().is_some_and(|topology| {
+            topology.experience == Experience::Full
+                && topology.server == ServerTopology::Local
+                && topology.runner == RunnerTopology::Local
+        });
+        Ok((runtime, owned_local))
+    }
+
+    pub async fn local_operator_access(
+        &self,
+    ) -> DesktopResult<crate::workspace::LocalOperatorAccess> {
+        let (runtime, owned_local) = self.local_approval_runtime().await?;
+        crate::workspace::local_operator_access(&runtime, owned_local).await
+    }
+
+    pub async fn list_human_approvals(
+        &self,
+        status: Option<String>,
+    ) -> DesktopResult<serde_json::Value> {
+        let (runtime, owned_local) = self.local_approval_runtime().await?;
+        crate::workspace::list_human_approvals(&runtime, owned_local, status).await
+    }
+
+    pub async fn decide_human_approval(
+        &self,
+        approval_id: String,
+        decision: String,
+        reason: Option<String>,
+    ) -> DesktopResult<serde_json::Value> {
+        let (runtime, owned_local) = self.local_approval_runtime().await?;
+        crate::workspace::decide_human_approval(
+            &runtime,
+            owned_local,
+            approval_id,
+            decision,
+            reason,
+        )
+        .await
+    }
+
     pub async fn prepare_project_unregister(
         &self,
         project: &str,

@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use super::model::PermissionDecision;
-use super::policy::{decide_for_required_tool, EffectiveAuthorityConfig};
+use super::policy::{
+    decide_for_required_tool, EffectiveAuthorityConfig, EffectiveSecurityGateConfig,
+};
 use super::risk::{classify_tool_risk, tool_requires_permission};
 #[cfg(test)]
 use super::AuthorityMode;
@@ -27,6 +29,7 @@ use super::AuthorityMode;
 #[derive(Debug, Clone)]
 pub(crate) struct PermissionEvaluator {
     config: EffectiveAuthorityConfig,
+    security_gate: EffectiveSecurityGateConfig,
     /// Optional counter incremented on every [`Self::evaluate`] (tests).
     eval_count: Option<Arc<AtomicUsize>>,
 }
@@ -36,8 +39,23 @@ impl PermissionEvaluator {
     pub(crate) fn from_env() -> Self {
         Self {
             config: EffectiveAuthorityConfig::from_env(),
+            security_gate: EffectiveSecurityGateConfig::from_env(),
             eval_count: None,
         }
+    }
+
+    pub(crate) fn security_gate(&self) -> &EffectiveSecurityGateConfig {
+        &self.security_gate
+    }
+
+    pub(crate) fn authority_source_name(&self) -> &'static str {
+        self.config.source().as_str()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_security_gate(mut self, gate: EffectiveSecurityGateConfig) -> Self {
+        self.security_gate = gate;
+        self
     }
 
     /// Construction-time resolved authority mode for internal observability.
@@ -50,6 +68,7 @@ impl PermissionEvaluator {
     pub(crate) fn with_mode(mode: AuthorityMode) -> Self {
         Self {
             config: EffectiveAuthorityConfig::with_mode(mode),
+            security_gate: EffectiveSecurityGateConfig::standard(),
             eval_count: None,
         }
     }
@@ -59,6 +78,7 @@ impl PermissionEvaluator {
     pub(crate) fn with_config(config: EffectiveAuthorityConfig) -> Self {
         Self {
             config,
+            security_gate: EffectiveSecurityGateConfig::standard(),
             eval_count: None,
         }
     }

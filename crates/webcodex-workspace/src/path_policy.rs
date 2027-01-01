@@ -14,12 +14,7 @@ pub fn sensitive_path(path: &str) -> bool {
 /// as protected here; the overview walker applies a separate bounded noise policy.
 pub fn project_overview_protected_path(path: &str) -> bool {
     webcodex_core::sensitive_paths::is_secret_path(path)
-        || path_components(path).any(|part| {
-            is_workspace_private_component(&part)
-                || matches!(part.as_str(), ".pypirc" | ".ssh" | ".aws")
-                || part.ends_with(".p12")
-                || part.ends_with(".pfx")
-        })
+        || path_components(path).any(|part| is_workspace_private_component(&part))
 }
 
 fn is_workspace_private_component(part: &str) -> bool {
@@ -27,6 +22,9 @@ fn is_workspace_private_component(part: &str) -> bool {
         part,
         ".npmrc"
             | ".netrc"
+            | ".pypirc"
+            | ".ssh"
+            | ".aws"
             | "secret"
             | "token"
             | "credentials"
@@ -35,7 +33,8 @@ fn is_workspace_private_component(part: &str) -> bool {
             | "password"
             | "id_rsa"
             | "id_ed25519"
-    )
+    ) || part.ends_with(".p12")
+        || part.ends_with(".pfx")
 }
 
 fn is_workspace_bulk_component(part: &str) -> bool {
@@ -65,6 +64,11 @@ mod tests {
             "keys/id_ed25519",
             "certs/client.pem",
             "secrets/token.txt",
+            ".ssh/id_rsa",
+            ".aws/credentials",
+            ".pypirc",
+            "certs/client.p12",
+            "certs/client.pfx",
         ] {
             assert!(sensitive_path(path), "{path}");
         }
@@ -76,6 +80,11 @@ mod tests {
             "keys/id_ed25519",
             "certs/client.pem",
             "secrets/token.txt",
+            ".ssh/id_rsa",
+            ".aws/credentials",
+            ".pypirc",
+            "certs/client.p12",
+            "certs/client.pfx",
         ] {
             assert!(project_overview_protected_path(protected), "{protected}");
             assert!(

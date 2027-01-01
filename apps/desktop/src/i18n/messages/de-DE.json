@@ -23,6 +23,7 @@
   "nav.home": "Start",
   "nav.projects": "Projekte",
   "nav.activity": "Aktivität",
+  "nav.approvals": "Genehmigungen",
   "nav.settings": "Einstellungen",
   "locale.label": "Sprache",
   "appearance.label": "Erscheinungsbild",
@@ -513,5 +514,14 @@
   "error.tailscaleAction": "Prüfe Installation, Anmeldung, HTTPS-Zertifikate und Funnel-Richtlinie in der Tailscale-Verwaltungskonsole und prüfe dann erneut.",
   "error.stage.tailscale_preflight": "Tailscale-Funnel-Vorabprüfung",
   "error.publicIngressActiveTitle": "Eine andere öffentliche Verbindung ist bereits aktiv",
-  "error.publicIngressActiveAction": "Beende zuerst die aktuell aktive öffentliche Verbindung und starte dann diese."
+  "error.publicIngressActiveAction": "Beende zuerst die aktuell aktive öffentliche Verbindung und starte dann diese.",
+  "approvals.title": "Genehmigungen",
+  "approvals.pendingCount": "{{count}} ausstehende Genehmigungen",
+  "approvals.empty": "Keine ausstehenden Genehmigungen",
+  "approvals.error": "Genehmigungen konnten nicht geladen oder aktualisiert werden.",
+  "approvals.approve": "Genehmigen",
+  "approvals.deny": "Ablehnen",
+  "approvals.expiresIn": "Läuft ab in {{time}}",
+  "approvals.expired": "Abgelaufen",
+  "approvals.localOnly": "Genehmigungen sind nur für den lokalen WebCodex Server verfügbar."
 }

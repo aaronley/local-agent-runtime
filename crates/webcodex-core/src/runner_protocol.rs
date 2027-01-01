@@ -1258,6 +1258,24 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub instruction_runtime: bool = false;
     }
+    /// Phase 2 additive sandbox policy support. Missing on older Runners is false.
+    SandboxPolicyV1 => RUNNER_CAPABILITY_SANDBOX_POLICY_V1("sandbox_policy_v1"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub sandbox_policy_v1: bool = false;
+    }
+    /// Phase 2 additive egress policy support. Missing on older Runners is false.
+    EgressPolicyV1 => RUNNER_CAPABILITY_EGRESS_POLICY_V1("egress_policy_v1"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub egress_policy_v1: bool = false;
+    }
+    /// Phase 2 additive secret lease resolution and revocation support. Missing on older Runners is false.
+    SecretLeasesV1 => RUNNER_CAPABILITY_SECRET_LEASES_V1("secret_leases_v1"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub secret_leases_v1: bool = false;
+    }
 }
 
 /// Bounded, non-secret status for the Runner's active configuration generation.
@@ -1734,6 +1752,24 @@ pub struct RunnerPolicySummary {
     /// are never projected to the Server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_gateway_providers: Option<Vec<crate::mcp_gateway::McpGatewayProvider>>,
+    /// Active sandbox mode reported by the Runner. Missing on older Runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<crate::security_plane::SandboxMode>,
+    /// Actual sandbox enforcement level reported by the Runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_enforcement_level: Option<crate::security_plane::SandboxEnforcementLevel>,
+    /// Whether Runner policy requires an OS sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_os_sandbox: Option<bool>,
+    /// Whether an OS sandbox is active for new executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_sandbox_active: Option<bool>,
+    /// Whether this host supports an OS sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_sandbox_supported: Option<bool>,
+    /// Configured default egress mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_mode: Option<crate::egress_policy::EgressMode>,
 }
 
 impl Default for RunnerPolicySummary {
@@ -1746,6 +1782,12 @@ impl Default for RunnerPolicySummary {
             shell_profiles: None,
             tool_providers: None,
             mcp_gateway_providers: None,
+            sandbox_mode: None,
+            sandbox_enforcement_level: None,
+            require_os_sandbox: None,
+            os_sandbox_active: None,
+            os_sandbox_supported: None,
+            egress_mode: None,
         }
     }
 }
@@ -2502,6 +2544,37 @@ pub struct RunnerRequest {
     /// to the Runner and is never accepted through this transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding_agent: Option<crate::coding_agent::CodingAgentRequest>,
+    /// Additive Phase 2 execution security context. Older Runners ignore it
+    /// and newer Readers default it to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_context: Option<ExecutionSecurityContext>,
+}
+
+/// Additive security context attached to one Runner request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionSecurityContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_override: Option<crate::security_plane::SandboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_policy: Option<crate::egress_policy::EgressPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_lease: Option<crate::security_plane::OpaqueSecretLeaseRef>,
+}
+
+/// Server -> Runner request to revoke one opaque secret lease immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeSecretLeaseRequest {
+    pub lease_id: String,
+    pub target_kind: crate::security_plane::SecretLeaseTargetKind,
+    pub target_id: String,
+}
+
+/// Runner -> Server acknowledgement for a revoked secret lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeSecretLeaseAck {
+    pub lease_id: String,
+    pub retired_sessions: u32,
+    pub status: crate::security_plane::SecretLeaseStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2514,6 +2587,10 @@ pub struct RunnerPollResponse {
     /// Current inventory status/acknowledgement. Missing on old Servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_inventory: Option<ShellProjectInventoryStatus>,
+    /// Revocations not yet delivered to this polling Runner. Missing on old
+    /// Servers and empty when nothing is pending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_secret_lease_revocations: Vec<RevokeSecretLeaseRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2864,6 +2941,7 @@ mod envelope_tests {
             plugin_gateway: None,
             coding_agent: None,
             persistent_shell: None,
+            security_context: None,
         }
     }
 
@@ -2932,6 +3010,7 @@ mod envelope_tests {
             plugin_gateway: None,
             coding_agent: None,
             persistent_shell: None,
+            security_context: None,
         }
     }
 
@@ -3135,6 +3214,9 @@ mod envelope_tests {
                 managed_ssh_resources: false,
                 runner_config_control: false,
                 instruction_runtime: false,
+                sandbox_policy_v1: false,
+                egress_policy_v1: false,
+                secret_leases_v1: false,
             },
             policy: None,
             job_concurrency_limit: Some(4),
@@ -3672,6 +3754,7 @@ mod envelope_tests {
             plugin_gateway: None,
             coding_agent: None,
             persistent_shell: None,
+            security_context: None,
         };
         let env = RunnerEnvelope::Request { request };
         let json = env.to_json().unwrap();
@@ -3704,6 +3787,7 @@ mod envelope_tests {
                 request: Some(request.clone()),
                 error: None,
                 project_inventory: None,
+                pending_secret_lease_revocations: Vec::new(),
             })
             .unwrap(),
         )
@@ -3750,6 +3834,7 @@ mod envelope_tests {
                 request: Some(request.clone()),
                 error: None,
                 project_inventory: None,
+                pending_secret_lease_revocations: Vec::new(),
             })
             .unwrap(),
         )
@@ -3799,6 +3884,7 @@ mod envelope_tests {
                 request: Some(request.clone()),
                 error: None,
                 project_inventory: None,
+                pending_secret_lease_revocations: Vec::new(),
             })
             .unwrap(),
         )
@@ -3849,6 +3935,7 @@ mod envelope_tests {
                 request: Some(request.clone()),
                 error: None,
                 project_inventory: None,
+                pending_secret_lease_revocations: Vec::new(),
             })
             .unwrap(),
         )

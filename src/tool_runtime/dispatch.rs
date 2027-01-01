@@ -45,6 +45,7 @@ pub(crate) struct DispatchContext<'a> {
     pub(crate) capabilities: ToolProtocolCapabilities,
     pub(crate) discovery_tools: Option<std::collections::BTreeSet<String>>,
     pub(crate) return_timing: ToolReturnTimingPolicy,
+    pub(crate) approval_id: Option<String>,
 }
 
 impl<'a> DispatchContext<'a> {
@@ -56,6 +57,7 @@ impl<'a> DispatchContext<'a> {
             capabilities: Default::default(),
             discovery_tools: None,
             return_timing: ToolReturnTimingPolicy::unconstrained(),
+            approval_id: None,
         }
     }
 

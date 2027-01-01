@@ -491,6 +491,22 @@ impl ToolRuntime {
                 prepared.timeout_secs,
             );
         }
+        if let Err(code) = self.data_egress.enforce_outbound_text(
+            self.security_db.as_ref(),
+            Some(&prepared.runtime_project_id),
+            "start_coding_agent",
+            "api",
+            &prepared.provider_id,
+            &mut prepared.instruction,
+        ) {
+            return coding_agent_error(
+                code,
+                "ACP prompt instructions were blocked by project data egress policy",
+                "not_started",
+                RecoveryKind::UserAction,
+                Some(&prepared.run_id),
+            );
+        }
         let run_id = prepared.run_id.clone();
         match self
             .dispatch_prepared_coding_agent_start(prepared, recording_session_id, auth)

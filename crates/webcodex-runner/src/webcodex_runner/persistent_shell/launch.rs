@@ -34,14 +34,17 @@ pub(super) fn build_launch(
 ) -> Result<ShellLaunch, (&'static str, String)> {
     let cwd = resolve_cwd(project, operation.cwd.as_deref())?;
     cwd_allowed(policy, &cwd).map_err(|message| ("persistent_shell_cwd_denied", message))?;
-    build_launch_at_cwd(
+    let mut launch = build_launch_at_cwd(
         shell,
         client_id,
         operation,
         project,
         cwd,
         policy.max_output_bytes,
-    )
+    )?;
+    launch.spawn_options =
+        Some(policy.spawn_options(Some(launch.initial_cwd.as_path()), Vec::new()));
+    Ok(launch)
 }
 
 pub(super) fn build_launch_at_cwd(
@@ -152,6 +155,7 @@ pub(super) fn build_launch_at_cwd(
         env,
         initialization,
         max_output_bytes,
+        spawn_options: None,
     })
 }
 

@@ -23,6 +23,7 @@
   "nav.home": "홈",
   "nav.projects": "프로젝트",
   "nav.activity": "활동",
+  "nav.approvals": "승인",
   "nav.settings": "설정",
   "locale.label": "언어",
   "appearance.label": "모양",
@@ -513,5 +514,14 @@
   "error.tailscaleAction": "Tailscale 관리 콘솔에서 설치, 로그인, HTTPS 인증서, Funnel 정책을 확인한 뒤 다시 확인하세요.",
   "error.stage.tailscale_preflight": "Tailscale Funnel 사전 점검",
   "error.publicIngressActiveTitle": "다른 공개 연결이 이미 실행 중입니다",
-  "error.publicIngressActiveAction": "현재 실행 중인 공개 연결을 먼저 중지한 다음 이 연결을 시작하세요."
+  "error.publicIngressActiveAction": "현재 실행 중인 공개 연결을 먼저 중지한 다음 이 연결을 시작하세요.",
+  "approvals.title": "승인",
+  "approvals.pendingCount": "{{count}}개의 승인 대기",
+  "approvals.empty": "승인 대기 요청이 없습니다",
+  "approvals.error": "승인 요청을 불러오거나 업데이트하지 못했습니다.",
+  "approvals.approve": "승인",
+  "approvals.deny": "거부",
+  "approvals.expiresIn": "{{time}} 후 만료",
+  "approvals.expired": "만료됨",
+  "approvals.localOnly": "승인은 로컬 WebCodex Server에서만 사용할 수 있습니다."
 }

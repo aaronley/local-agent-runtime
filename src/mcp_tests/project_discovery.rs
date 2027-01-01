@@ -27,6 +27,7 @@ async fn call(
         surface,
         None,
         runtime.runtime_info.mcp_text_json_compat_enabled,
+        None,
     )
     .await
     {

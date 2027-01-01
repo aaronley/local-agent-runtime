@@ -2074,6 +2074,7 @@ fn mcp_auth_kind_classification(auth: Option<&AuthContext>) -> &'static str {
         Some(crate::auth::AuthKind::SharedKey) => "shared_key",
         Some(crate::auth::AuthKind::ProjectCredential) => "project_credential",
         Some(crate::auth::AuthKind::OpenAnonymous) => "open_anonymous",
+        Some(crate::auth::AuthKind::LocalOperatorSession) => "local_operator_session",
     }
 }
 

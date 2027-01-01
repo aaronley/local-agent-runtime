@@ -12,14 +12,6 @@ pub(super) fn resolve_dialect(program: &str, explicit: Option<ShellDialect>) -> 
         .unwrap_or_else(platform_default_dialect)
 }
 
-pub(super) const SENSITIVE_ENV_KEYS: [&str; 5] = [
-    "WEBCODEX_TOKEN",
-    "WEBCODEX_PAT",
-    "WEBCODEX_AGENT_TOKEN",
-    "WEBCODEX_USER_TOKEN",
-    "AUTHORIZATION",
-];
-
 /// Compare environment variable names with the host platform's semantics.
 /// Windows names are case-insensitive; Unix names remain case-sensitive.
 pub(crate) fn env_keys_equal(left: &str, right: &str) -> bool {
@@ -34,23 +26,52 @@ pub(crate) fn env_keys_equal(left: &str, right: &str) -> bool {
 /// environment names are case-insensitive, so mixed-case spellings such as
 /// `WebCodex_Token` and `WebCodex_Pat` must be filtered too; Unix stays case-sensitive.
 pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
-    SENSITIVE_ENV_KEYS
-        .iter()
-        .any(|sensitive| env_keys_equal(sensitive, key))
+    webcodex_core::security_plane::is_webcodex_sensitive_env_key(key)
+}
+
+/// Ambient cloud/AI/VCS credentials that must never be inherited by child
+/// processes unless an explicit `shell.inherit_env_allowlist` entry names
+/// them. WebCodex internal secrets and `DESKTOP_MCP_ENV_*` are never
+/// allowlistable. Uses the single canonical taxonomy from `webcodex-core`.
+pub(crate) fn is_ambient_secret_env_key(key: &str) -> bool {
+    webcodex_core::security_plane::is_ambient_secret_env_key(key)
+}
+
+pub(crate) fn is_desktop_mcp_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("DESKTOP_MCP_ENV_")
+        || upper.starts_with(webcodex_runner_config::DESKTOP_MCP_ENV_PREFIX)
+}
+
+pub(crate) fn is_never_allowlistable_env_key(key: &str) -> bool {
+    is_sensitive_env_key(key) || is_desktop_mcp_env_key(key)
+}
+
+pub(crate) fn key_in_allowlist(key: &str, allowlist: &[String]) -> bool {
+    allowlist.iter().any(|allowed| env_keys_equal(allowed, key))
 }
 
 pub(super) fn should_inherit_env_key(key: &str) -> bool {
+    should_inherit_env_key_with_allowlist(key, &[])
+}
+
+pub(super) fn should_inherit_env_key_with_allowlist(key: &str, allowlist: &[String]) -> bool {
     // Windows command processors may add drive-current-directory pseudo
     // entries such as `=E:=E:\\git\\webcodex` to the native environment
     // block. They are not ordinary environment variables and cannot be
     // reconstructed through `Command::env`; detached execution carries its
     // working directory explicitly, so dropping them preserves the intended
     // child environment without weakening launch-envelope validation.
-    !is_sensitive_env_key(key)
-        && !key
-            .to_ascii_uppercase()
-            .starts_with(webcodex_runner_config::DESKTOP_MCP_ENV_PREFIX)
-        && !(cfg!(windows) && key.starts_with('='))
+    if cfg!(windows) && key.starts_with('=') {
+        return false;
+    }
+    if is_never_allowlistable_env_key(key) {
+        return false;
+    }
+    if is_ambient_secret_env_key(key) && !key_in_allowlist(key, allowlist) {
+        return false;
+    }
+    true
 }
 
 /// Case-insensitive lookup on Windows (where environment names are
@@ -78,13 +99,17 @@ pub(super) fn env_insert(env: &mut HashMap<String, String>, key: &str, value: St
 
 /// Remove every sensitive environment key from `env`, case-insensitively on
 /// Windows (a profile could configure `webcodetoken = ...`).
-pub(super) fn remove_sensitive_env(env: &mut HashMap<String, String>) {
-    let sensitive: Vec<String> = env
+pub(crate) fn remove_sensitive_env(env: &mut HashMap<String, String>) {
+    remove_blocked_env(env, &[]);
+}
+
+pub(super) fn remove_blocked_env(env: &mut HashMap<String, String>, allowlist: &[String]) {
+    let blocked: Vec<String> = env
         .keys()
-        .filter(|key| is_sensitive_env_key(key))
+        .filter(|key| !should_inherit_env_key_with_allowlist(key, allowlist))
         .cloned()
         .collect();
-    for key in sensitive {
+    for key in blocked {
         env.remove(&key);
     }
 }
@@ -99,10 +124,16 @@ pub(super) fn apply_shell_environment(
         return Ok(());
     }
     // Rust's Windows env handling is case-insensitive (like the OS itself), so
-    // removing the canonical spellings also removes mixed-case variants such
-    // as `WebCodex_Token`.
-    for key in SENSITIVE_ENV_KEYS {
-        cmd.env_remove(key);
+    // enumerating host keys removes mixed-case variants such as `WebCodex_Token`
+    // as well as ambient secret names (and DESKTOP_MCP_ENV_*) unless explicitly
+    // allowlisted.
+    for (key, _) in std::env::vars_os() {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
+        if !should_inherit_env_key_with_allowlist(key, &shell.inherit_env_allowlist) {
+            cmd.env_remove(key);
+        }
     }
     if !shell.path_prepend.is_empty() {
         let mut paths = shell.path_prepend.clone();
@@ -114,7 +145,7 @@ pub(super) fn apply_shell_environment(
         cmd.env("PATH", joined);
     }
     for (key, value) in &shell.env {
-        if !is_sensitive_env_key(key) {
+        if should_inherit_env_key_with_allowlist(key, &shell.inherit_env_allowlist) {
             cmd.env(key, value);
         }
     }
@@ -246,8 +277,11 @@ fn native_powershell_pathext(value: Option<&OsStr>) -> Result<Option<&'static st
 pub(super) fn apply_env_snapshot(cmd: &mut Command, env_snapshot: &HashMap<String, String>) {
     cmd.env_clear();
     for (key, value) in env_snapshot {
-        cmd.env(key, value);
+        if should_inherit_env_key(key) {
+            cmd.env(key, value);
+        }
     }
+    webcodex_process::mark_command_environment_isolated(cmd);
 }
 
 /// On Windows, resolve a bare shell program name through the platform rules
@@ -283,7 +317,7 @@ pub(crate) fn base_shell_env(
         ShellEnvironmentMode::Inherit => std::env::vars_os()
             .filter_map(|(key, value)| {
                 let key = key.into_string().ok()?;
-                if !should_inherit_env_key(&key) {
+                if !should_inherit_env_key_with_allowlist(&key, &shell.inherit_env_allowlist) {
                     return None;
                 }
                 let value = value.into_string().ok()?;
@@ -316,14 +350,18 @@ pub(crate) fn base_shell_env(
         env_insert(&mut env, "PATH", joined.to_string_lossy().to_string());
     }
     for (key, value) in &shell.env {
-        env_insert(&mut env, key, value.clone());
+        if should_inherit_env_key_with_allowlist(key, &shell.inherit_env_allowlist) {
+            env_insert(&mut env, key, value.clone());
+        }
     }
     for (key, value) in &profile.env {
-        env_insert(&mut env, key, value.clone());
+        if should_inherit_env_key_with_allowlist(key, &shell.inherit_env_allowlist) {
+            env_insert(&mut env, key, value.clone());
+        }
     }
     // A profile could configure a sensitive name in any case; Windows filters
     // case-insensitively.
-    remove_sensitive_env(&mut env);
+    remove_blocked_env(&mut env, &shell.inherit_env_allowlist);
     Ok(env)
 }
 

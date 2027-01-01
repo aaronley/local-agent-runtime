@@ -108,6 +108,7 @@ impl CodingAgentManager {
         }
         let mut command = Command::new(&provider.config.executable);
         command.args(&provider.config.args).env_clear();
+        webcodex_process::mark_command_environment_isolated(&mut command);
         for (key, value) in environment {
             command.env(key, value);
         }
@@ -116,7 +117,9 @@ impl CodingAgentManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = match ManagedChild::spawn_background(&mut command) {
+        let mut child = match crate::webcodex_runner::config::spawn_background_with_default_policy(
+            &mut command,
+        ) {
             Ok(child) => child,
             Err(error) => {
                 let failure = AcpFailure::SpawnIo(error.kind()).diagnose(

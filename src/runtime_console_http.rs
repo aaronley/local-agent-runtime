@@ -2447,10 +2447,11 @@ async fn browser_status(req: &mut Request, depot: &mut Depot) -> ConsoleResult<i
             None,
             Some(&auth),
             SessionTransport::Api,
+            None,
         )
         .await
     {
-        Ok(result) if result.success => match browser_status_counts(&result.output) {
+        Ok((result, _)) if result.success => match browser_status_counts(&result.output) {
             Some((count, owned_count, attached_count)) => Ok(Json(serde_json::json!({
                 "client_id": input.client_id,
                 "state": "fresh",

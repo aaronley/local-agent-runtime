@@ -12,6 +12,7 @@
   "nav.home": "首頁",
   "nav.projects": "專案",
   "nav.activity": "活動",
+  "nav.approvals": "審批",
   "nav.settings": "設定",
   "locale.label": "介面語言",
   "appearance.label": "外觀",
@@ -513,5 +514,14 @@
   "error.tailscaleAction": "請在 Tailscale 管理控制台檢查安裝、登入狀態、HTTPS 憑證與 Funnel 原則，然後重新檢查。",
   "error.stage.tailscale_preflight": "Tailscale Funnel 預檢",
   "error.publicIngressActiveTitle": "已有另一個公網連線正在執行",
-  "error.publicIngressActiveAction": "請先停止目前正在執行的公網連線，再啟動此連線。"
+  "error.publicIngressActiveAction": "請先停止目前正在執行的公網連線，再啟動此連線。",
+  "approvals.title": "審批",
+  "approvals.pendingCount": "{{count}} 個待審批請求",
+  "approvals.empty": "沒有待審批請求",
+  "approvals.error": "無法載入或更新審批請求。",
+  "approvals.approve": "批准",
+  "approvals.deny": "拒絕",
+  "approvals.expiresIn": "將在 {{time}} 後過期",
+  "approvals.expired": "已過期",
+  "approvals.localOnly": "審批僅適用於本機 WebCodex Server。"
 }

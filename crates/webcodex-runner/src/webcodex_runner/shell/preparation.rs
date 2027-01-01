@@ -95,9 +95,10 @@ pub(super) fn run_prepare_command(
     }
     // ManagedChild owns the whole profile-prepare process tree: a private
     // process group on Unix, a kill-on-close Job Object on Windows.
-    let mut child =
-        ManagedChild::spawn_background(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))
-            .map_err(|e| format!("failed to spawn profile prepare command: {}", e))?;
+    let mut child = crate::webcodex_runner::config::spawn_background_with_default_policy(
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()),
+    )
+    .map_err(|e| format!("failed to spawn profile prepare command: {}", e))?;
     let stdout = match child.child_mut().stdout.take() {
         Some(stdout) => stdout,
         None => {

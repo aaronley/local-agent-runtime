@@ -622,6 +622,144 @@ pub struct BrowserShutdownReport {
     pub failures: usize,
 }
 
+/// Validate a navigation/observed page URL against an egress policy.
+///
+/// Internal `about:blank` pages are always permitted. All other URLs must be
+/// `http`/`https` (preserving `validate_navigation_url`'s scheme check) and
+/// pass host/port, metadata/private-IP, and hostname allowlist evaluation.
+pub fn validate_egress_url(
+    policy: &webcodex_core::egress_policy::EgressPolicy,
+    value: &str,
+) -> BrowserResult<Url> {
+    if value.is_empty() || value == "about:blank" {
+        return Url::parse("about:blank").map_err(|_| {
+            BrowserError::not_started("invalid_url", "internal about:blank URL is invalid")
+        });
+    }
+    let url = validate_navigation_url(value)?;
+    let Some(host) = url.host_str() else {
+        return Err(BrowserError::not_started(
+            "egress_denied",
+            "Browser egress blocked: URL has no host",
+        ));
+    };
+    let port = url.port_or_known_default().ok_or_else(|| {
+        BrowserError::not_started("egress_denied", "Browser egress blocked: invalid port")
+    })?;
+    webcodex_core::egress_policy::evaluate_egress_host_port(policy, Some(url.scheme()), host, port)
+        .map_err(|reason| {
+            BrowserError::not_started(
+                "egress_denied",
+                format!("Browser egress blocked: {reason:?}"),
+            )
+        })?;
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+    {
+        webcodex_core::egress_policy::evaluate_resolved_ips(policy, &[ip]).map_err(|reason| {
+            BrowserError::not_started(
+                "egress_denied",
+                format!("Browser egress blocked: {reason:?}"),
+            )
+        })?;
+    }
+    Ok(url)
+}
+
+/// Resolver hook used by [`resolve_and_validate_egress_url_with`].
+pub type EgressResolver<'a> =
+    &'a (dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::IpAddr>> + Sync);
+
+/// Resolve a navigation URL's hostname (bounded by a short timeout) and
+/// validate EVERY returned IP against the egress policy, then validate the URL
+/// itself. Literal IP hosts are validated without resolution. `about:blank` is
+/// permitted.
+pub fn resolve_and_validate_egress_url(
+    policy: &webcodex_core::egress_policy::EgressPolicy,
+    value: &str,
+) -> BrowserResult<Url> {
+    let resolver = |host: &str, port: u16| -> std::io::Result<Vec<std::net::IpAddr>> {
+        resolve_dns_bounded(host, port)
+    };
+    resolve_and_validate_egress_url_with(policy, value, &resolver)
+}
+
+/// Bounded DNS lookup: at most 64 deduplicated addresses, hard 3s timeout.
+fn resolve_dns_bounded(host: &str, port: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<std::net::IpAddr>>>(1);
+    let host = host.to_string();
+    std::thread::Builder::new()
+        .name("webcodex-browser-egress-dns".to_string())
+        .spawn(move || {
+            let result = (host.as_str(), port).to_socket_addrs().map(|addresses| {
+                let mut ips = Vec::new();
+                for address in addresses {
+                    let ip = address.ip();
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                    if ips.len() >= 64 {
+                        break;
+                    }
+                }
+                ips
+            });
+            let _ = tx.send(result);
+        })?;
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "DNS resolution timed out",
+        )),
+    }
+}
+
+/// Testable variant of [`resolve_and_validate_egress_url`] with an injected
+/// resolver. DNS resolution runs on a helper thread with a bounded wait so a
+/// hostile resolver cannot hang Browser navigation indefinitely.
+pub fn resolve_and_validate_egress_url_with(
+    policy: &webcodex_core::egress_policy::EgressPolicy,
+    value: &str,
+    resolver: EgressResolver<'_>,
+) -> BrowserResult<Url> {
+    let url = validate_egress_url(policy, value)?;
+    if url.as_str() == "about:blank" {
+        return Ok(url);
+    }
+    let Some(host) = url.host_str() else {
+        return Err(BrowserError::not_started(
+            "egress_denied",
+            "Browser egress blocked: URL has no host",
+        ));
+    };
+    if host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return Ok(url);
+    }
+    let port = url.port_or_known_default().ok_or_else(|| {
+        BrowserError::not_started("egress_denied", "Browser egress blocked: invalid port")
+    })?;
+    let ips = resolver(&host, port).map_err(|error| {
+        BrowserError::not_started(
+            "egress_denied",
+            format!("Browser egress blocked: DNS resolution failed: {error}"),
+        )
+    })?;
+    webcodex_core::egress_policy::evaluate_resolved_ips(policy, &ips).map_err(|reason| {
+        BrowserError::not_started(
+            "egress_denied",
+            format!("Browser egress blocked: {reason:?}"),
+        )
+    })?;
+    Ok(url)
+}
+
 pub fn validate_navigation_url(value: &str) -> BrowserResult<Url> {
     if value.len() > MAX_URL_BYTES {
         return Err(BrowserError::not_started(
@@ -801,5 +939,122 @@ mod tests {
         }
         assert!(validate_navigation_url("https://example.test/a?q=1").is_ok());
         assert!(validate_navigation_url("http://127.0.0.1:8000/").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod egress_policy_tests {
+    use super::*;
+    use webcodex_core::egress_policy::{EgressHostRule, EgressMode, EgressPolicy};
+
+    fn allowlist(hosts: Vec<EgressHostRule>) -> EgressPolicy {
+        EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_hosts: hosts,
+            allow_loopback: false,
+            allow_private_ips: false,
+            enforce_https_only: true,
+            require_kernel_egress_enforcement: false,
+        }
+    }
+
+    #[test]
+    fn browser_egress_blocks_cloud_metadata_even_when_unrestricted() {
+        let policy = EgressPolicy {
+            mode: EgressMode::Unrestricted,
+            ..EgressPolicy::default()
+        };
+        let error = validate_egress_url(&policy, "https://169.254.169.254/latest/meta-data/")
+            .expect_err("metadata IP must be blocked");
+        assert_eq!(error.kind, "egress_denied");
+        assert!(error.message.contains("CloudMetadata"), "{}", error.message);
+    }
+
+    #[test]
+    fn browser_egress_blocks_unlisted_host_in_allowlist_mode() {
+        let policy = allowlist(vec![EgressHostRule::new("example.test", Vec::new())]);
+        let error = validate_egress_url(&policy, "https://evil.test/path")
+            .expect_err("unlisted host must be blocked");
+        assert_eq!(error.kind, "egress_denied");
+        assert!(
+            error.message.contains("HostNotAllowed"),
+            "{}",
+            error.message
+        );
+        assert!(validate_egress_url(&policy, "https://example.test/path").is_ok());
+    }
+
+    #[test]
+    fn browser_egress_allows_internal_about_blank() {
+        let policy = EgressPolicy::default();
+        assert!(validate_egress_url(&policy, "about:blank").is_ok());
+    }
+
+    #[test]
+    fn browser_egress_loopback_dev_preview_requires_allow_loopback() {
+        let mut policy = allowlist(vec![EgressHostRule::new("127.0.0.1", vec![8000])]);
+        policy.allow_loopback = true;
+        policy.enforce_https_only = false;
+        assert!(validate_egress_url(&policy, "http://127.0.0.1:8000/preview").is_ok());
+        policy.allow_loopback = false;
+        let error = validate_egress_url(&policy, "http://127.0.0.1:8000/preview")
+            .expect_err("loopback without allow_loopback must be blocked");
+        assert_eq!(error.kind, "egress_denied");
+        assert!(
+            error.message.contains("LoopbackNotAllowed"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn browser_domain_resolving_to_metadata_or_loopback_is_rejected() {
+        use std::net::IpAddr;
+        let policy = allowlist(vec![EgressHostRule::new("rebind.example", Vec::new())]);
+
+        let metadata: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
+        let metadata_resolver = |_host: &str, _port: u16| Ok(metadata.clone());
+        let error = resolve_and_validate_egress_url_with(
+            &policy,
+            "https://rebind.example/data",
+            &metadata_resolver,
+        )
+        .expect_err("metadata-resolving domain must be rejected");
+        assert_eq!(error.kind, "egress_denied");
+        assert!(error.message.contains("CloudMetadata"), "{}", error.message);
+
+        let loopback: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+        let loopback_resolver = |_host: &str, _port: u16| Ok(loopback.clone());
+        let error = resolve_and_validate_egress_url_with(
+            &policy,
+            "https://rebind.example/data",
+            &loopback_resolver,
+        )
+        .expect_err("loopback-resolving domain must be rejected");
+        assert_eq!(error.kind, "egress_denied");
+        assert!(
+            error.message.contains("LoopbackNotAllowed"),
+            "{}",
+            error.message
+        );
+
+        // Mixed public+loopback answer must fail closed (ALL IPs checked).
+        let mixed: Vec<IpAddr> = vec!["1.1.1.1".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+        let mixed_resolver = |_host: &str, _port: u16| Ok(mixed.clone());
+        assert!(resolve_and_validate_egress_url_with(
+            &policy,
+            "https://rebind.example/data",
+            &mixed_resolver
+        )
+        .is_err());
+
+        let public: Vec<IpAddr> = vec!["1.1.1.1".parse().unwrap()];
+        let public_resolver = |_host: &str, _port: u16| Ok(public.clone());
+        assert!(resolve_and_validate_egress_url_with(
+            &policy,
+            "https://rebind.example/data",
+            &public_resolver
+        )
+        .is_ok());
     }
 }

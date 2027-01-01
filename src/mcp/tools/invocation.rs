@@ -36,7 +36,34 @@ pub(super) fn mcp_control_sidecar_input_schema(tool: &str) -> Value {
 #[derive(Debug, Default)]
 pub(in crate::mcp) struct McpInvocationEnvelope {
     pub(in crate::mcp) recording_session_selector: Option<String>,
+    pub(in crate::mcp) approval_id: Option<String>,
     pub(in crate::mcp) metadata: ToolInvocationMetadata,
+}
+
+/// Consequential tools admitted for `_wc.approval_id` retry (full MCP only).
+pub(super) fn approval_retry_admitted(tool: &str) -> bool {
+    if matches!(
+        tool,
+        "read_file"
+            | "search_mentions"
+            | "read_changed_file_diff"
+            | "get_work_result_state"
+            | "read_app_artifact_chunk"
+            | "observe_browser"
+            | "observe_computer"
+    ) || mcp_invocation_envelope_supported_fields(tool).is_empty()
+    {
+        return false;
+    }
+    crate::tool_runtime::tool_definition::runtime_tool_requires_permission(tool)
+        || matches!(
+            tool,
+            "plugin_tool"
+                | "mcp_tool"
+                | "manage_ssh_resource"
+                | "control_browser"
+                | "control_computer"
+        )
 }
 
 pub(super) fn mcp_invocation_envelope_supported_fields(tool: &str) -> Vec<&'static str> {
@@ -89,6 +116,8 @@ pub(super) fn mcp_invocation_fields_for_surface(tool: &str, full: bool) -> Vec<&
         // CLI and older MCP retain only communication acknowledgements/replies.
         // Neither field selects a Workflow Session or dispatches control work.
         fields.retain(|field| matches!(*field, "ack" | "reply"));
+    } else if approval_retry_admitted(tool) {
+        fields.push("approval_id");
     }
     fields
 }
@@ -120,6 +149,11 @@ pub(super) fn validate_mcp_invocation_envelope_for_target(
 ) -> Result<(), String> {
     let allowed = mcp_invocation_envelope_supported_fields(tool);
     let metadata = &envelope.metadata;
+    if envelope.approval_id.is_some() && !approval_retry_admitted(tool) {
+        return Err(format!(
+            "invalid_approval_id_surface: approval_id is not admitted for read-only or non-consequential tool '{tool}'"
+        ));
+    }
     for (field, present) in [
         ("compact_execution", metadata.compact_execution),
         ("record", envelope.recording_session_selector.is_some()),
@@ -172,6 +206,26 @@ pub(in crate::mcp) fn parse_mcp_invocation_envelope(
     let Value::Object(mut envelope) = value else {
         return Err("field '_wc' must be a closed invocation metadata object".to_string());
     };
+    if envelope.contains_key("approval_id")
+        && (!full_invocation || !approval_retry_admitted(tool_name))
+    {
+        return Err(format!(
+            "invalid_approval_id_surface: approval_id is only admitted for consequential tools on the full MCP surface (tool '{tool_name}')"
+        ));
+    }
+    let approval_id = match envelope.remove("approval_id") {
+        None => None,
+        Some(Value::String(value))
+            if webcodex_core::security_plane::is_valid_approval_id(value.trim()) =>
+        {
+            Some(value.trim().to_string())
+        }
+        Some(_) => {
+            return Err(
+                "invalid_approval_id: approval_id must be a valid wc_appr_* identifier".to_string(),
+            )
+        }
+    };
     let allowed = mcp_invocation_fields_for_surface(tool_name, full_invocation);
     if let Some(key) = envelope.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(unsupported_invocation_field(key, tool_name, &allowed));
@@ -203,6 +257,7 @@ pub(in crate::mcp) fn parse_mcp_invocation_envelope(
     };
     let parsed = McpInvocationEnvelope {
         recording_session_selector: parse_record(envelope.remove("record"))?,
+        approval_id,
         metadata: ToolInvocationMetadata {
             compact_execution,
             discovery_tools: None,

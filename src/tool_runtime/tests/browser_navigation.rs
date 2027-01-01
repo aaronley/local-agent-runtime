@@ -49,6 +49,7 @@ async fn control_browser_navigation_failure_preserves_completed_execution_and_ob
                     record_oauth_scope_denials: true,
                     host_file_import_trust: HostFileImportTrust::Untrusted,
                 },
+                None,
             )
             .await
             .unwrap()
@@ -155,6 +156,7 @@ async fn control_browser_effect_reports_state_changed_only_when_execution_comple
                         record_oauth_scope_denials: true,
                         host_file_import_trust: HostFileImportTrust::Untrusted,
                     },
+                    None,
                 )
                 .await
                 .unwrap()

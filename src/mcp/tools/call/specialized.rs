@@ -13,7 +13,10 @@ pub(super) async fn local_mcp(
     let id = context.id.clone();
     let lifecycle = &mut diagnostics.lifecycle;
     let ParsedCall {
-        params, invocation, ..
+        params,
+        invocation,
+        approval_id,
+        ..
     } = call;
     let ack_session_message_ids = invocation.metadata.ack_session_message_ids;
     if require_mcp_scope(auth, crate::auth::SCOPE_MCP_LOCAL).is_some() {
@@ -27,16 +30,74 @@ pub(super) async fn local_mcp(
     if let Some(lc) = lifecycle.as_deref() {
         lc.capture_payload("effective_arguments", &params.arguments);
     }
-    let mut result = crate::mcp_gateway::call(runtime, params.arguments, auth).await;
+    let resolved_project = match context.default_project {
+        Some(project) => match runtime.resolve_project_input_for_auth(project, auth).await {
+            Ok(resolved) => Some(resolved),
+            Err(error) => {
+                let mut result = error.into_tool_result();
+                enforce_mcp_tool_result_egress(
+                    runtime,
+                    None,
+                    crate::mcp_gateway::MCP_TOOL_NAME,
+                    "mcp",
+                    &mut result,
+                );
+                let result = mcp_runtime_tool_result_fallback(
+                    result,
+                    context.text_json_compat,
+                    McpToolResultPresentation::Standard,
+                );
+                if let Some(lc) = lifecycle.as_deref() {
+                    lc.dispatch_finished(true, Some(false), "tool_error");
+                }
+                return McpOutcome::Ok(rpc_result(
+                    id,
+                    if stateless_2026 {
+                        mcp_stateless_result(result, false)
+                    } else {
+                        result
+                    },
+                ));
+            }
+        },
+        None => None,
+    };
+    let canonical_project = resolved_project
+        .as_ref()
+        .map(|resolved| resolved.resolved_id.clone());
+    let runner_client_id = resolved_project
+        .as_ref()
+        .map(|resolved| resolved.config.client_id.clone());
+    let authority_event_out = diagnostics
+        .correlation_out
+        .as_deref_mut()
+        .map(|correlation| &mut correlation.authority_event);
+    let mut result = crate::mcp_gateway::call(
+        runtime,
+        params.arguments,
+        auth,
+        approval_id.as_deref(),
+        canonical_project.as_deref(),
+        runner_client_id.as_deref(),
+        authority_event_out,
+    )
+    .await;
     if context.surface != crate::mcp::request_policy::McpSurface::Cli {
         runtime.add_peer_collaboration_to_mcp_call_result(
             &mut result,
             auth,
             window,
-            None,
+            canonical_project.as_deref(),
             &ack_session_message_ids,
         );
     }
+    enforce_mcp_value_egress(
+        runtime,
+        canonical_project.as_deref(),
+        crate::mcp_gateway::MCP_TOOL_NAME,
+        "mcp",
+        &mut result,
+    );
     let ok = result.get("isError").and_then(Value::as_bool) != Some(true);
     if let Some(lc) = lifecycle.as_deref() {
         lc.dispatch_finished(true, Some(ok), if ok { "success" } else { "tool_error" });
@@ -67,6 +128,7 @@ pub(super) async fn plugin(
         params,
         result_presentation,
         invocation,
+        approval_id,
         ..
     } = call;
     let ack_session_message_ids = invocation.metadata.ack_session_message_ids;
@@ -107,6 +169,7 @@ pub(super) async fn plugin(
         recording_session_id.as_deref(),
         auth,
         crate::tool_runtime::sessions::SessionTransport::Mcp,
+        approval_id.as_deref(),
     )
     .await
     {
@@ -122,12 +185,21 @@ pub(super) async fn plugin(
                 description,
             );
         }
-        Err(SpecializedGovernanceDenial::Tool(result)) => {
+        Err(SpecializedGovernanceDenial::Tool {
+            mut result,
+            canonical_project,
+        }) => {
             if let Some(lc) = lifecycle.as_deref() {
                 lc.dispatch_failed("specialized_governance_denied");
                 lc.dispatch_finished(true, Some(false), "tool_error");
             }
-            let mut result = result;
+            enforce_mcp_tool_result_egress(
+                runtime,
+                canonical_project.as_deref(),
+                crate::plugin_gateway::PLUGIN_TOOL_NAME,
+                "mcp",
+                &mut result,
+            );
             let project = recording_session_id
                 .as_deref()
                 .and_then(|session_id| runtime.sessions.session_project(session_id).flatten());
@@ -157,18 +229,20 @@ pub(super) async fn plugin(
         }
     };
     let ok = invocation.success();
-    if let (Some(slot), Some(session_id)) = (
-        correlation_out.as_deref_mut(),
-        recording_session_id.as_deref(),
-    ) {
+    if let Some(slot) = correlation_out.as_deref_mut() {
         let mut correlation = crate::tool_runtime::ToolCallCorrelation::default();
-        let project = runtime.sessions.session_project(session_id).flatten();
-        correlation.resolved_project = project.clone();
-        correlation.add_workflow_session(crate::tool_runtime::WorkflowSessionCorrelation {
-            session_id: session_id.to_string(),
-            project,
-            relation: crate::tool_runtime::WorkflowSessionCorrelationRelation::Recording,
-        });
+        if let Some(session_id) = recording_session_id.as_deref() {
+            let project = runtime.sessions.session_project(session_id).flatten();
+            correlation.resolved_project = project.clone();
+            correlation.add_workflow_session(crate::tool_runtime::WorkflowSessionCorrelation {
+                session_id: session_id.to_string(),
+                project,
+                relation: crate::tool_runtime::WorkflowSessionCorrelationRelation::Recording,
+            });
+        }
+        if let Some(event) = invocation.authority_event() {
+            correlation.authority_event = Some(event.clone());
+        }
         *slot = correlation;
     }
     if let Some(lc) = lifecycle.as_deref() {
@@ -177,10 +251,22 @@ pub(super) async fn plugin(
         });
         lc.dispatch_finished(true, Some(ok), if ok { "success" } else { "tool_error" });
     }
-    let project = recording_session_id
-        .as_deref()
-        .and_then(|session_id| runtime.sessions.session_project(session_id).flatten());
+    let project = invocation
+        .canonical_project()
+        .map(str::to_string)
+        .or_else(|| {
+            recording_session_id
+                .as_deref()
+                .and_then(|session_id| runtime.sessions.session_project(session_id).flatten())
+        });
     let mut result = invocation.to_mcp_result();
+    enforce_mcp_value_egress(
+        runtime,
+        invocation.canonical_project(),
+        crate::plugin_gateway::PLUGIN_TOOL_NAME,
+        "mcp",
+        &mut result,
+    );
     if context.surface != crate::mcp::request_policy::McpSurface::Cli {
         runtime.add_peer_collaboration_to_mcp_call_result(
             &mut result,
@@ -216,6 +302,7 @@ pub(super) async fn ssh_resource(
         params,
         result_presentation,
         invocation,
+        approval_id,
         ..
     } = call;
     let ack_session_message_ids = invocation.metadata.ack_session_message_ids;
@@ -244,6 +331,13 @@ pub(super) async fn ssh_resource(
             let mut result =
                 crate::ssh_resource_gateway::call(runtime, params.arguments, auth).await;
             let project = recorder_project();
+            enforce_mcp_value_egress(
+                runtime,
+                project.as_deref(),
+                crate::ssh_resource_gateway::SSH_RESOURCE_TOOL_NAME,
+                "mcp",
+                &mut result,
+            );
             if context.surface != crate::mcp::request_policy::McpSurface::Cli {
                 runtime.add_peer_collaboration_to_mcp_call_result(
                     &mut result,
@@ -280,6 +374,13 @@ pub(super) async fn ssh_resource(
             let mut result =
                 crate::ssh_resource_gateway::call(runtime, params.arguments, auth).await;
             let project = recorder_project();
+            enforce_mcp_value_egress(
+                runtime,
+                project.as_deref(),
+                crate::ssh_resource_gateway::SSH_RESOURCE_TOOL_NAME,
+                "mcp",
+                &mut result,
+            );
             if context.surface != crate::mcp::request_policy::McpSurface::Cli {
                 runtime.add_peer_collaboration_to_mcp_call_result(
                     &mut result,
@@ -319,6 +420,7 @@ pub(super) async fn ssh_resource(
         recording_session_id.as_deref(),
         auth,
         crate::tool_runtime::sessions::SessionTransport::Mcp,
+        approval_id.as_deref(),
     )
     .await
     {
@@ -337,13 +439,22 @@ pub(super) async fn ssh_resource(
                 description,
             );
         }
-        Err(SpecializedGovernanceDenial::Tool(result)) => {
+        Err(SpecializedGovernanceDenial::Tool {
+            mut result,
+            canonical_project,
+        }) => {
             if let Some(lc) = lifecycle.as_deref() {
                 lc.capture_payload_lazy("specialized_governance", || policy.audit_projection());
                 lc.dispatch_failed("specialized_governance_denied");
                 lc.dispatch_finished(true, Some(false), "tool_error");
             }
-            let mut result = result;
+            enforce_mcp_tool_result_egress(
+                runtime,
+                canonical_project.as_deref(),
+                crate::ssh_resource_gateway::SSH_RESOURCE_TOOL_NAME,
+                "mcp",
+                &mut result,
+            );
             let project = recording_session_id
                 .as_deref()
                 .and_then(|session_id| runtime.sessions.session_project(session_id).flatten());
@@ -373,18 +484,20 @@ pub(super) async fn ssh_resource(
         }
     };
     let ok = invocation.success();
-    if let (Some(slot), Some(session_id)) = (
-        correlation_out.as_deref_mut(),
-        recording_session_id.as_deref(),
-    ) {
+    if let Some(slot) = correlation_out.as_deref_mut() {
         let mut correlation = crate::tool_runtime::ToolCallCorrelation::default();
-        let project = runtime.sessions.session_project(session_id).flatten();
-        correlation.resolved_project = project.clone();
-        correlation.add_workflow_session(crate::tool_runtime::WorkflowSessionCorrelation {
-            session_id: session_id.to_string(),
-            project,
-            relation: crate::tool_runtime::WorkflowSessionCorrelationRelation::Recording,
-        });
+        if let Some(session_id) = recording_session_id.as_deref() {
+            let project = runtime.sessions.session_project(session_id).flatten();
+            correlation.resolved_project = project.clone();
+            correlation.add_workflow_session(crate::tool_runtime::WorkflowSessionCorrelation {
+                session_id: session_id.to_string(),
+                project,
+                relation: crate::tool_runtime::WorkflowSessionCorrelationRelation::Recording,
+            });
+        }
+        if let Some(event) = invocation.authority_event() {
+            correlation.authority_event = Some(event.clone());
+        }
         *slot = correlation;
     }
     if let Some(lc) = lifecycle.as_deref() {
@@ -396,10 +509,22 @@ pub(super) async fn ssh_resource(
         });
         lc.dispatch_finished(true, Some(ok), if ok { "success" } else { "tool_error" });
     }
-    let project = recording_session_id
-        .as_deref()
-        .and_then(|session_id| runtime.sessions.session_project(session_id).flatten());
+    let project = invocation
+        .canonical_project()
+        .map(str::to_string)
+        .or_else(|| {
+            recording_session_id
+                .as_deref()
+                .and_then(|session_id| runtime.sessions.session_project(session_id).flatten())
+        });
     let mut result = invocation.to_mcp_result();
+    enforce_mcp_value_egress(
+        runtime,
+        invocation.canonical_project(),
+        crate::ssh_resource_gateway::SSH_RESOURCE_TOOL_NAME,
+        "mcp",
+        &mut result,
+    );
     if context.surface != crate::mcp::request_policy::McpSurface::Cli {
         runtime.add_peer_collaboration_to_mcp_call_result(
             &mut result,
@@ -417,4 +542,63 @@ pub(super) async fn ssh_resource(
             result
         },
     ));
+}
+
+fn enforce_mcp_tool_result_egress(
+    runtime: &crate::tool_runtime::ToolRuntime,
+    canonical_project: Option<&str>,
+    tool_name: &str,
+    transport: &str,
+    result: &mut crate::tool_runtime::ToolResult,
+) {
+    runtime.data_egress.enforce_tool_result(
+        runtime.security_db.as_ref(),
+        canonical_project,
+        tool_name,
+        transport,
+        "local",
+        result,
+    );
+}
+
+fn enforce_mcp_value_egress(
+    runtime: &crate::tool_runtime::ToolRuntime,
+    canonical_project: Option<&str>,
+    tool_name: &str,
+    transport: &str,
+    result: &mut Value,
+) {
+    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let mut tool_result = if is_error {
+        crate::tool_runtime::ToolResult::err_with_output(
+            "MCP gateway result reported an error",
+            result.clone(),
+        )
+    } else {
+        crate::tool_runtime::ToolResult::ok(result.clone())
+    };
+    enforce_mcp_tool_result_egress(
+        runtime,
+        canonical_project,
+        tool_name,
+        transport,
+        &mut tool_result,
+    );
+    let has_gateway_shape = tool_result.output.get("content").is_some()
+        || tool_result.output.get("structuredContent").is_some();
+    if has_gateway_shape {
+        *result = tool_result.output;
+    } else {
+        *result = json!({
+            "content": [{
+                "type": "text",
+                "text": tool_result
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "MCP gateway result was blocked".to_string()),
+            }],
+            "structuredContent": tool_result.output,
+            "isError": true,
+        });
+    }
 }

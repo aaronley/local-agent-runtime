@@ -277,25 +277,35 @@ pub(super) fn spawn_shell_process(
         .stderr(Stdio::piped())
         .env_clear()
         .envs(&launch.env);
-    let mut child = ManagedChild::spawn_background(&mut command).map_err(|error| {
-        ShellError::new(
-            "persistent_shell_spawn_failed",
-            format!("failed to spawn managed PowerShell process: {error}"),
-        )
-    })?;
-    let stdin = child.child_mut().stdin.take().ok_or_else(|| {
+    webcodex_process::mark_command_environment_isolated(&mut command);
+    let mut spawn_options = launch.spawn_options.clone().unwrap_or_default();
+    // Preserve the historical background `CREATE_NO_WINDOW` spawn behavior.
+    spawn_options.windows_creation_flags |= 0x0800_0000;
+    if let Some(spec) = spawn_options.sandbox.as_mut() {
+        // The PowerShell bootstrap file lives in this Runner-created control
+        // directory; grant read/execute when an OS sandbox is active.
+        spec.readonly_roots.push(control_dir.path().to_path_buf());
+    }
+    let mut child =
+        ManagedChild::spawn_with_policy(&mut command, spawn_options).map_err(|error| {
+            ShellError::new(
+                "persistent_shell_spawn_failed",
+                format!("failed to spawn managed PowerShell process: {error}"),
+            )
+        })?;
+    let stdin = child.take_stdin().ok_or_else(|| {
         ShellError::new(
             "persistent_shell_spawn_failed",
             "persistent shell stdin pipe was not created",
         )
     })?;
-    let stdout = child.child_mut().stdout.take().ok_or_else(|| {
+    let stdout = child.take_stdout().ok_or_else(|| {
         ShellError::new(
             "persistent_shell_spawn_failed",
             "persistent shell stdout pipe was not created",
         )
     })?;
-    let stderr = child.child_mut().stderr.take().ok_or_else(|| {
+    let stderr = child.take_stderr().ok_or_else(|| {
         ShellError::new(
             "persistent_shell_spawn_failed",
             "persistent shell stderr pipe was not created",

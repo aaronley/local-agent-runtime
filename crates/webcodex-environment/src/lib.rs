@@ -42,6 +42,7 @@ mod process;
 mod runner_preflight;
 pub use runner_preflight::preflight_runner_configuration;
 pub mod runtime_entry;
+pub mod secret_vault;
 pub mod service;
 pub mod session_service;
 mod storage;

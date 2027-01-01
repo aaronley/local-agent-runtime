@@ -105,6 +105,10 @@ impl RemoteShellTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::webcodex_runner::config::scrub_sensitive_env_from_command_preserving(
+            &mut command,
+            &["SSH_AUTH_SOCK"],
+        );
         #[cfg(unix)]
         let mut child = command.spawn().map_err(|error| {
             ShellError::new(
@@ -113,12 +117,14 @@ impl RemoteShellTransport {
             )
         })?;
         #[cfg(windows)]
-        let mut child = ManagedChild::spawn_background(&mut command).map_err(|error| {
-            ShellError::new(
-                "ssh_persistent_shell_spawn_failed",
-                format!("failed to spawn managed remote persistent shell: {error}"),
-            )
-        })?;
+        let mut child =
+            crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command)
+                .map_err(|error| {
+                    ShellError::new(
+                        "ssh_persistent_shell_spawn_failed",
+                        format!("failed to spawn managed remote persistent shell: {error}"),
+                    )
+                })?;
         #[cfg(unix)]
         let process_group_id = child.id();
         #[cfg(unix)]

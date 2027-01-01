@@ -1018,21 +1018,14 @@ fn manifest_name(path: &str) -> bool {
 }
 
 fn excluded_path(path: &str) -> bool {
-    path.split('/').any(|component| {
+    crate::path_policy::sensitive_path(path) || is_context_noise_dir(path)
+}
+
+fn is_context_noise_dir(path: &str) -> bool {
+    path.split(['/', '\\']).any(|component| {
         matches!(
             component.to_ascii_lowercase().as_str(),
-            ".git"
-                | "target"
-                | "node_modules"
-                | "vendor"
-                | "dist"
-                | "build"
-                | ".venv"
-                | "venv"
-                | "__pycache__"
-                | ".cache"
-                | "secrets"
-                | "credentials"
+            "vendor" | "dist" | "build" | ".venv" | "venv" | "__pycache__" | ".cache"
         )
     })
 }
@@ -1151,6 +1144,39 @@ mod tests {
         git(temp.path(), &["add", "."]);
         git(temp.path(), &["commit", "-qm", "initial"]);
         temp
+    }
+
+    #[test]
+    fn excluded_path_uses_shared_sensitive_policy_and_context_noise() {
+        for excluded in [
+            ".env",
+            ".env.local",
+            "certs/server.pem",
+            "certs/server.key",
+            "runner.toml",
+            "agent.toml",
+            ".ssh/id_rsa",
+            ".aws/credentials",
+            ".npmrc",
+            ".netrc",
+            "vendor/a",
+            "dist/b",
+            "build/c",
+            ".venv/lib",
+            "venv/lib",
+            "__pycache__/x.pyc",
+            ".cache/c",
+            ".git/config",
+            "secrets/token.txt",
+            "credentials/file",
+            "target/debug/app",
+            "node_modules/pkg/index.js",
+        ] {
+            assert!(excluded_path(excluded), "{excluded}");
+        }
+        for allowed in [".env.example", "src/lib.rs"] {
+            assert!(!excluded_path(allowed), "{allowed}");
+        }
     }
 
     #[test]

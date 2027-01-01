@@ -180,6 +180,16 @@ pub(super) fn run_polling_runner_with_shutdown(
     run_polling_session(cfg, once, runner_instance_id, shutdown, runtime, None).map(|_| ())
 }
 
+/// Build the polling HTTP client. Redirects are never followed so a malicious
+/// or misconfigured server cannot redirect the Runner bearer token to another
+/// origin.
+pub(crate) fn build_polling_http_client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .timeout(POLLING_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 pub(super) fn run_polling_session(
     cfg: RunnerConfig,
     once: bool,
@@ -188,10 +198,8 @@ pub(super) fn run_polling_session(
     runtime: &RunnerRuntimeState,
     retry_stream_at: Option<Instant>,
 ) -> Result<PollingSessionExit, String> {
-    let client = Client::builder()
-        .timeout(POLLING_HTTP_TIMEOUT)
-        .build()
-        .map_err(|e| format!("failed to create http client: {}", e))?;
+    let client =
+        build_polling_http_client().map_err(|e| format!("failed to create http client: {}", e))?;
     let jobs = runtime.jobs.clone();
     let mut project_cache = RunnerProjectCache::default();
     let mut idle_backoff = PollingIdleBackoff::new(Duration::from_millis(cfg.poll_interval_ms));

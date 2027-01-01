@@ -374,8 +374,93 @@ pub(crate) fn dispatch_request_with_outcome(
     let invocation_metadata = invocation.metadata.clone();
     let request_id = invocation.metadata.request_id.clone();
     let client_id = invocation.metadata.client_id.clone();
-    let policy = &config.policy;
+
+    // Per-request additive security context: sandbox/egress overrides and
+    // secret-lease validation. Invalid or revoked context fails closed before
+    // any execution starts.
+    let security_context = request.security_context.clone();
+    let effective_policy_owned = security_context.as_ref().and_then(|ctx| {
+        if ctx.sandbox_override.is_none() && ctx.egress_policy.is_none() {
+            return None;
+        }
+        let mut policy = config.policy.clone();
+        if let Some(mode) = ctx.sandbox_override {
+            policy.sandbox.mode = mode;
+        }
+        if let Some(egress) = &ctx.egress_policy {
+            policy.egress = super::config::EgressConfig {
+                mode: egress.mode,
+                allowed_hosts: egress
+                    .allowed_hosts
+                    .iter()
+                    .map(|rule| rule.host_pattern.clone())
+                    .collect(),
+                allow_loopback: egress.allow_loopback,
+                allow_private_ips: egress.allow_private_ips,
+                enforce_https_only: egress.enforce_https_only,
+                require_kernel_egress_enforcement: egress.require_kernel_egress_enforcement,
+            };
+        }
+        Some(policy)
+    });
+    let policy = effective_policy_owned.as_ref().unwrap_or(&config.policy);
+    let expected_lease_target =
+        webcodex_core::runner_operation::execution_lease_target_for_operation(
+            &invocation.operation,
+            request.job_id.as_deref(),
+            request.job_context.as_ref(),
+        );
+    if let Some(ctx) = security_context.as_ref() {
+        if let Err(error) = super::config::validate_sandbox_and_egress(policy) {
+            let rejected = sink.submit_result_with_metadata(
+                request_id,
+                invalid_command(format!("security_context_rejected: {error}")),
+                config,
+                runtime,
+            );
+            return rejected.map(|_| RunnerDispatchOutcome {
+                handled: true,
+                project_cache_invalidation_required: false,
+            });
+        }
+        if let Some(lease) = ctx.secret_lease.as_ref() {
+            let lease_check = match expected_lease_target.as_ref() {
+                None => Err("lease_binding_mismatch"),
+                Some(target) => {
+                    if target
+                        .project
+                        .as_deref()
+                        .is_some_and(|project| lease.project.as_deref() != Some(project))
+                    {
+                        Err("lease_binding_mismatch")
+                    } else {
+                        runtime.secret_leases().resolve_leased_secret(
+                            lease,
+                            target.kind,
+                            &target.target_id,
+                            super::secret_leases::now_unix_secs(),
+                        )
+                    }
+                }
+            };
+            if let Err(code) = lease_check {
+                let rejected = sink.submit_result_with_metadata(
+                    request_id,
+                    invalid_command(format!("secret_lease_rejected: {code}")),
+                    config,
+                    runtime,
+                );
+                return rejected.map(|_| RunnerDispatchOutcome {
+                    handled: true,
+                    project_cache_invalidation_required: false,
+                });
+            }
+        }
+    }
     let shell = &config.shell;
+    // Every synchronous spawn surface reached below reads this scoped policy
+    // instead of silently falling back to RunnerPolicy::default().
+    let _active_policy_guard = super::config::ActivePolicyGuard::new(policy.clone());
 
     let dispatch_result = match invocation.operation {
         RunnerOperation::CodingAgent(operation) => {
@@ -439,6 +524,8 @@ pub(crate) fn dispatch_request_with_outcome(
             let result = handle_runner_config_operation(runtime, &operation);
             // A reload may have replaced the snapshot passed into dispatch_request.
             let current = runtime.snapshot();
+            lsp.set_default_spawn_options(Some(current.policy.spawn_options(None, Vec::new())));
+            browser.set_egress_policy(Some(current.policy.egress_policy()));
             sink.submit_result_with_metadata(request_id, result, &current, runtime)
                 .map(|_| true)
         }
@@ -499,7 +586,13 @@ pub(crate) fn dispatch_request_with_outcome(
                 .map(|_| true)
         }
         RunnerOperation::Browser(operation) => {
-            let result = handle_browser_operation(browser, policy, &operation);
+            let request_egress_override = request
+                .security_context
+                .as_ref()
+                .and_then(|context| context.egress_policy.clone());
+            let result = browser.with_request_egress_policy(request_egress_override, || {
+                handle_browser_operation(browser, policy, &operation)
+            });
             sink.submit_result_with_metadata(request_id, result, config, runtime)
                 .map(|_| true)
         }
@@ -778,6 +871,18 @@ pub(crate) fn dispatch_request_with_outcome(
                     eprintln!("webcodex-runner stop_job error: {error}");
                 }
                 Ok(true)
+            } else if matches!(operation, RunnerJobOperation::StartDetachedProcess(_))
+                && policy.sandbox.require_os_sandbox
+            {
+                // Detached payloads cannot be enclosed in an AppContainer;
+                // fail closed synchronously before queuing the job.
+                sink.submit_result_with_metadata(
+                    request_id,
+                    invalid_command("detached_os_sandbox_unsupported"),
+                    config,
+                    runtime,
+                )
+                .map(|_| true)
             } else {
                 jobs.enqueue(
                     sink.clone(),

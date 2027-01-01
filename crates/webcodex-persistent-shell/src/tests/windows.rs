@@ -47,6 +47,7 @@ fn launch_with_program(
         env,
         initialization: None,
         max_output_bytes: 64 * 1024,
+        spawn_options: None,
     }
 }
 

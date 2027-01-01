@@ -174,6 +174,11 @@ pub struct ToolRuntime {
     /// Resolved once at construction (`WEBCODEX_AUTHORITY_MODE`); dispatch
     /// evaluates once per tool request before mutation.
     pub(crate) permission_evaluator: PermissionEvaluator,
+    /// Durable security-plane store (project policies, approvals, leases,
+    /// egress audit). Absent in minimal unit runtimes.
+    pub(crate) security_db: Option<Arc<crate::Database>>,
+    /// Universal outbound data egress gate (sliding window state lives here).
+    pub(crate) data_egress: super::data_egress::DataEgressGate,
     /// Sink for the workspace activity ledger (mutating tool executions).
     /// No-op unless the host injects a durable recorder.
     pub(crate) activity: Arc<dyn ActivityRecorder>,
@@ -275,6 +280,8 @@ impl ToolRuntime {
             ),
             git_diff_hunks_continuation_mac_key: new_git_diff_hunks_continuation_mac_key(),
             permission_evaluator: PermissionEvaluator::from_env(),
+            security_db: None,
+            data_egress: super::data_egress::DataEgressGate::default(),
             activity: Arc::new(NoopActivityRecorder),
             observations: Arc::new(RuntimeObservations::default()),
             window_activity: Arc::new(super::window_activity::WindowActivityRegistry::default()),
@@ -517,6 +524,11 @@ impl ToolRuntime {
     #[cfg(test)]
     pub(crate) fn with_permission_evaluator(mut self, evaluator: PermissionEvaluator) -> Self {
         self.permission_evaluator = evaluator;
+        self
+    }
+
+    pub(crate) fn with_security_db(mut self, db: Arc<crate::Database>) -> Self {
+        self.security_db = Some(db);
         self
     }
 }

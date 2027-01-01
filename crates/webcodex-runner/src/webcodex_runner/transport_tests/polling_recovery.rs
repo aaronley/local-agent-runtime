@@ -1271,5 +1271,5 @@ fn start_job_request(cwd: &Path, command: &str) -> RunnerRequest {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
-    }
+    security_context: None,}
 }

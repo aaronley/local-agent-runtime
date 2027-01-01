@@ -12,6 +12,8 @@ pub(crate) mod project;
 mod pyright;
 mod registry;
 
+#[cfg(test)]
+pub(crate) use execute::run_bounded;
 pub(crate) use path::resolve_under_project;
 
 #[cfg(test)]

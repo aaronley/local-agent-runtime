@@ -18,6 +18,10 @@ pub struct AuditCleanupReport {
     pub matching_events: u64,
     pub summary_bytes_saved: u64,
     pub updated_events: u64,
+    #[serde(default)]
+    pub egress_audit_rows_pruned: u64,
+    #[serde(default)]
+    pub approval_rows_pruned: u64,
     pub backup_file: Option<String>,
     pub vacuumed: bool,
 }
@@ -178,6 +182,32 @@ fn run_cleanup(
         }
         tx.commit()?;
         report.updated_events += ids.len() as u64;
+    }
+    if apply {
+        let now = chrono::Utc::now().timestamp();
+        let cutoff = now.saturating_sub(crate::EGRESS_AUDIT_RETENTION_SECS);
+        let cap = crate::MAX_RETAINED_EGRESS_AUDIT_ROWS as i64;
+        let tx = conn.transaction()?;
+        let stale_egress = tx.execute(
+            "DELETE FROM data_egress_audit WHERE created_at <= ?1",
+            [cutoff],
+        )?;
+        let overflow_egress = tx.execute(
+            "DELETE FROM data_egress_audit WHERE rowid IN (
+                SELECT rowid FROM data_egress_audit ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?1)",
+            [cap],
+        )?;
+        let approval_cutoff = now.saturating_sub(crate::APPROVAL_RETENTION_SECS);
+        let stale_approvals = tx.execute(
+            "DELETE FROM human_approvals
+             WHERE status IN ('expired', 'consumed', 'denied', 'revoked')
+               AND COALESCE(consumed_at, decided_at, expires_at, created_at) <= ?1
+               AND NOT (status = 'approved' AND consumed_at IS NULL AND expires_at > ?2)",
+            rusqlite::params![approval_cutoff, now],
+        )?;
+        tx.commit()?;
+        report.egress_audit_rows_pruned = (stale_egress + overflow_egress) as u64;
+        report.approval_rows_pruned = stale_approvals as u64;
     }
     if matches!(mode, AuditCleanupMode::Apply { vacuum: true })
         && conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))? > 0

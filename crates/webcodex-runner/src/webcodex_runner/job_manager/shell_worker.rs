@@ -5,6 +5,7 @@ use super::lifecycle::{
     process_running_activity, raw_shell_job_terminal_lifecycle, validation_step_activity,
 };
 use super::*;
+use crate::webcodex_runner::egress_proxy::{proxy_env_pairs, EgressProxy};
 
 #[cfg(windows)]
 use crate::webcodex_runner::execution_io::{
@@ -256,8 +257,81 @@ impl JobManager {
         let start = Instant::now();
         #[cfg(all(test, windows))]
         super::p1_observer::start_after(&job_id, timeout_secs.min(policy.max_timeout_secs).max(1));
+        struct TaskTempDirGuard(PathBuf);
+        impl Drop for TaskTempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let mut command = commands.pop_front().expect("validated non-empty plan");
-        let spawn = ManagedChild::spawn_background(&mut command);
+        let egress_proxy = if matches!(
+            policy.egress.mode,
+            webcodex_core::egress_policy::EgressMode::Allowlist
+                | webcodex_core::egress_policy::EgressMode::PublicOnly
+        ) && policy.sandbox.mode
+            != webcodex_core::security_plane::SandboxMode::OsSandbox
+        {
+            match EgressProxy::start(policy.egress_policy()) {
+                Ok(proxy) => {
+                    let proxy_url = proxy.proxy_url();
+                    for (key, value) in proxy_env_pairs(&proxy_url) {
+                        command.env(key, value);
+                    }
+                    Some((proxy, proxy_url))
+                }
+                Err(error) => {
+                    if validation {
+                        eprintln!("webcodex-runner: egress_proxy_unavailable: {error}");
+                        self.fail_job(
+                            &operation,
+                            VALIDATION_STEP_SPAWN_FAILED_CODE.to_string(),
+                            Some(ShellJobValidationProgress {
+                                completed: 0,
+                                current_step: None,
+                                failed_step: None,
+                            }),
+                        );
+                    } else {
+                        let prefix = prepared_profile
+                            .as_ref()
+                            .map(|profile| {
+                                format!("failed to spawn shell profile '{}'", profile.profile_name)
+                            })
+                            .unwrap_or_else(|| "failed to spawn command".to_string());
+                        self.fail_job(
+                            &operation,
+                            format!("{prefix}: egress_proxy_unavailable: {error}"),
+                            None,
+                        );
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (job_egress_proxy, job_egress_proxy_url) = match egress_proxy {
+            Some((proxy, proxy_url)) => (Some(proxy), Some(proxy_url)),
+            None => (None, None),
+        };
+        let command_root = command.get_current_dir().map(Path::to_path_buf);
+        let task_temp = policy
+            .create_task_temp_dir(command_root.as_deref(), "job")
+            .ok()
+            .map(|path| {
+                command
+                    .env("TMPDIR", &path)
+                    .env("TEMP", &path)
+                    .env("TMP", &path);
+                let guard_path = path.clone();
+                (path, TaskTempDirGuard(guard_path))
+            });
+        let extra_writable = task_temp
+            .as_ref()
+            .map(|(path, _)| vec![path.clone()])
+            .unwrap_or_default();
+        let spawn_options = policy.spawn_options(command_root.as_deref(), extra_writable.clone());
+        let spawn = ManagedChild::spawn_with_policy(&mut command, spawn_options);
         let mut child = match spawn {
             Ok(child) => child,
             Err(e) => {
@@ -288,9 +362,7 @@ impl JobManager {
         };
         let input = if matches!(&operation, RunnerJobOperation::StartInteractiveProcess(_)) {
             let attached = child
-                .child_mut()
-                .stdin
-                .take()
+                .take_stdin()
                 .ok_or_else(|| std::io::Error::other("stdin pipe missing"))
                 .and_then(input::InputChannel::attach);
             match attached {
@@ -312,8 +384,11 @@ impl JobManager {
         } else {
             None
         };
-        let mut stdout = child.child_mut().stdout.take();
-        let mut stderr = child.child_mut().stderr.take();
+        if !matches!(&operation, RunnerJobOperation::StartInteractiveProcess(_)) {
+            drop(child.take_stdin());
+        }
+        let mut stdout = child.take_stdout();
+        let mut stderr = child.take_stderr();
         let mut child = Arc::new(Mutex::new(child));
         let post_spawn_rejection = {
             let _lifecycle = lock_unpoison(&self.lifecycle);
@@ -386,6 +461,7 @@ impl JobManager {
         let manager = self.clone_for_worker();
         let worker_guard = self.workers.enter();
         std::thread::spawn(move || {
+            let _job_egress_proxy = job_egress_proxy;
             let _worker_guard = worker_guard;
             let timeout_secs = timeout_secs.min(policy.max_timeout_secs).max(1);
             let mut step_index = 0;
@@ -678,7 +754,22 @@ impl JobManager {
                     let mut next_command = commands
                         .pop_front()
                         .expect("one command per validation step");
-                    let spawn = ManagedChild::spawn_background(&mut next_command);
+                    if let Some((task_path, _)) = &task_temp {
+                        next_command
+                            .env("TMPDIR", task_path)
+                            .env("TEMP", task_path)
+                            .env("TMP", task_path);
+                    }
+                    if let Some(proxy_url) = job_egress_proxy_url.as_deref() {
+                        for (key, value) in proxy_env_pairs(proxy_url) {
+                            next_command.env(key, value);
+                        }
+                    }
+                    let next_root = next_command.get_current_dir().map(Path::to_path_buf);
+                    let spawn = ManagedChild::spawn_with_policy(
+                        &mut next_command,
+                        policy.spawn_options(next_root.as_deref(), extra_writable.clone()),
+                    );
                     let mut next = match spawn {
                         Ok(child) => child,
                         Err(_error) => {
@@ -698,8 +789,9 @@ impl JobManager {
                             )
                         }
                     };
-                    let next_stdout = next.child_mut().stdout.take();
-                    let next_stderr = next.child_mut().stderr.take();
+                    drop(next.take_stdin());
+                    let next_stdout = next.take_stdout();
+                    let next_stderr = next.take_stderr();
                     let next = Arc::new(Mutex::new(next));
                     let reject_for_shutdown = {
                         let _lifecycle_guard = lock_unpoison(&lifecycle);

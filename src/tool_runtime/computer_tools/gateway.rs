@@ -99,31 +99,50 @@ impl ToolRuntime {
         recording_session_id: Option<&str>,
         auth: Option<&AuthContext>,
         transport: SessionTransport,
-    ) -> Result<ToolResult, SpecializedGovernanceDenial> {
+        approval_id: Option<&str>,
+    ) -> Result<
+        (
+            ToolResult,
+            crate::tool_runtime::specialized::SpecializedGatewayMeta,
+        ),
+        SpecializedGovernanceDenial,
+    > {
         let policy = computer_observe_policy(&call);
         let identity = json!({"action": call.action_name()});
+        let business_args = serde_json::to_value(&call).unwrap_or(Value::Null);
         let permit = self
-            .govern_specialized_invocation(
+            .govern_specialized_invocation_on_project_with_approval(
                 "observe_computer",
                 policy,
                 transport,
                 recording_session_id,
                 auth,
                 &identity,
+                None,
+                approval_id,
+                &business_args,
             )
             .await?;
+        let canonical_project = permit.canonical_project().map(str::to_string);
         let result = self
             .dispatch_computer_tool(ToolCall::ComputerObserve(call), auth)
             .await;
         let (dispatch_certainty, failure_kind) =
             crate::tool_runtime::specialized::specialized_terminal(&result);
-        self.finish_specialized_invocation(
+        let authority_event = self.finish_specialized_invocation(
             permit,
             result.success,
             dispatch_certainty,
             failure_kind,
         );
-        Ok(result)
+        Ok((
+            result,
+            crate::tool_runtime::specialized::SpecializedGatewayMeta {
+                result: ToolResult::ok(Value::Null),
+                canonical_project,
+                authority_event,
+            },
+        ))
     }
 
     pub(crate) async fn invoke_computer_control_gateway(
@@ -132,31 +151,50 @@ impl ToolRuntime {
         recording_session_id: Option<&str>,
         auth: Option<&AuthContext>,
         transport: SessionTransport,
-    ) -> Result<ToolResult, SpecializedGovernanceDenial> {
+        approval_id: Option<&str>,
+    ) -> Result<
+        (
+            ToolResult,
+            crate::tool_runtime::specialized::SpecializedGatewayMeta,
+        ),
+        SpecializedGovernanceDenial,
+    > {
         let policy = computer_control_policy(&call);
         let identity = json!({"action": call.action_name()});
+        let business_args = serde_json::to_value(&call).unwrap_or(Value::Null);
         let permit = self
-            .govern_specialized_invocation(
+            .govern_specialized_invocation_on_project_with_approval(
                 "control_computer",
                 policy,
                 transport,
                 recording_session_id,
                 auth,
                 &identity,
+                None,
+                approval_id,
+                &business_args,
             )
             .await?;
+        let canonical_project = permit.canonical_project().map(str::to_string);
         let result = self
             .dispatch_computer_tool(ToolCall::ComputerControl(call), auth)
             .await;
         let (dispatch_certainty, failure_kind) =
             crate::tool_runtime::specialized::specialized_terminal(&result);
-        self.finish_specialized_invocation(
+        let authority_event = self.finish_specialized_invocation(
             permit,
             result.success,
             dispatch_certainty,
             failure_kind,
         );
-        Ok(result)
+        Ok((
+            result,
+            crate::tool_runtime::specialized::SpecializedGatewayMeta {
+                result: ToolResult::ok(Value::Null),
+                canonical_project,
+                authority_event,
+            },
+        ))
     }
 
     pub(in crate::tool_runtime) async fn dispatch_computer_tool(

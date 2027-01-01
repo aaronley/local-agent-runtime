@@ -155,6 +155,7 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
             request: None,
             error: Some("Runner registry not configured".to_string()),
             project_inventory: None,
+            pending_secret_lease_revocations: Vec::new(),
         }));
         return;
     };
@@ -167,6 +168,7 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 request: None,
                 error: Some(format!("Invalid JSON: {}", e)),
                 project_inventory: None,
+                pending_secret_lease_revocations: Vec::new(),
             }));
             return;
         }
@@ -179,6 +181,7 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
             request: None,
             error: Some(e),
             project_inventory: None,
+            pending_secret_lease_revocations: Vec::new(),
         }));
         return;
     }
@@ -189,6 +192,7 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
             request: None,
             error: Some(e),
             project_inventory: None,
+            pending_secret_lease_revocations: Vec::new(),
         }));
         return;
     }
@@ -203,6 +207,7 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
             request: None,
             error: Some(e),
             project_inventory: None,
+            pending_secret_lease_revocations: Vec::new(),
         }));
         return;
     }
@@ -247,7 +252,12 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let runner_instance_id = body.request.runner_instance_id.clone();
     let inventory_page = body.project_inventory_page;
     match registry.poll(body.request).await {
-        Ok(request) => {
+        Ok(mut request) => {
+            if let Some(request) = request.as_mut() {
+                if let Some(db) = crate::auth::get_db(depot) {
+                    crate::runner_session::attach_execution_security_context(&db, request);
+                }
+            }
             let project_inventory = if let Some(page) = inventory_page {
                 registry
                     .apply_project_inventory_page(&client_id, &runner_instance_id, page)
@@ -256,11 +266,16 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
             } else {
                 None
             };
+            let pending_secret_lease_revocations = match crate::auth::get_db(depot) {
+                Some(db) => crate::runner_session::pending_revocations_for_poll(&db, &client_id),
+                None => Vec::new(),
+            };
             res.render(Json(RunnerPollResponse {
                 success: true,
                 request,
                 error: None,
                 project_inventory,
+                pending_secret_lease_revocations,
             }))
         }
         Err(e) => {
@@ -270,6 +285,7 @@ pub async fn runner_poll(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 request: None,
                 error: Some(e),
                 project_inventory: None,
+                pending_secret_lease_revocations: Vec::new(),
             }));
         }
     }

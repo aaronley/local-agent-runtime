@@ -75,6 +75,11 @@ impl Database {
              WHERE revoked_at IS NOT NULL",
             [],
         )?;
+        deleted += conn.execute(
+            "DELETE FROM secret_leases
+             WHERE revoked_at IS NOT NULL OR expires_at <= ?1",
+            rusqlite::params![now],
+        )?;
         Ok(deleted)
     }
 
@@ -96,7 +101,7 @@ impl Database {
         let limit = per_table_limit.max(1);
         let conn = self.lock_connection(crate::StoreDomain::Core);
         let mut deleted = 0usize;
-        let tables: [(&str, &str, bool); 6] = [
+        let tables: [(&str, &str, bool); 7] = [
             (
                 "oauth_authorization_codes",
                 "expires_at <= ?1 OR used_at IS NOT NULL OR revoked_at IS NOT NULL",
@@ -123,6 +128,11 @@ impl Database {
                 true,
             ),
             ("account_credentials", "revoked_at IS NOT NULL", false),
+            (
+                "secret_leases",
+                "revoked_at IS NOT NULL OR expires_at <= ?1",
+                true,
+            ),
         ];
         for (table, predicate, binds_now) in tables {
             let sql = format!(
@@ -478,6 +488,84 @@ impl Database {
                 PRIMARY KEY(principal_key, ref_index),
                 UNIQUE(principal_key, canonical_project_id, root_fingerprint)
             );
+
+            CREATE TABLE IF NOT EXISTS project_security_policies (
+                project TEXT PRIMARY KEY,
+                policy_json TEXT NOT NULL,
+                policy_epoch INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL,
+                updated_by TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS secret_leases (
+                lease_id TEXT PRIMARY KEY,
+                secret_ref TEXT NOT NULL,
+                target_kind TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                project TEXT,
+                issued_by TEXT NOT NULL,
+                binding_digest TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER,
+                revocation_reason TEXT,
+                revocation_acked_at INTEGER,
+                last_used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_secret_leases_target
+                ON secret_leases(target_kind, target_id);
+            CREATE INDEX IF NOT EXISTS idx_secret_leases_project
+                ON secret_leases(project);
+            CREATE INDEX IF NOT EXISTS idx_secret_leases_expires_at
+                ON secret_leases(expires_at);
+
+            CREATE TABLE IF NOT EXISTS human_approvals (
+                approval_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                requester_principal TEXT NOT NULL,
+                project TEXT,
+                tool_name TEXT NOT NULL,
+                risk_class TEXT NOT NULL,
+                action_summary TEXT NOT NULL,
+                execution_binding_hash TEXT NOT NULL,
+                policy_epoch INTEGER NOT NULL,
+                workflow_session_id TEXT,
+                approver_principal TEXT,
+                approver_kind TEXT,
+                approver_channel TEXT,
+                approver_peer_ip TEXT,
+                decision_reason TEXT,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                decided_at INTEGER,
+                consumed_at INTEGER,
+                execution_outcome TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_human_approvals_status
+                ON human_approvals(status, expires_at);
+            CREATE INDEX IF NOT EXISTS idx_human_approvals_project
+                ON human_approvals(project);
+            CREATE INDEX IF NOT EXISTS idx_human_approvals_requester
+                ON human_approvals(requester_principal);
+
+            CREATE TABLE IF NOT EXISTS data_egress_audit (
+                event_id TEXT PRIMARY KEY,
+                project TEXT,
+                tool_name TEXT NOT NULL,
+                transport TEXT NOT NULL,
+                target_provider TEXT NOT NULL,
+                classification TEXT NOT NULL,
+                bytes_scanned INTEGER NOT NULL,
+                bytes_emitted INTEGER NOT NULL,
+                secrets_detected_count INTEGER NOT NULL,
+                rule_ids_json TEXT NOT NULL,
+                action_taken TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_data_egress_audit_created
+                ON data_egress_audit(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_data_egress_audit_project
+                ON data_egress_audit(project, created_at DESC);
             ",
         )?;
 

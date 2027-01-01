@@ -1173,6 +1173,7 @@ mod tests {
             plugin_gateway: None,
             coding_agent: None,
             persistent_shell: None,
+            security_context: None,
         }
     }
 

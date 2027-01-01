@@ -11,13 +11,13 @@ import { AppearanceControls } from "../../../../frontend/src/ui/AppearanceContro
 import { BrandMark } from "../../../../frontend/src/ui/BrandMark";
 import { ActionIcon, Menu, Tooltip } from "@mantine/core";
 import { Languages } from "lucide-react";
-export type Navigation = "home" | "projects" | "connection" | "extensions" | "activity" | "settings" | "console";
-export const NAVIGATION: Navigation[] = ["home", "projects", "activity", "connection", "extensions", "settings", "console"];
+export type Navigation = "home" | "projects" | "connection" | "extensions" | "activity" | "approvals" | "settings" | "console";
+export const NAVIGATION: Navigation[] = ["home", "projects", "activity", "connection", "extensions", "settings", "console", "approvals"];
 const NAVIGATION_GROUPS: Array<{ label: "nav.work" | "nav.configure"; items: Navigation[] }> = [
   { label: "nav.work", items: ["home", "projects", "activity"] },
-  { label: "nav.configure", items: ["connection", "extensions", "settings", "console"] },
+  { label: "nav.configure", items: ["connection", "extensions", "settings", "console", "approvals"] },
 ];
-export function Sidebar({ state, navigation, setNavigation }: { state: DesktopState; navigation: Navigation; setNavigation: (page: Navigation) => void }) {
+export function Sidebar({ state, navigation, setNavigation, pendingApprovalCount = 0 }: { state: DesktopState; navigation: Navigation; setNavigation: (page: Navigation) => void; pendingApprovalCount?: number }) {
   const selectionRef = useRef<HTMLElement | null>(null);
   useFlowingSelection(selectionRef, navigation, { variant: "filled", itemSelector: "button[data-webcodex-action]", selectedSelector: "[aria-current=page]" });
   const { locale, setLocale, t } = useLocale();
@@ -50,6 +50,11 @@ export function Sidebar({ state, navigation, setNavigation }: { state: DesktopSt
                 >
                   <NavigationIcon name={item} />
                   <span className="nav-label">{label}</span>
+                  {item === "approvals" && pendingApprovalCount > 0 && (
+                    <span className="nav-badge" aria-label={t("approvals.pendingCount", { count: pendingApprovalCount })}>
+                      {pendingApprovalCount}
+                    </span>
+                  )}
                   <kbd aria-hidden="true" data-selection-motion-skip>{index + 1}</kbd>
                 </button>;
               })}

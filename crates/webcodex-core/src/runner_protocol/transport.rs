@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    RunnerJobUpdateRequest, RunnerPersistentShellResultRequest, RunnerRegisterRequest,
-    RunnerRequest, RunnerResultPayload, RunnerView, ShellProjectInventoryPage,
-    ShellProjectInventoryStatus, ToolProvidersStatus,
+    RevokeSecretLeaseAck, RevokeSecretLeaseRequest, RunnerJobUpdateRequest,
+    RunnerPersistentShellResultRequest, RunnerRegisterRequest, RunnerRequest, RunnerResultPayload,
+    RunnerView, ShellProjectInventoryPage, ShellProjectInventoryStatus, ToolProvidersStatus,
 };
 
 // ============================================================================
@@ -74,6 +74,16 @@ pub enum RunnerEnvelope {
         #[serde(flatten)]
         payload: RunnerPersistentShellResultRequest,
     },
+    /// Server -> Runner immediate secret-lease revocation.
+    RevokeSecretLease {
+        #[serde(flatten)]
+        request: RevokeSecretLeaseRequest,
+    },
+    /// Runner -> server acknowledgement of a secret-lease revocation.
+    RevokeSecretLeaseAck {
+        #[serde(flatten)]
+        ack: RevokeSecretLeaseAck,
+    },
     /// Either direction. Liveness keepalive.
     Ping { ts: i64 },
     /// Runner -> server changed-only sanitized runtime metadata. It reuses the
@@ -122,6 +132,8 @@ impl RunnerEnvelope {
             RunnerEnvelope::Result { .. } => "result",
             RunnerEnvelope::JobUpdate { .. } => "job_update",
             RunnerEnvelope::PersistentShellResult { .. } => "persistent_shell_result",
+            RunnerEnvelope::RevokeSecretLease { .. } => "revoke_secret_lease",
+            RunnerEnvelope::RevokeSecretLeaseAck { .. } => "revoke_secret_lease_ack",
             RunnerEnvelope::Ping { .. } => "ping",
             RunnerEnvelope::RuntimeMetadata { .. } => "runtime_metadata",
             RunnerEnvelope::ProjectInventoryPage { .. } => "project_inventory_page",

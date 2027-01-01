@@ -159,6 +159,9 @@ pub(super) fn mcp_artifact_export_caller_binding(
         crate::auth::AuthKind::OpenAnonymous => {
             Err("anonymous MCP callers cannot create artifact export resources")
         }
+        crate::auth::AuthKind::LocalOperatorSession => {
+            Err("local operator sessions cannot create artifact export resources")
+        }
     }
 }
 
@@ -1350,11 +1353,32 @@ pub(super) async fn handle_read(
         if !result.success {
             return resource_not_found(id, uri);
         }
+        let project = result
+            .output
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut text = serde_json::to_string(&result.output).expect("resource output serializes");
+        if let Err(code) = runtime.data_egress.enforce_outbound_text(
+            runtime.security_db.as_ref(),
+            project.as_deref(),
+            "resources/read",
+            "mcp",
+            "local",
+            &mut text,
+        ) {
+            return McpOutcome::BadRequest(rpc_error_with_data(
+                id,
+                -32030,
+                format!("{code}: outbound resource content was blocked by data egress policy"),
+                json!({"uri": uri, "failure_kind": code}),
+            ));
+        }
         return McpOutcome::Ok(rpc_result(
             id,
             mcp_stateless_result(
                 json!({"contents":[{
-                    "uri":uri,"mimeType":"application/json","text":serde_json::to_string(&result.output).expect("resource output serializes")
+                    "uri":uri,"mimeType":"application/json","text":text
                 }]}),
                 true,
             ),

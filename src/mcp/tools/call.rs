@@ -21,6 +21,7 @@ struct CallContext<'a> {
     server_mcp_apps_enabled: bool,
     host_file_import_trust: HostFileImportTrust,
     window: Option<&'a crate::client_window::ClientWindow>,
+    approval_header: Option<&'a str>,
 }
 
 struct CallDiagnostics<'a> {
@@ -36,6 +37,7 @@ struct ParsedCall {
     via_adaptive_runtime_gateway: bool,
     app_call_id: Option<String>,
     result_presentation: McpToolResultPresentation,
+    approval_id: Option<String>,
 }
 
 /// Frame an already-denied tools/call scope check without dispatching or granting authority.
@@ -121,6 +123,7 @@ pub(in crate::mcp) async fn handle_call(
     surface: crate::mcp::request_policy::McpSurface,
     default_project: Option<&str>,
     text_json_compat: bool,
+    approval_header: Option<&str>,
 ) -> McpOutcome {
     if let Some(name) = request_params.get("name").and_then(Value::as_str) {
         if super::super::workbench::is_adapter_tool(name) {
@@ -131,17 +134,255 @@ pub(in crate::mcp) async fn handle_call(
                     "Workbench App operation is unavailable",
                 ));
             }
-            let result = super::super::workbench::call(
-                runtime,
+            let cli = surface == crate::mcp::request_policy::McpSurface::Cli;
+            let mut arguments = request_params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let consequential =
+                matches!(name, "update_workbench_settings" | "submit_workbench_work");
+            let mut approval_id: Option<String> = None;
+            if consequential {
+                let mut cli_approval_id: Option<String> = None;
+                if let Some(object) = arguments.as_object_mut() {
+                    if let Some(value) = object.remove("approval_id") {
+                        if !cli {
+                            return McpOutcome::BadRequest(rpc_error(
+                                id.clone(),
+                                -32602,
+                                "invalid_approval_id_surface: top-level approval_id is only admitted on the execution-only CLI surface; use _wc.approval_id on full MCP",
+                            ));
+                        }
+                        let Some(raw) = value.as_str() else {
+                            return McpOutcome::BadRequest(rpc_error(
+                                id.clone(),
+                                -32602,
+                                "invalid_approval_id_surface: approval_id must be a string",
+                            ));
+                        };
+                        let trimmed = raw.trim();
+                        if !webcodex_core::security_plane::is_valid_approval_id(trimmed) {
+                            return McpOutcome::BadRequest(rpc_error(
+                                id.clone(),
+                                -32602,
+                                "invalid_approval_id_surface: malformed approval_id",
+                            ));
+                        }
+                        if !super::invocation::approval_retry_admitted(name) {
+                            return McpOutcome::BadRequest(rpc_error(
+                                id.clone(),
+                                -32602,
+                                format!(
+                                    "invalid_approval_id_surface: approval_id is not admitted for tool '{name}'"
+                                ),
+                            ));
+                        }
+                        cli_approval_id = Some(trimmed.to_string());
+                    }
+                }
+                if cli {
+                    if arguments.get("_wc").is_some() {
+                        return McpOutcome::BadRequest(rpc_error(
+                            id.clone(),
+                            -32602,
+                            "Invocation sidecars are unavailable on the execution-only CLI surface",
+                        ));
+                    }
+                    if let Some(raw) = approval_header {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            if cli_approval_id.is_some() {
+                                return McpOutcome::BadRequest(rpc_error(
+                                    id.clone(),
+                                    -32602,
+                                    "invalid_approval_id_surface: duplicate approval_id from field and header",
+                                ));
+                            }
+                            if !webcodex_core::security_plane::is_valid_approval_id(trimmed) {
+                                return McpOutcome::BadRequest(rpc_error(
+                                    id.clone(),
+                                    -32602,
+                                    "invalid_approval_id_surface: malformed approval_id header",
+                                ));
+                            }
+                            if !super::invocation::approval_retry_admitted(name) {
+                                return McpOutcome::BadRequest(rpc_error(
+                                    id.clone(),
+                                    -32602,
+                                    format!(
+                                        "invalid_approval_id_surface: approval_id is not admitted for tool '{name}'"
+                                    ),
+                                ));
+                            }
+                            cli_approval_id = Some(trimmed.to_string());
+                        }
+                    }
+                    approval_id = cli_approval_id;
+                } else {
+                    match super::invocation::parse_mcp_invocation_envelope(
+                        name,
+                        &mut arguments,
+                        stateless_2026 && !cli,
+                    ) {
+                        Ok(invocation) => approval_id = invocation.approval_id,
+                        Err(message) => {
+                            return McpOutcome::BadRequest(rpc_error(id.clone(), -32602, message));
+                        }
+                    }
+                }
+            }
+            let project_selector = if consequential {
+                arguments
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| default_project.map(str::to_owned))
+            } else {
+                default_project.map(str::to_owned)
+            };
+            let resolved_project = match project_selector {
+                Some(project) => runtime
+                    .resolve_project_input_for_auth(&project, auth)
+                    .await
+                    .ok(),
+                None => None,
+            };
+            let canonical_project = resolved_project
+                .as_ref()
+                .map(|resolved| resolved.resolved_id.clone());
+            let runner_client_id = resolved_project
+                .as_ref()
+                .map(|resolved| resolved.config.client_id.clone());
+            let event_arguments = if consequential {
+                Some(arguments.clone())
+            } else {
+                None
+            };
+            let mut effective_permission: Option<
+                crate::tool_runtime::permissions::PermissionDecision,
+            > = None;
+            let mut result = if consequential {
+                let risk = if name == "update_workbench_settings" {
+                    "write"
+                } else {
+                    "external_write"
+                };
+                let decision = runtime.permission_evaluator.evaluate_resolved_required(
+                    name,
+                    canonical_project.as_deref(),
+                    risk,
+                );
+                if matches!(decision.status.as_str(), "denied" | "pending")
+                    || !decision.allows_execution()
+                {
+                    let mut denied =
+                        crate::tool_runtime::permissions::permission_execution_denied_result(
+                            &decision,
+                        );
+                    crate::tool_runtime::permissions::add_permission_to_result(
+                        &mut denied,
+                        &decision,
+                    );
+                    denied.output["state_changed"] = json!(false);
+                    denied
+                } else {
+                    match runtime
+                        .enforce_gateway_approval_gate(
+                            name,
+                            arguments.clone(),
+                            auth,
+                            approval_id.as_deref(),
+                            canonical_project.as_deref(),
+                            runner_client_id.as_deref(),
+                            "mcp",
+                            Some(decision.clone()),
+                            true,
+                        )
+                        .await
+                    {
+                        crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Continue {
+                            permission,
+                            consumed_approval_id,
+                        } => {
+                            let gate_permission = permission.unwrap_or(decision);
+                            effective_permission = Some(gate_permission.clone());
+                            let mut result = super::super::workbench::call(
+                                runtime,
+                                name,
+                                arguments,
+                                auth,
+                                window,
+                                Some(gate_permission.clone()),
+                            )
+                            .await;
+                            runtime.record_approval_execution_outcome_from_result(
+                                consumed_approval_id.as_deref(),
+                                &result,
+                            );
+                            crate::tool_runtime::permissions::add_permission_to_result(
+                                &mut result,
+                                &gate_permission,
+                            );
+                            result
+                        }
+                        crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Stop {
+                            result,
+                            ..
+                        } => {
+                            let mut result = result;
+                            result.output["state_changed"] = json!(false);
+                            result
+                        }
+                    }
+                }
+            } else {
+                super::super::workbench::call(runtime, name, arguments, auth, window, None).await
+            };
+            runtime.data_egress.enforce_tool_result(
+                runtime.security_db.as_ref(),
+                canonical_project.as_deref(),
                 name,
-                request_params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
-                auth,
-                window,
-            )
-            .await;
+                "mcp",
+                "local",
+                &mut result,
+            );
+            if let Some(permission) = effective_permission.as_ref() {
+                if permission.status == "auto_approved" && permission.required {
+                    if let Some(event_args) = event_arguments {
+                        use sha2::Digest;
+                        let canonical =
+                            webcodex_core::security_plane::canonicalize_approval_args(event_args);
+                        let action_hash = format!(
+                            "{:x}",
+                            sha2::Sha256::digest(
+                                serde_json::to_vec(&canonical).unwrap_or_default()
+                            )
+                        );
+                        let summary = webcodex_store::bound_redacted_action_summary(&format!(
+                            "{} {}",
+                            name,
+                            canonical_project.as_deref().unwrap_or("")
+                        ));
+                        let principal = auth
+                            .map(crate::auth::AuthContext::canonical_principal_key)
+                            .unwrap_or_else(|| "anonymous:unauthenticated".to_string());
+                        let event = json!({
+                            "event_type": "authority_auto_authorized",
+                            "mode": permission.policy,
+                            "source": runtime.permission_evaluator.authority_source_name(),
+                            "resolved_rule": permission.reason,
+                            "action_hash": action_hash,
+                            "action_summary": summary,
+                            "risk": permission.risk,
+                            "principal": principal,
+                            "project": canonical_project,
+                        });
+                        if let Some(correlation) = correlation_out {
+                            correlation.authority_event = Some(event);
+                        }
+                    }
+                }
+            }
             let success = result.success;
             if let Some(lc) = lifecycle.as_deref() {
                 lc.dispatch_finished(
@@ -172,6 +413,7 @@ pub(in crate::mcp) async fn handle_call(
         server_mcp_apps_enabled,
         host_file_import_trust,
         window,
+        approval_header,
     };
     let mut diagnostics = CallDiagnostics {
         lifecycle,
@@ -246,10 +488,80 @@ impl ParsedCall {
                 )));
             }
         };
-        // OpenAI's search contract is a host-only adapter. It composes the ordinary
-        // authorized resource service and never becomes a generic runtime gateway.
-        if params.name == "search_mentions" {
-            return Err(search_mentions(context, params.arguments).await);
+        // Approval retry wire extraction happens before any tool argument
+        // decoding. Full MCP admits `_wc.approval_id` ONLY on consequential
+        // tools; the execution-only CLI admits a stripped top-level
+        // `approval_id` or `X-WebCodex-Approval-Id` header and keeps `_wc`
+        // prohibited below.
+        let mut cli_approval_id: Option<String> = None;
+        if let Some(object) = params.arguments.as_object_mut() {
+            if let Some(value) = object.remove("approval_id") {
+                if !cli {
+                    return Err(McpOutcome::BadRequest(rpc_error(
+                        id,
+                        -32602,
+                        "invalid_approval_id_surface: top-level approval_id is only admitted on the execution-only CLI surface; use _wc.approval_id on full MCP",
+                    )));
+                }
+                let Some(raw) = value.as_str() else {
+                    return Err(McpOutcome::BadRequest(rpc_error(
+                        id,
+                        -32602,
+                        "invalid_approval_id_surface: approval_id must be a string",
+                    )));
+                };
+                let trimmed = raw.trim();
+                if !webcodex_core::security_plane::is_valid_approval_id(trimmed) {
+                    return Err(McpOutcome::BadRequest(rpc_error(
+                        id,
+                        -32602,
+                        "invalid_approval_id_surface: malformed approval_id",
+                    )));
+                }
+                if !super::invocation::approval_retry_admitted(&params.name) {
+                    return Err(McpOutcome::BadRequest(rpc_error(
+                        id,
+                        -32602,
+                        format!(
+                            "invalid_approval_id_surface: approval_id is not admitted for tool '{}'",
+                            params.name
+                        ),
+                    )));
+                }
+                cli_approval_id = Some(trimmed.to_string());
+            }
+        }
+        if cli {
+            if let Some(raw) = context.approval_header {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    if cli_approval_id.is_some() {
+                        return Err(McpOutcome::BadRequest(rpc_error(
+                            id,
+                            -32602,
+                            "invalid_approval_id_surface: duplicate approval_id from field and header",
+                        )));
+                    }
+                    if !webcodex_core::security_plane::is_valid_approval_id(trimmed) {
+                        return Err(McpOutcome::BadRequest(rpc_error(
+                            id,
+                            -32602,
+                            "invalid_approval_id_surface: malformed approval_id header",
+                        )));
+                    }
+                    if !super::invocation::approval_retry_admitted(&params.name) {
+                        return Err(McpOutcome::BadRequest(rpc_error(
+                            id,
+                            -32602,
+                            format!(
+                                "invalid_approval_id_surface: approval_id is not admitted for tool '{}'",
+                                params.name
+                            ),
+                        )));
+                    }
+                    cli_approval_id = Some(trimmed.to_string());
+                }
+            }
         }
         let app_call_id = if stateless_2026 && is_diagnostic_app_tool_name(&params.name) {
             match strip_agent_continuation_app_call_id(&mut params.arguments) {
@@ -302,6 +614,12 @@ impl ParsedCall {
                     format!("{key} is unavailable on the execution-only CLI surface"),
                 )));
             }
+        }
+        // OpenAI's search contract is a host-only adapter. It composes the ordinary
+        // authorized resource service and never becomes a generic runtime gateway.
+        // CLI sidecar rejection and unavailable-argument checks run above first.
+        if params.name == "search_mentions" {
+            return Err(search_mentions(context, params.arguments).await);
         }
         let invocation = match parse_mcp_invocation_envelope(
             &params.name,
@@ -491,6 +809,7 @@ impl ParsedCall {
         if let Some(lc) = lifecycle.as_deref() {
             lc.dispatch_started();
         }
+        let approval_id = cli_approval_id.or_else(|| invocation.approval_id.clone());
         Ok(Self {
             params,
             invocation,
@@ -498,6 +817,7 @@ impl ParsedCall {
             via_adaptive_runtime_gateway,
             app_call_id,
             result_presentation,
+            approval_id,
         })
     }
 }
@@ -507,6 +827,7 @@ struct PreparedRuntimeCall {
     metadata: ToolInvocationMetadata,
     session_id: Option<String>,
     response: RuntimeResponse,
+    approval_id: Option<String>,
 }
 
 impl PreparedRuntimeCall {
@@ -522,6 +843,7 @@ impl PreparedRuntimeCall {
             via_adaptive_runtime_gateway,
             app_call_id,
             result_presentation,
+            approval_id,
         } = call;
         let surface = RuntimeSurface::admit(
             context,
@@ -532,6 +854,7 @@ impl PreparedRuntimeCall {
         )?;
         let McpInvocationEnvelope {
             recording_session_selector,
+            approval_id: _envelope_approval_id,
             mut metadata,
         } = invocation;
         if params.name == "read_tool_manifest" {
@@ -680,6 +1003,19 @@ impl PreparedRuntimeCall {
         let work_result_input = (context.app_enabled && params.name == "present_work_result")
             .then(|| work_result_input_selectors(&params.arguments))
             .flatten();
+        if let Some(approval) = approval_id.as_deref() {
+            let _ = approval;
+            if !super::invocation::approval_retry_admitted(&params.name) {
+                return Err(McpOutcome::BadRequest(rpc_error(
+                    id,
+                    -32602,
+                    format!(
+                        "invalid_approval_id_surface: approval_id is not admitted for tool '{}'",
+                        params.name
+                    ),
+                )));
+            }
+        }
         Ok(Self {
             params,
             metadata,
@@ -693,6 +1029,7 @@ impl PreparedRuntimeCall {
                 app_call_id,
                 work_result_input,
             },
+            approval_id,
         })
     }
 
@@ -702,12 +1039,24 @@ impl PreparedRuntimeCall {
         diagnostics: &mut CallDiagnostics<'_>,
     ) -> McpOutcome {
         let Self {
-            params,
+            mut params,
             metadata,
             session_id,
             response,
+            approval_id,
         } = self;
         let compact_execution = metadata.compact_execution;
+        if let Some(approval_id) = approval_id {
+            if !params.arguments.is_object() {
+                params.arguments = json!({});
+            }
+            if let Some(object) = params.arguments.as_object_mut() {
+                object.insert(
+                    "__webcodex_approval_id".to_string(),
+                    Value::String(approval_id),
+                );
+            }
+        }
         if let Some(lc) = diagnostics.lifecycle.as_deref() {
             lc.capture_payload("effective_arguments", &params.arguments);
         }
@@ -820,5 +1169,31 @@ async fn search_mentions(context: &CallContext<'_>, arguments: Value) -> McpOutc
             result["content"] = json!([{"type":"text","text":"Resource search is incomplete; use search_webcodex_resources for domain details."}]);
         }
     }
+    let canonical_project = match context.default_project {
+        Some(project) => match runtime.resolve_project_input_for_auth(project, auth).await {
+            Ok(resolved) => Some(resolved.resolved_id),
+            Err(_) => {
+                return McpOutcome::BadRequest(rpc_error(id, -32602, "Invalid mention project"))
+            }
+        },
+        None => None,
+    };
+    let mut serialized = serde_json::to_string(&result).unwrap_or_default();
+    if let Err(code) = runtime.data_egress.enforce_outbound_text(
+        runtime.security_db.as_ref(),
+        canonical_project.as_deref(),
+        "search_mentions",
+        "mcp",
+        "local",
+        &mut serialized,
+    ) {
+        let blocked = json!({
+            "content": [{"type":"text","text": format!("{code}: outbound resource mentions were blocked by data egress policy")}],
+            "structuredContent": {"error": code, "failure_kind": code},
+            "isError": true
+        });
+        return McpOutcome::Ok(rpc_result(id, mcp_stateless_result(blocked, false)));
+    }
+    let result: Value = serde_json::from_str(&serialized).unwrap_or(result);
     return McpOutcome::Ok(rpc_result(id, mcp_stateless_result(result, false)));
 }

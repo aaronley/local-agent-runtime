@@ -29,6 +29,7 @@ pub enum AuthKind {
     SharedKey,
     ProjectCredential,
     OpenAnonymous,
+    LocalOperatorSession,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +85,87 @@ impl AuthContext {
             AuthKind::SharedKey => "shared-key",
             AuthKind::ProjectCredential => "project-credential",
             AuthKind::OpenAnonymous => "open",
+            AuthKind::LocalOperatorSession => "local_operator_session",
         }
+    }
+
+    /// Deterministic, non-secret principal identity used in approval bindings
+    /// and action audit attribution.
+    pub(crate) fn canonical_principal_key(&self) -> String {
+        match self.kind {
+            AuthKind::LocalOperatorSession => {
+                let id = self
+                    .api_key_id
+                    .as_deref()
+                    .or(self.user_id.as_deref())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("local");
+                format!("local_operator:{id}")
+            }
+            AuthKind::ApiToken => {
+                let id = self
+                    .api_key_id
+                    .as_deref()
+                    .or(self.user_id.as_deref())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("unknown");
+                format!("api_token:{id}")
+            }
+            AuthKind::AgentToken => {
+                let id = self
+                    .api_key_id
+                    .as_deref()
+                    .or(self.shared_key_hash.as_deref())
+                    .or(self.allowed_client_id.as_deref())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("unknown");
+                format!("agent_token:{id}")
+            }
+            AuthKind::AccountCredential => {
+                let id = self
+                    .api_key_id
+                    .as_deref()
+                    .or(self.user_id.as_deref())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("unknown");
+                format!("account_credential:{id}")
+            }
+            AuthKind::OAuth2Token => {
+                let client = self
+                    .allowed_client_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("unknown");
+                let user = self
+                    .user_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("unknown");
+                format!("oauth2:{client}:{user}")
+            }
+            AuthKind::SharedKey => {
+                let id = self
+                    .shared_key_hash
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("unknown");
+                format!("shared_key:{id}")
+            }
+            AuthKind::ProjectCredential => {
+                let id = self
+                    .project_grant_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("unknown");
+                format!("project_credential:{id}")
+            }
+            AuthKind::Bootstrap => "bootstrap:local".to_string(),
+            AuthKind::OpenAnonymous => "open:anonymous".to_string(),
+        }
+    }
+
+    pub fn is_local_operator_session(&self) -> bool {
+        matches!(self.kind, AuthKind::LocalOperatorSession)
     }
 
     pub fn is_admin(&self) -> bool {

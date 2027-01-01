@@ -263,6 +263,20 @@ impl ShellTransport for ShellProcess {
 
 #[cfg(unix)]
 pub(super) fn spawn_shell_process(launch: &ShellLaunch) -> Result<ShellProcess, ShellError> {
+    if let Some(options) = launch.spawn_options.as_ref() {
+        if options.sandbox.as_ref().is_some_and(|spec| {
+            spec.require_os_sandbox || spec.mode == webcodex_process::ProcessSandboxMode::OsSandbox
+        }) && options
+            .sandbox
+            .as_ref()
+            .is_some_and(|spec| spec.require_os_sandbox)
+        {
+            return Err(ShellError::new(
+                "os_sandbox_unavailable",
+                "os_sandbox_unavailable: persistent shell PTY cannot use a native OS sandbox on Unix",
+            ));
+        }
+    }
     let control_printf = resolve_control_program("printf")?;
     let control_pwd = resolve_control_program("pwd")?;
     let (control_reader, control_writer) = create_control_pipe()?;
@@ -276,6 +290,19 @@ pub(super) fn spawn_shell_process(launch: &ShellLaunch) -> Result<ShellProcess, 
         .stderr(Stdio::piped())
         .env_clear()
         .envs(&launch.env);
+    webcodex_process::configure_unix_resource_limits(
+        &mut command,
+        launch
+            .spawn_options
+            .as_ref()
+            .and_then(|options| options.resource_limits.as_ref()),
+    )
+    .map_err(|error| {
+        ShellError::new(
+            "persistent_shell_spawn_failed",
+            format!("failed to configure persistent shell limits: {error}"),
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

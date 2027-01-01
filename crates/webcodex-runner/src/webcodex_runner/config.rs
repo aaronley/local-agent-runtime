@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use webcodex_core::coding_agent::CodingAgentConfigValue;
 use webcodex_core::runner_protocol::{
     RunnerCapabilities, RunnerConfigAction, RunnerConfigErrorCode, RunnerConfigErrorField,
@@ -424,6 +424,88 @@ pub(crate) fn default_websocket_connect_timeout_secs() -> u64 {
     DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_SECS
 }
 
+fn default_max_processes() -> u32 {
+    64
+}
+
+fn default_max_memory_mb() -> u64 {
+    4096
+}
+
+/// `[policy.sandbox]` process isolation configuration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct SandboxConfig {
+    #[serde(default = "default_sandbox_mode")]
+    pub(crate) mode: webcodex_core::security_plane::SandboxMode,
+    #[serde(default)]
+    pub(crate) require_os_sandbox: bool,
+    #[serde(default = "default_max_processes")]
+    pub(crate) max_processes: u32,
+    #[serde(default = "default_max_memory_mb")]
+    pub(crate) max_memory_mb: u64,
+    #[serde(default)]
+    pub(crate) max_cpu_percent: Option<u32>,
+    #[serde(default = "default_true")]
+    pub(crate) restrict_ui: bool,
+    #[serde(default)]
+    pub(crate) readonly_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub(crate) temp_root: Option<PathBuf>,
+}
+
+fn default_sandbox_mode() -> webcodex_core::security_plane::SandboxMode {
+    webcodex_core::security_plane::SandboxMode::ResourceLimitsOnly
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_sandbox_mode(),
+            require_os_sandbox: false,
+            max_processes: default_max_processes(),
+            max_memory_mb: default_max_memory_mb(),
+            max_cpu_percent: None,
+            restrict_ui: true,
+            readonly_roots: Vec::new(),
+            temp_root: None,
+        }
+    }
+}
+
+/// `[policy.egress]` network egress configuration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct EgressConfig {
+    #[serde(default = "default_egress_mode")]
+    pub(crate) mode: webcodex_core::egress_policy::EgressMode,
+    #[serde(default)]
+    pub(crate) allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub(crate) allow_loopback: bool,
+    #[serde(default)]
+    pub(crate) allow_private_ips: bool,
+    #[serde(default = "default_true")]
+    pub(crate) enforce_https_only: bool,
+    #[serde(default)]
+    pub(crate) require_kernel_egress_enforcement: bool,
+}
+
+fn default_egress_mode() -> webcodex_core::egress_policy::EgressMode {
+    webcodex_core::egress_policy::EgressMode::DenyAll
+}
+
+impl Default for EgressConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_egress_mode(),
+            allowed_hosts: Vec::new(),
+            allow_loopback: false,
+            allow_private_ips: false,
+            enforce_https_only: true,
+            require_kernel_egress_enforcement: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct RunnerPolicy {
     #[serde(default = "default_true")]
@@ -446,6 +528,13 @@ pub(crate) struct RunnerPolicy {
     /// Independent from transport envelope sizes and model-facing result caps.
     #[serde(default = "default_max_output_bytes")]
     pub(crate) max_output_bytes: usize,
+    /// Phase 2 process sandbox policy. Missing section defaults to
+    /// `ResourceLimitsOnly` with Job limits and `restrict_ui = true`.
+    #[serde(default)]
+    pub(crate) sandbox: SandboxConfig,
+    /// Phase 2 network egress policy.
+    #[serde(default)]
+    pub(crate) egress: EgressConfig,
 }
 
 impl Default for RunnerPolicy {
@@ -457,8 +546,397 @@ impl Default for RunnerPolicy {
             managed_worktree_root: None,
             max_timeout_secs: DEFAULT_MAX_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            sandbox: SandboxConfig::default(),
+            egress: EgressConfig::default(),
         }
     }
+}
+
+impl RunnerPolicy {
+    pub(crate) fn resource_limits(&self) -> webcodex_process::ProcessResourceLimits {
+        webcodex_process::ProcessResourceLimits {
+            active_process_limit: (self.sandbox.max_processes > 0)
+                .then_some(self.sandbox.max_processes),
+            process_memory_bytes: None,
+            job_memory_bytes: (self.sandbox.max_memory_mb > 0)
+                .then_some(self.sandbox.max_memory_mb.saturating_mul(1024 * 1024)),
+            cpu_rate_percent: self.sandbox.max_cpu_percent,
+            wall_time_secs: None,
+            restrict_ui: self.sandbox.restrict_ui,
+        }
+    }
+
+    pub(crate) fn core_resource_limits(
+        &self,
+    ) -> webcodex_core::security_plane::ProcessResourceLimits {
+        let limits = self.resource_limits();
+        webcodex_core::security_plane::ProcessResourceLimits {
+            active_process_limit: limits.active_process_limit,
+            process_memory_bytes: limits.process_memory_bytes,
+            job_memory_bytes: limits.job_memory_bytes,
+            cpu_rate_percent: limits.cpu_rate_percent,
+            wall_time_secs: limits.wall_time_secs,
+            restrict_ui: limits.restrict_ui,
+        }
+    }
+
+    pub(crate) fn egress_policy(&self) -> webcodex_core::egress_policy::EgressPolicy {
+        webcodex_core::egress_policy::EgressPolicy {
+            mode: self.egress.mode,
+            allowed_hosts: self
+                .egress
+                .allowed_hosts
+                .iter()
+                .map(|host| webcodex_core::egress_policy::EgressHostRule::new(host, Vec::new()))
+                .collect(),
+            allow_loopback: self.egress.allow_loopback,
+            allow_private_ips: self.egress.allow_private_ips,
+            enforce_https_only: self.egress.enforce_https_only,
+            require_kernel_egress_enforcement: self.egress.require_kernel_egress_enforcement,
+        }
+    }
+
+    /// Build the process spawn policy for one execution.
+    ///
+    /// `extra_writable` carries per-task temp directories; `journal_dir` uses
+    /// the configured `temp_root` (or the system temp dir) so startup sweep can
+    /// reclaim crashed sandboxes.
+    pub(crate) fn spawn_options(
+        &self,
+        project_root: Option<&Path>,
+        extra_writable: Vec<PathBuf>,
+    ) -> webcodex_process::SpawnOptions {
+        let mut writable_roots = Vec::new();
+        if let Some(root) = project_root {
+            writable_roots.push(root.to_path_buf());
+        }
+        writable_roots.extend(extra_writable);
+        let journal_dir = self
+            .sandbox
+            .temp_root
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("webcodex-sandbox-journal");
+        // AppContainer's network capabilities are all-or-nothing: only
+        // Unrestricted may grant internet/private network access. Allowlist
+        // and PublicOnly are enforced by gateway/proxy, never by the kernel
+        // sandbox (which fails closed in validation anyway).
+        let allow_network = matches!(
+            self.egress.mode,
+            webcodex_core::egress_policy::EgressMode::Unrestricted
+        );
+        // Preserve noninteractive background console-less spawns (the legacy
+        // `ManagedChild::spawn_background` behavior) on Windows.
+        #[cfg(windows)]
+        let windows_creation_flags = 0x0800_0000; // CREATE_NO_WINDOW
+        #[cfg(not(windows))]
+        let windows_creation_flags = 0;
+        webcodex_process::SpawnOptions {
+            windows_creation_flags,
+            windows_silent_child_breakaway: false,
+            resource_limits: Some(self.resource_limits()),
+            sandbox: Some(webcodex_process::ProcessSandboxSpec {
+                mode: match self.sandbox.mode {
+                    webcodex_core::security_plane::SandboxMode::Disabled => {
+                        webcodex_process::ProcessSandboxMode::Disabled
+                    }
+                    webcodex_core::security_plane::SandboxMode::ResourceLimitsOnly => {
+                        webcodex_process::ProcessSandboxMode::ResourceLimitsOnly
+                    }
+                    webcodex_core::security_plane::SandboxMode::RestrictedToken => {
+                        webcodex_process::ProcessSandboxMode::RestrictedToken
+                    }
+                    webcodex_core::security_plane::SandboxMode::OsSandbox => {
+                        webcodex_process::ProcessSandboxMode::OsSandbox
+                    }
+                },
+                require_os_sandbox: self.sandbox.require_os_sandbox,
+                writable_roots,
+                readonly_roots: self.sandbox.readonly_roots.clone(),
+                allow_network,
+                journal_dir: Some(journal_dir),
+            }),
+        }
+    }
+
+    /// Create a unique per-task temp directory under the configured temp root
+    /// (or the project scratch root) with the `wc_task_` prefix used by sandbox
+    /// orphan cleanup.
+    pub(crate) fn create_task_temp_dir(
+        &self,
+        project_root: Option<&Path>,
+        label: &str,
+    ) -> std::io::Result<PathBuf> {
+        static TASK_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = self
+            .sandbox
+            .temp_root
+            .clone()
+            .or_else(|| project_root.map(|root| root.join(".webcodex-tmp")))
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&base)?;
+        let seq = TASK_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sanitized: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(24)
+            .collect();
+        let dir = base.join(format!(
+            "wc_task_{}_{}_{}",
+            std::process::id(),
+            sanitized,
+            seq
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+}
+
+/// Default resource-limited spawn policy for provider/auxiliary surfaces that
+/// do not carry the full hot Runner policy (Job limits on Windows, rlimits on
+/// Unix; never an unrequested OS sandbox).
+pub(crate) fn default_process_spawn_options(
+    project_root: Option<&Path>,
+) -> webcodex_process::SpawnOptions {
+    active_spawn_policy()
+        .unwrap_or_default()
+        .spawn_options(project_root, Vec::new())
+}
+
+/// Convenience wrapper used by provider/probe spawn surfaces.
+///
+/// Uses the dispatch-scoped active Runner policy when present (installed by
+/// `dispatch_request_with_outcome` for the request's effective policy) or the
+/// fail-safe default when called outside a request (startup probes).
+pub(crate) fn spawn_background_with_default_policy(
+    command: &mut std::process::Command,
+) -> std::io::Result<webcodex_process::ManagedChild> {
+    let root = command.get_current_dir().map(Path::to_path_buf);
+    let options = default_process_spawn_options(root.as_deref());
+    webcodex_process::ManagedChild::spawn_with_policy(command, options)
+}
+
+thread_local! {
+    static ACTIVE_SPAWN_POLICY: std::cell::RefCell<Option<RunnerPolicy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard installing the request's effective [`RunnerPolicy`] for every
+/// synchronous spawn surface reached by that request.
+pub(crate) struct ActivePolicyGuard {
+    previous: Option<RunnerPolicy>,
+}
+
+impl ActivePolicyGuard {
+    pub(crate) fn new(policy: RunnerPolicy) -> Self {
+        let previous = ACTIVE_SPAWN_POLICY.with(|slot| slot.replace(Some(policy)));
+        Self { previous }
+    }
+}
+
+impl Drop for ActivePolicyGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ACTIVE_SPAWN_POLICY.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+static GLOBAL_HOT_RUNNER_POLICY: OnceLock<RwLock<Option<RunnerPolicy>>> = OnceLock::new();
+
+#[cfg(test)]
+static GLOBAL_POLICY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_global_policy_for_test() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_POLICY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn global_hot_runner_policy_slot() -> &'static RwLock<Option<RunnerPolicy>> {
+    GLOBAL_HOT_RUNNER_POLICY.get_or_init(|| RwLock::new(None))
+}
+
+fn set_global_hot_runner_policy(policy: RunnerPolicy) {
+    #[cfg(test)]
+    let _test_guard = lock_global_policy_for_test();
+    let mut slot = global_hot_runner_policy_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = Some(policy);
+}
+
+#[cfg(test)]
+pub(crate) fn replace_global_hot_runner_policy(
+    policy: Option<RunnerPolicy>,
+) -> Option<RunnerPolicy> {
+    let mut slot = global_hot_runner_policy_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *slot, policy)
+}
+
+pub(crate) fn active_spawn_policy() -> Option<RunnerPolicy> {
+    if let Some(policy) = ACTIVE_SPAWN_POLICY.with(|slot| slot.borrow().clone()) {
+        return Some(policy);
+    }
+    global_hot_runner_policy_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Remove every canonical sensitive/ambient-secret key (WebCodex internal,
+/// cloud/AI/VCS credentials, `DESKTOP_MCP_ENV_*`) from the child environment
+/// before spawning a provider/validation/git/transport child.
+pub(crate) fn scrub_sensitive_env_from_command(command: &mut std::process::Command) {
+    scrub_sensitive_env_from_command_preserving(command, &[]);
+}
+
+/// Like [`scrub_sensitive_env_from_command`] but keeps explicitly named
+/// variables (for example `SSH_AUTH_SOCK` for the OpenSSH transport client).
+pub(crate) fn scrub_sensitive_env_from_command_preserving(
+    command: &mut std::process::Command,
+    preserve: &[&str],
+) {
+    let keys: Vec<std::ffi::OsString> = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| {
+            let upper = key.to_ascii_uppercase();
+            if preserve
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(key))
+            {
+                return false;
+            }
+            webcodex_core::security_plane::is_webcodex_sensitive_env_key(key)
+                || webcodex_core::security_plane::is_ambient_secret_env_key(key)
+                || upper.starts_with("DESKTOP_MCP_ENV_")
+                || upper.starts_with(webcodex_runner_config::DESKTOP_MCP_ENV_PREFIX)
+                || upper.starts_with("WEBCODEX_")
+        })
+        .map(std::ffi::OsString::from)
+        .collect();
+    for key in keys {
+        command.env_remove(key);
+    }
+}
+
+/// Spawn a noninteractive background process using the Runner's configured
+/// sandbox/resource policy.
+pub(crate) fn spawn_background_with_policy(
+    command: &mut std::process::Command,
+    options: webcodex_process::SpawnOptions,
+) -> std::io::Result<webcodex_process::ManagedChild> {
+    webcodex_process::ManagedChild::spawn_with_policy(command, options)
+}
+
+/// Validate `[policy.sandbox]` and `[policy.egress]` for fail-closed safety.
+pub(crate) fn validate_sandbox_and_egress(cfg: &RunnerPolicy) -> Result<(), String> {
+    use webcodex_core::security_plane::SandboxMode;
+    let sandbox = &cfg.sandbox;
+    if sandbox.max_processes == 0 {
+        return Err("policy.sandbox.max_processes must be > 0".to_string());
+    }
+    if sandbox.max_memory_mb == 0 {
+        return Err("policy.sandbox.max_memory_mb must be > 0".to_string());
+    }
+    if let Some(cpu) = sandbox.max_cpu_percent {
+        if !(1..=100).contains(&cpu) {
+            return Err("policy.sandbox.max_cpu_percent must be between 1 and 100".to_string());
+        }
+    }
+    if sandbox.require_os_sandbox && sandbox.mode != SandboxMode::OsSandbox {
+        return Err("require_os_sandbox requires policy.sandbox.mode = \"os_sandbox\"".to_string());
+    }
+    if let Some(temp_root) = &sandbox.temp_root {
+        if !temp_root.is_absolute() {
+            return Err("policy.sandbox.temp_root must be an absolute path".to_string());
+        }
+        if webcodex_runner_config::paths::project_path_has_parent_traversal(temp_root) {
+            return Err(
+                "policy.sandbox.temp_root must not contain parent directory traversal".to_string(),
+            );
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let sensitive_roots: Vec<PathBuf> = ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME"]
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .collect();
+    for raw in &sandbox.readonly_roots {
+        let path = raw.to_string_lossy().replace('\\', "/");
+        let lower = path.to_ascii_lowercase();
+        let components: Vec<&str> = lower.split('/').filter(|c| !c.is_empty()).collect();
+        for component in &components {
+            if matches!(
+                *component,
+                ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".pypirc"
+            ) {
+                return Err(format!(
+                    "readonly_roots must not include credential directory '{}'",
+                    raw.display()
+                ));
+            }
+        }
+        if lower.contains(".ssh") || lower.contains("credentials") || lower.contains("id_rsa") {
+            return Err(format!(
+                "readonly_roots must not reference credential material: {}",
+                raw.display()
+            ));
+        }
+        let normalized =
+            webcodex_runner_config::paths::normalize_path_identity(raw).to_ascii_lowercase();
+        if let Some(home) = &home {
+            let home_norm = webcodex_runner_config::paths::normalize_path_identity(home);
+            let home_str = home_norm.to_ascii_lowercase();
+            let normalized_str = normalized.clone();
+            if normalized_str == home_str
+                || home_str.starts_with(&(normalized_str.clone() + "/"))
+                || home_str.starts_with(&(normalized_str.clone() + "\\"))
+            {
+                return Err(format!(
+                    "readonly_roots must not include the user profile/home root: {}",
+                    raw.display()
+                ));
+            }
+        }
+        for root in &sensitive_roots {
+            let root_norm = webcodex_runner_config::paths::normalize_path_identity(root);
+            let root_str = root_norm.to_ascii_lowercase();
+            let normalized_str = normalized.clone();
+            if normalized_str == root_str
+                || root_str.starts_with(&(normalized_str.clone() + "/"))
+                || root_str.starts_with(&(normalized_str.clone() + "\\"))
+            {
+                return Err(format!(
+                    "readonly_roots must not include a protected user/app-data root: {}",
+                    raw.display()
+                ));
+            }
+        }
+    }
+    for host in &cfg.egress.allowed_hosts {
+        if host.trim().is_empty() || host.contains(char::is_whitespace) {
+            return Err("policy.egress.allowed_hosts entries must be non-empty hosts".to_string());
+        }
+    }
+    webcodex_core::egress_policy::validate_sandbox_egress_combination(
+        sandbox.mode,
+        &cfg.egress_policy(),
+    )
+    .map_err(|code| format!("invalid policy.sandbox/policy.egress combination: {code}"))?;
+    Ok(())
 }
 
 /// Shell grammar dialect used for quoting, init-script sourcing, profile
@@ -533,6 +1011,11 @@ pub(crate) struct ShellConfig {
     pub(crate) env: HashMap<String, String>,
     #[serde(default)]
     pub(crate) init_script: Option<PathBuf>,
+    /// Explicit allowlist of otherwise-scrubbed environment keys that may
+    /// still inherit from the host. WebCodex secrets and `DESKTOP_MCP_ENV_*`
+    /// can never be allowlisted.
+    #[serde(default)]
+    pub(crate) inherit_env_allowlist: Vec<String>,
     /// Maximum number of live command-oriented persistent shells owned by
     /// this Runner process.
     #[serde(default = "default_max_persistent_shells")]
@@ -555,6 +1038,7 @@ impl Default for ShellConfig {
             path_prepend: Vec::new(),
             env: HashMap::new(),
             init_script: None,
+            inherit_env_allowlist: Vec::new(),
             max_persistent_shells: default_max_persistent_shells(),
             persistent_shell_idle_timeout_secs: default_persistent_shell_idle_timeout_secs(),
         }
@@ -654,6 +1138,9 @@ impl HotRunnerConfig {
 
 pub(crate) struct ReloadableRunnerConfig {
     pub(crate) jobs: super::job_manager::JobManager,
+    /// Single Runner-wide secret-lease revocation/resolution state. Survives
+    /// config reloads so revocations can never be lost.
+    secret_leases: Arc<super::secret_leases::SecretLeaseManager>,
     startup: RunnerConfig,
     startup_managed_ssh: SshConfig,
     managed_ssh: Arc<ManagedSshResourceStore>,
@@ -668,11 +1155,58 @@ pub(crate) struct ReloadableRunnerConfig {
     /// first-class reload, so optimistic generation fences cannot race.
     reload_lock: Mutex<()>,
     external_routers: Mutex<Vec<Weak<ExternalToolRouter>>>,
+    reload_observers: Mutex<Vec<Arc<dyn Fn(&RunnerPolicy) + Send + Sync>>>,
     stopping: AtomicBool,
 }
 
 impl ReloadableRunnerConfig {
+    /// The single Runner-wide secret-lease manager.
+    pub(crate) fn secret_leases(&self) -> &Arc<super::secret_leases::SecretLeaseManager> {
+        &self.secret_leases
+    }
+
+    /// Record a secret-lease revocation and immediately retire matching live
+    /// MCP provider, Native Plugin, or ACP agent sessions.
+    pub(crate) fn handle_revoke_secret_lease(
+        &self,
+        manager: &super::secret_leases::SecretLeaseManager,
+        request: &webcodex_core::runner_protocol::RevokeSecretLeaseRequest,
+    ) -> webcodex_core::runner_protocol::RevokeSecretLeaseAck {
+        use webcodex_core::security_plane::SecretLeaseTargetKind;
+        let mut ack = manager.record_revocation(request);
+        ack.retired_sessions = match request.target_kind {
+            SecretLeaseTargetKind::McpProvider => self
+                .mcp_gateway
+                .retire_secret_lease_target(&request.target_id),
+            SecretLeaseTargetKind::NativePlugin => {
+                self.plugins.retire_secret_lease_target(&request.target_id)
+            }
+            SecretLeaseTargetKind::AcpAgent => self
+                .coding_agents
+                .as_ref()
+                .map(|manager| manager.retire_secret_lease_target(&request.target_id))
+                .unwrap_or(0),
+            SecretLeaseTargetKind::Task => 0,
+        };
+        ack
+    }
+
+    pub(crate) fn register_reload_observer(
+        &self,
+        observer: Arc<dyn Fn(&RunnerPolicy) + Send + Sync>,
+    ) {
+        lock_unpoison(&self.reload_observers).push(observer);
+    }
+
+    fn notify_reload_observers(&self, policy: &RunnerPolicy) {
+        let observers = lock_unpoison(&self.reload_observers).clone();
+        for observer in observers {
+            observer(policy);
+        }
+    }
+
     pub(crate) fn new(startup: RunnerConfig, path: PathBuf) -> Self {
+        set_global_hot_runner_policy(startup.policy.clone());
         let status = RunnerConfigReloadStatus::default();
         let managed_ssh = Arc::new(ManagedSshResourceStore::initialize(
             &startup.client_id,
@@ -699,6 +1233,7 @@ impl ReloadableRunnerConfig {
         Self {
             jobs: super::job_manager::JobManager::new(max_concurrent_jobs(&startup))
                 .with_detached_profile_identity(&startup.server_url),
+            secret_leases: Arc::new(super::secret_leases::SecretLeaseManager::from_env()),
             mcp_gateway: Arc::new(McpGatewayManager::new(&startup.mcp_gateway)),
             plugins: Arc::new(PluginManager::new(&startup, path.clone())),
             coding_agents,
@@ -709,6 +1244,7 @@ impl ReloadableRunnerConfig {
             current: RwLock::new(current),
             reload_lock: Mutex::new(()),
             external_routers: Mutex::new(external_routers),
+            reload_observers: Mutex::new(Vec::new()),
             stopping: AtomicBool::new(false),
         }
     }
@@ -973,7 +1509,11 @@ impl ReloadableRunnerConfig {
                 let mut current = self.current.write().unwrap();
                 self.jobs
                     .commit_concurrency_limit(next_for_commit.max_concurrent_jobs);
+                let committed_policy = next_for_commit.policy.clone();
                 *current = next_for_commit;
+                drop(current);
+                set_global_hot_runner_policy(committed_policy.clone());
+                self.notify_reload_observers(&committed_policy);
             }) {
             Ok(()) => {}
             Err("plugin_reload_busy") => {
@@ -1738,6 +2278,7 @@ pub(crate) fn load_config_with_server_url(
         effective_allowed_roots(&cfg.policy.allowed_roots, cfg.policy.allow_cwd_anywhere)?;
     cfg.policy.allowed_roots = effective;
     validate_managed_worktree_root_config(&cfg.policy)?;
+    validate_sandbox_and_egress(&cfg.policy)?;
     if cfg.project_registry_dir.is_none() {
         cfg.project_registry_dir = Some(default_project_registry_dir()?);
     }

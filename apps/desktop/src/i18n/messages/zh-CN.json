@@ -12,6 +12,7 @@
   "nav.home": "首页",
   "nav.projects": "项目",
   "nav.activity": "活动",
+  "nav.approvals": "审批",
   "nav.settings": "设置",
   "locale.label": "界面语言",
   "appearance.label": "外观",
@@ -513,5 +514,14 @@
   "error.tailscaleAction": "请在 Tailscale 管理控制台检查安装、登录状态、HTTPS 证书和 Funnel 策略，然后重新检查。",
   "error.stage.tailscale_preflight": "Tailscale Funnel 预检",
   "error.publicIngressActiveTitle": "已有另一个公网连接正在运行",
-  "error.publicIngressActiveAction": "请先停止当前正在运行的公网连接，再启动此连接。"
+  "error.publicIngressActiveAction": "请先停止当前正在运行的公网连接，再启动此连接。",
+  "approvals.title": "审批",
+  "approvals.pendingCount": "{{count}} 个待审批请求",
+  "approvals.empty": "没有待审批请求",
+  "approvals.error": "无法加载或更新审批请求。",
+  "approvals.approve": "批准",
+  "approvals.deny": "拒绝",
+  "approvals.expiresIn": "将在 {{time}} 后过期",
+  "approvals.expired": "已过期",
+  "approvals.localOnly": "审批仅适用于本地 WebCodex Server。"
 }

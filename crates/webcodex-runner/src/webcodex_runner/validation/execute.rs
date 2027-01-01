@@ -47,25 +47,27 @@ pub(crate) fn run_bounded(
         .stderr(Stdio::piped())
         .env_remove("PYTHONSTARTUP")
         .env_remove("PYTHONPATH");
+    crate::webcodex_runner::config::scrub_sensitive_env_from_command(&mut command);
 
     // ManagedChild owns the whole validation process tree: a private process
     // group on Unix, a kill-on-close Job Object on Windows.
-    let mut child = match ManagedChild::spawn_background(&mut command) {
-        Ok(child) => child,
-        Err(error) => {
-            return CapturedProcess {
-                exit_code: None,
-                stdout: Vec::new(),
-                stdout_capped: false,
-                stderr_capped: false,
-                stderr_summary: Some(bound_stderr(&format!("spawn failed: {error}"))),
-                duration_ms: start.elapsed().as_millis() as u64,
-                timed_out: false,
-                spawn_error: Some(format!("spawn failed: {error}")),
-                wait_error: None,
-            };
-        }
-    };
+    let mut child =
+        match crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command) {
+            Ok(child) => child,
+            Err(error) => {
+                return CapturedProcess {
+                    exit_code: None,
+                    stdout: Vec::new(),
+                    stdout_capped: false,
+                    stderr_capped: false,
+                    stderr_summary: Some(bound_stderr(&format!("spawn failed: {error}"))),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    timed_out: false,
+                    spawn_error: Some(format!("spawn failed: {error}")),
+                    wait_error: None,
+                };
+            }
+        };
 
     let stdout = child.child_mut().stdout.take();
     let stderr = child.child_mut().stderr.take();

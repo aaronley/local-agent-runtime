@@ -44,6 +44,7 @@ fn request(action: &str, shell_id: &str, command: Option<&str>) -> RunnerRequest
             timeout_secs: Some(5),
             purpose: None,
         }),
+        security_context: None,
     }
 }
 

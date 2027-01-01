@@ -51,10 +51,11 @@ pub async fn runner_ws(req: &mut Request, depot: &mut Depot, res: &mut Response)
     // the HTTP handshake and injects the AuthContext into the depot. We pull
     // it out here because the upgrade callback does not receive a depot.
     let auth = depot.obtain::<crate::auth::AuthContext>().ok().cloned();
+    let db = crate::auth::get_db(depot);
     let upgrade = WebSocketUpgrade::new()
         .max_message_size(WS_MAX_MESSAGE_SIZE)
         .upgrade(req, res, |ws| async move {
-            handle_runner_ws(ws, registry, auth).await;
+            handle_runner_ws(ws, registry, auth, db).await;
         })
         .await;
     if let Err(e) = upgrade {
@@ -68,6 +69,7 @@ async fn handle_runner_ws(
     mut ws: WebSocket,
     registry: Arc<RunnerRegistry>,
     auth: Option<crate::auth::AuthContext>,
+    db: Option<Arc<crate::Database>>,
 ) {
     // 1. Read the first message: it must be a Register envelope.
     let mut register_payload = match read_register(&mut ws).await {
@@ -217,7 +219,7 @@ async fn handle_runner_ws(
     //      The reader adapter translates tungstenite messages into the
     //      transport-neutral `RecvOutcome`.
     let reader = WsReader { stream };
-    crate::runner_session::run_runner_session(
+    crate::runner_session::run_runner_session_with_db(
         crate::runner_session::SessionContext {
             registry: &registry,
             client_id: &client_id,
@@ -230,6 +232,7 @@ async fn handle_runner_ws(
         out_tx,
         reader,
         writer_task,
+        db,
     )
     .await;
     tracing::info!(client_id = %client_id, "Runner WebSocket disconnected");

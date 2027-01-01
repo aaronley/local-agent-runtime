@@ -63,6 +63,8 @@ pub(crate) struct ToolCallCorrelation {
     /// Bounded content-free Job trace captured from Server-held canonical state.
     /// ActionAudit-only; never projected to the model or used as execution authority.
     pub(crate) job_audit: Option<super::job_audit::JobAuditTrace>,
+    /// Canonical auto-authorization event recorded in ActionAudit summary_json.
+    pub(crate) authority_event: Option<serde_json::Value>,
     #[cfg(feature = "experimental-code-mode")]
     pub(crate) code_mode_composition: Option<super::code_mode::CodeModeCompositionSummary>,
 }
@@ -83,6 +85,10 @@ impl ToolCallCorrelation {
         self.job_audit
             .as_ref()
             .and_then(|trace| serde_json::to_value(trace).ok())
+    }
+
+    pub(crate) fn authority_event_summary(&self) -> Option<serde_json::Value> {
+        self.authority_event.clone()
     }
 
     /// Bounded diagnostic-only composition projection for outer ActionAudit.

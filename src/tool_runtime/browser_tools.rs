@@ -150,30 +150,44 @@ impl ToolRuntime {
         recording_session_id: Option<&str>,
         auth: Option<&AuthContext>,
         transport: SessionTransport,
-    ) -> Result<ToolResult, SpecializedGovernanceDenial> {
+        approval_id: Option<&str>,
+    ) -> Result<(ToolResult, super::specialized::SpecializedGatewayMeta), SpecializedGovernanceDenial>
+    {
         let policy = browser_observe_policy(&call);
         let identity = json!({"action": call.action_name()});
+        let business_args = serde_json::to_value(&call).unwrap_or(Value::Null);
         let permit = self
-            .govern_specialized_invocation(
+            .govern_specialized_invocation_on_project_with_approval(
                 "observe_browser",
                 policy,
                 transport,
                 recording_session_id,
                 auth,
                 &identity,
+                None,
+                approval_id,
+                &business_args,
             )
             .await?;
+        let canonical_project = permit.canonical_project().map(str::to_string);
         let result = self
             .dispatch_browser_tool(ToolCall::BrowserObserve(call), auth)
             .await;
         let (dispatch_certainty, failure_kind) = super::specialized::specialized_terminal(&result);
-        self.finish_specialized_invocation(
+        let authority_event = self.finish_specialized_invocation(
             permit,
             result.success,
             dispatch_certainty,
             failure_kind,
         );
-        Ok(result)
+        Ok((
+            result,
+            super::specialized::SpecializedGatewayMeta {
+                result: ToolResult::ok(Value::Null),
+                canonical_project,
+                authority_event,
+            },
+        ))
     }
 
     pub(crate) async fn invoke_browser_act_gateway(
@@ -182,30 +196,44 @@ impl ToolRuntime {
         recording_session_id: Option<&str>,
         auth: Option<&AuthContext>,
         transport: SessionTransport,
-    ) -> Result<ToolResult, SpecializedGovernanceDenial> {
+        approval_id: Option<&str>,
+    ) -> Result<(ToolResult, super::specialized::SpecializedGatewayMeta), SpecializedGovernanceDenial>
+    {
         let policy = browser_act_policy(&call);
         let identity = json!({"action": call.action_name()});
+        let business_args = serde_json::to_value(&call).unwrap_or(Value::Null);
         let permit = self
-            .govern_specialized_invocation(
+            .govern_specialized_invocation_on_project_with_approval(
                 "control_browser",
                 policy,
                 transport,
                 recording_session_id,
                 auth,
                 &identity,
+                None,
+                approval_id,
+                &business_args,
             )
             .await?;
+        let canonical_project = permit.canonical_project().map(str::to_string);
         let result = self
             .dispatch_browser_tool(ToolCall::BrowserAct(call), auth)
             .await;
         let (dispatch_certainty, failure_kind) = super::specialized::specialized_terminal(&result);
-        self.finish_specialized_invocation(
+        let authority_event = self.finish_specialized_invocation(
             permit,
             result.success,
             dispatch_certainty,
             failure_kind,
         );
-        Ok(result)
+        Ok((
+            result,
+            super::specialized::SpecializedGatewayMeta {
+                result: ToolResult::ok(Value::Null),
+                canonical_project,
+                authority_event,
+            },
+        ))
     }
 
     pub(super) async fn dispatch_browser_tool(

@@ -11,7 +11,7 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -23,17 +23,28 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectBasicUIRestrictions, JobObjectCpuRateControlInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessId, OpenThread, ResumeThread, WaitForSingleObject, CREATE_SUSPENDED,
     THREAD_SUSPEND_RESUME,
 };
 
-use crate::{GracefulTermination, SpawnOptions};
+use crate::windows_sandbox::{self, RawProcess, SandboxTeardown};
+use crate::{
+    GracefulTermination, ProcessResourceLimits, ProcessSandboxCapabilities,
+    ProcessSandboxEnforcementLevel, ProcessSandboxMode, SpawnOptions,
+};
 
 /// `Thread32Next` reports this when enumeration reaches the end of the table.
 const ERROR_NO_MORE_FILES: u32 = 18;
@@ -84,11 +95,23 @@ fn process_exited(process: &OwnedHandle, timeout_ms: u32) -> io::Result<bool> {
     }
 }
 
+/// Read-only snapshot of a job's configured limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JobLimitSnapshot {
+    pub limit_flags: u32,
+    pub active_process_limit: u32,
+    pub process_memory_limit: usize,
+    pub job_memory_limit: usize,
+    pub ui_restrictions: u32,
+    pub cpu_rate_control_flags: u32,
+    pub cpu_rate: u32,
+}
+
 /// A private Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` set.
-struct JobObject(OwnedHandle);
+pub(crate) struct JobObject(OwnedHandle);
 
 impl JobObject {
-    fn create() -> io::Result<Self> {
+    pub(crate) fn create() -> io::Result<Self> {
         // SAFETY: unnamed job with default security — both parameters are NULL.
         // The returned handle is checked and then owned by `OwnedHandle`.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -101,17 +124,43 @@ impl JobObject {
         Ok(Self(job))
     }
 
-    fn raw(&self) -> HANDLE {
+    pub(crate) fn raw(&self) -> HANDLE {
         self.0.as_raw_handle() as HANDLE
     }
 
     /// Configure the job so the kernel terminates every contained process when
-    /// the last job handle is closed.
+    /// the last job handle is closed, and apply optional resource limits.
+    #[cfg(test)]
     fn set_limits(&self, silent_child_breakaway: bool) -> io::Result<()> {
+        self.set_limits_with(silent_child_breakaway, None)
+    }
+
+    pub(crate) fn set_limits_with(
+        &self,
+        silent_child_breakaway: bool,
+        limits: Option<&ProcessResourceLimits>,
+    ) -> io::Result<()> {
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if silent_child_breakaway {
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        }
+        if let Some(limits) = limits {
+            if let Some(active) = limits.active_process_limit.filter(|value| *value > 0) {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.BasicLimitInformation.ActiveProcessLimit = active;
+            }
+            if let Some(bytes) = limits.process_memory_bytes.filter(|value| *value > 0) {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                info.ProcessMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
+            }
+            if let Some(bytes) = limits.job_memory_bytes.filter(|value| *value > 0) {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
+            }
+            // Unhandled-exception termination guarantees a stalled crash does
+            // not linger inside the tree.
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
         }
         // SAFETY: `info` is a valid, initialized
         // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of exactly the size this info
@@ -127,11 +176,58 @@ impl JobObject {
         if ok == 0 {
             return Err(win_error("SetInformationJobObject"));
         }
+
+        if limits.is_some_and(|limits| limits.restrict_ui) {
+            let mut ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                    | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                    | JOB_OBJECT_UILIMIT_HANDLES
+                    | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+            };
+            // SAFETY: valid struct and live job handle.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.raw(),
+                    JobObjectBasicUIRestrictions,
+                    &mut ui as *mut _ as *const core::ffi::c_void,
+                    size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(win_error("SetInformationJobObject(UI restrictions)"));
+            }
+        }
+
+        if let Some(percent) = limits
+            .and_then(|limits| limits.cpu_rate_percent)
+            .filter(|percent| (1..=100).contains(percent))
+        {
+            let mut cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+            cpu.ControlFlags =
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+            cpu.Anonymous.CpuRate = percent * 100;
+            // SAFETY: valid struct and live job handle.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.raw(),
+                    JobObjectCpuRateControlInformation,
+                    &cpu as *const _ as *const core::ffi::c_void,
+                    size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(win_error("SetInformationJobObject(CPU rate)"));
+            }
+        }
         Ok(())
     }
 
     /// Assign an already-created process to this job.
-    fn assign(&self, process_handle: HANDLE) -> io::Result<()> {
+    pub(crate) fn assign(&self, process_handle: HANDLE) -> io::Result<()> {
         // SAFETY: both handles are valid open kernel handles for the duration
         // of the call.
         let ok = unsafe { AssignProcessToJobObject(self.raw(), process_handle) };
@@ -142,7 +238,7 @@ impl JobObject {
     }
 
     /// Terminate every process currently in the job.
-    fn terminate(&self, exit_code: u32) -> io::Result<()> {
+    pub(crate) fn terminate(&self, exit_code: u32) -> io::Result<()> {
         // SAFETY: the job handle is valid for the duration of the call.
         let ok = unsafe { TerminateJobObject(self.raw(), exit_code) };
         if ok == 0 {
@@ -171,23 +267,85 @@ impl JobObject {
         }
         Ok(info.ActiveProcesses)
     }
+
+    fn snapshot(&self) -> io::Result<JobLimitSnapshot> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: valid output struct of the exact size for this class.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(win_error("QueryInformationJobObject(extended)"));
+        }
+        let mut ui = JOBOBJECT_BASIC_UI_RESTRICTIONS::default();
+        let ui_ok = unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                JobObjectBasicUIRestrictions,
+                &mut ui as *mut _ as *mut core::ffi::c_void,
+                size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ui_ok == 0 {
+            return Err(win_error("QueryInformationJobObject(UI)"));
+        }
+        let mut cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+        let cpu_ok = unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                JobObjectCpuRateControlInformation,
+                &mut cpu as *mut _ as *mut core::ffi::c_void,
+                size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if cpu_ok == 0 {
+            return Err(win_error("QueryInformationJobObject(CPU rate)"));
+        }
+        Ok(JobLimitSnapshot {
+            limit_flags: info.BasicLimitInformation.LimitFlags,
+            active_process_limit: info.BasicLimitInformation.ActiveProcessLimit,
+            process_memory_limit: info.ProcessMemoryLimit,
+            job_memory_limit: info.JobMemoryLimit,
+            ui_restrictions: ui.UIRestrictionsClass,
+            cpu_rate_control_flags: cpu.ControlFlags,
+            cpu_rate: unsafe { cpu.Anonymous.CpuRate },
+        })
+    }
+}
+
+enum ManagedInner {
+    Std(Child),
+    Raw(RawProcess),
 }
 
 /// A managed child process plus its entire descendant tree.
 ///
-/// The explicit `Drop` implementation closes `job` before the remaining child
-/// handles are released, firing `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` while the
-/// direct child handle is still valid.
+/// The explicit `Drop` implementation terminates the owned tree, tears down
+/// any ephemeral sandbox (ACLs/profile/journal), and closes `job` before the
+/// remaining child handles are released, firing
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` while the direct child handle is still
+/// valid.
 pub struct ManagedChild {
     job: Option<JobObject>,
-    child: Child,
+    inner: ManagedInner,
+    enforcement: ProcessSandboxEnforcementLevel,
+    sandbox: Option<SandboxTeardown>,
 }
 
 impl std::fmt::Debug for ManagedChild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // `std::process::Child` has no `Debug`; print identity only.
         f.debug_struct("ManagedChild")
-            .field("id", &self.child.id())
+            .field("id", &self.id())
+            .field("enforcement", &self.enforcement)
             .finish()
     }
 }
@@ -212,12 +370,78 @@ impl ManagedChild {
     /// Returns [`io::ErrorKind::WouldBlock`] before creating a process if all
     /// startup slots are busy or awaiting confirmation of failed child exit.
     pub fn spawn_with_options(command: &mut Command, options: SpawnOptions) -> io::Result<Self> {
+        Self::spawn_with_policy(command, options)
+    }
+
+    /// Spawn `command` with a complete resource-limit and sandbox policy.
+    pub fn spawn_with_policy(command: &mut Command, options: SpawnOptions) -> io::Result<Self> {
+        let limits = options.resource_limits.clone();
+        let sandbox = options.sandbox.clone();
+        if let Some(spec) = sandbox.as_ref() {
+            if spec.require_os_sandbox && spec.mode != ProcessSandboxMode::OsSandbox {
+                return Err(os_sandbox_unavailable(
+                    "require_os_sandbox is set but sandbox mode is not os_sandbox",
+                ));
+            }
+        }
+
+        match sandbox.as_ref().map(|spec| spec.mode) {
+            Some(ProcessSandboxMode::OsSandbox) => {
+                let spec = sandbox.as_ref().expect("sandbox mode implies spec");
+                match windows_sandbox::spawn_appcontainer(command, &options, spec) {
+                    Ok((raw, teardown)) => {
+                        return Ok(Self::from_raw(raw, teardown));
+                    }
+                    Err(error) => {
+                        if spec.require_os_sandbox {
+                            return Err(os_sandbox_unavailable(&error.to_string()));
+                        }
+                        // Best effort fallback: low-integrity restricted token,
+                        // then plain job-limited spawn, reported honestly.
+                        match windows_sandbox::spawn_restricted_token(command, &options) {
+                            Ok(raw) => {
+                                return Ok(Self::from_raw(
+                                    raw,
+                                    SandboxTeardown::restricted_token(),
+                                ));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+            Some(ProcessSandboxMode::RestrictedToken) => {
+                match windows_sandbox::spawn_restricted_token(command, &options) {
+                    Ok(raw) => {
+                        return Ok(Self::from_raw(raw, SandboxTeardown::restricted_token()));
+                    }
+                    Err(error) => {
+                        // Never silently downgrade an explicit RestrictedToken
+                        // request to ResourceLimitsOnly; fail closed.
+                        return Err(os_sandbox_unavailable(&format!(
+                            "restricted token spawn failed: {error}"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Self::spawn_standard_with_limits(command, options, limits.as_ref())
+    }
+
+    fn spawn_standard_with_limits(
+        command: &mut Command,
+        options: SpawnOptions,
+        limits: Option<&ProcessResourceLimits>,
+    ) -> io::Result<Self> {
+        crate::strip_isolated_env_marker(command);
         let mut slot = reserve_spawn(&SPAWN_SLOTS)?;
         // AppExecLink activation can return a proxy inside the job while the
         // actual program and descendants run outside it. Reject before spawn.
         crate::program::reject_command_app_execution_alias(command)?;
         let job = JobObject::create()?;
-        job.set_limits(options.windows_silent_child_breakaway)?;
+        job.set_limits_with(options.windows_silent_child_breakaway, limits)?;
 
         command.creation_flags(CREATE_SUSPENDED | options.windows_creation_flags);
         let spawn_result = command.spawn();
@@ -233,25 +457,96 @@ impl ManagedChild {
             return Err(cleanup_failed_spawn(child, job, error, &mut slot));
         }
 
+        let enforcement = if limits.is_some_and(|limits| !limits.is_empty()) {
+            ProcessSandboxEnforcementLevel::ResourceLimitsOnly
+        } else {
+            ProcessSandboxEnforcementLevel::None
+        };
         Ok(Self {
             job: Some(job),
-            child,
+            inner: ManagedInner::Std(child),
+            enforcement,
+            sandbox: None,
         })
+    }
+
+    fn from_raw(mut raw: RawProcess, teardown: SandboxTeardown) -> Self {
+        let enforcement = teardown.level;
+        let job = raw.job.take();
+        Self {
+            job,
+            inner: ManagedInner::Raw(raw),
+            enforcement,
+            sandbox: Some(teardown),
+        }
+    }
+
+    /// Enforcement level actually achieved for this child. Never overstates
+    /// kernel isolation.
+    pub fn enforcement_level(&self) -> ProcessSandboxEnforcementLevel {
+        self.enforcement
+    }
+
+    /// Read back the configured job limits (Windows only; tests and
+    /// diagnostics).
+    pub fn job_limit_snapshot(&self) -> io::Result<JobLimitSnapshot> {
+        match &self.job {
+            Some(job) => job.snapshot(),
+            None => Ok(JobLimitSnapshot::default()),
+        }
     }
 
     /// PID of the direct child.
     pub fn id(&self) -> u32 {
-        self.child.id()
+        match &self.inner {
+            ManagedInner::Std(child) => child.id(),
+            ManagedInner::Raw(raw) => raw.pid,
+        }
     }
 
-    /// Borrow the underlying [`Child`].
+    /// Borrow the underlying [`Child`] for an ordinary (non-OS-sandbox) spawn.
+    ///
+    /// Panics if this child was spawned with an OS sandbox backend, which has
+    /// no `std::process::Child`. Use [`ManagedChild::take_stdin`],
+    /// [`ManagedChild::take_stdout`] and [`ManagedChild::take_stderr`] instead.
     pub fn child(&self) -> &Child {
-        &self.child
+        match &self.inner {
+            ManagedInner::Std(child) => child,
+            ManagedInner::Raw(_) => {
+                panic!("os_sandbox child has no std::process::Child; use pipe accessors")
+            }
+        }
     }
 
-    /// Mutably borrow the underlying [`Child`].
+    /// Mutably borrow the underlying [`Child`] for an ordinary spawn.
     pub fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
+        match &mut self.inner {
+            ManagedInner::Std(child) => child,
+            ManagedInner::Raw(_) => {
+                panic!("os_sandbox child has no std::process::Child; use pipe accessors")
+            }
+        }
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        match &mut self.inner {
+            ManagedInner::Std(child) => child.stdin.take(),
+            ManagedInner::Raw(raw) => raw.stdin.take(),
+        }
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        match &mut self.inner {
+            ManagedInner::Std(child) => child.stdout.take(),
+            ManagedInner::Raw(raw) => raw.stdout.take(),
+        }
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        match &mut self.inner {
+            ManagedInner::Std(child) => child.stderr.take(),
+            ManagedInner::Raw(raw) => raw.stderr.take(),
+        }
     }
 
     /// Wait only for the direct child.
@@ -260,12 +555,18 @@ impl ManagedChild {
     /// the job may still be running. To wait for the whole tree, use
     /// [`ManagedChild::wait_tree_exit`].
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait()
+        match &mut self.inner {
+            ManagedInner::Std(child) => child.wait(),
+            ManagedInner::Raw(raw) => raw.wait(),
+        }
     }
 
     /// Non-blocking check for the direct child.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        match &mut self.inner {
+            ManagedInner::Std(child) => child.try_wait(),
+            ManagedInner::Raw(raw) => raw.try_wait(),
+        }
     }
 
     /// Forcefully terminate the entire owned process tree.
@@ -345,10 +646,26 @@ impl ManagedChild {
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
-        // Close the job handle first: with KILL_ON_JOB_CLOSE set, the kernel
-        // terminates every process in the job. Dropping `Child` then releases
-        // the remaining process and pipe handles; Windows has no Unix-style
-        // zombie reaping requirement. This path never waits or runs a command.
+        // Terminate the owned tree first, then wait briefly so sandbox ACL
+        // revocation never races a live child. Never blocks indefinitely.
+        if let Some(job) = &self.job {
+            let _ = job.terminate(1);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                match job.active_processes() {
+                    Ok(0) => break,
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+        if let Some(mut teardown) = self.sandbox.take() {
+            teardown.cleanup();
+        }
+        // Close the job handle: with KILL_ON_JOB_CLOSE set, the kernel
+        // terminates every process in the job. Dropping the inner handles then
+        // releases the remaining process and pipe handles; Windows has no
+        // Unix-style zombie reaping requirement. This path never waits or runs
+        // a command.
         self.job.take();
     }
 }
@@ -379,6 +696,13 @@ fn cleanup_failed_spawn(
         message.push_str(&format!("; child kill: {e}"));
     }
     io::Error::new(error.kind(), message)
+}
+
+fn os_sandbox_unavailable(detail: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("os_sandbox_unavailable: {detail}"),
+    )
 }
 
 /// Locate the initial thread via Toolhelp because stable Rust does not
@@ -473,6 +797,22 @@ fn win_error(context: &'static str) -> io::Error {
 
 fn with_context(context: &'static str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{context}: {error}"))
+}
+
+/// Report the Windows host's probed sandbox capabilities. The probe runs once
+/// and is cached; it is not a compile-time constant.
+pub fn host_sandbox_capabilities() -> ProcessSandboxCapabilities {
+    windows_sandbox::probe_host_sandbox_capabilities()
+}
+
+/// Explicitly probe host sandbox readiness (called once at Runner startup).
+pub fn probe_host_sandbox_capabilities() -> ProcessSandboxCapabilities {
+    windows_sandbox::probe_host_sandbox_capabilities()
+}
+
+/// Sweep sandbox artifacts orphaned by crashed processes.
+pub fn sweep_orphaned_sandboxes(journal_dir: &std::path::Path) -> io::Result<usize> {
+    windows_sandbox::sweep_orphaned_sandboxes(journal_dir)
 }
 
 #[cfg(test)]

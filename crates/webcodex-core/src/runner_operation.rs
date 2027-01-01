@@ -898,6 +898,123 @@ impl RunnerOperation {
     }
 }
 
+/// Exact secret-lease target implied by one decoded Runner operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerExecutionLeaseTarget {
+    pub kind: crate::security_plane::SecretLeaseTargetKind,
+    pub target_id: String,
+    pub project: Option<String>,
+}
+
+fn non_empty_trimmed(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn context_project(context: Option<&ShellJobContext>) -> Option<String> {
+    context
+        .and_then(|context| context.runtime_project_id.as_deref())
+        .and_then(non_empty_trimmed)
+}
+
+/// Derive the exact `(kind, target_id, canonical_project)` lease binding for a
+/// Runner operation. Operations with no lease-bearing target return `None`, so
+/// callers attach/present no lease instead of guessing from project alone.
+pub fn execution_lease_target_for_operation(
+    operation: &RunnerOperation,
+    request_job_id: Option<&str>,
+    request_job_context: Option<&ShellJobContext>,
+) -> Option<RunnerExecutionLeaseTarget> {
+    use crate::security_plane::SecretLeaseTargetKind;
+    let request_project = context_project(request_job_context);
+    let request_job_id = request_job_id.and_then(non_empty_trimmed);
+    let task_target = |project: Option<String>| -> Option<RunnerExecutionLeaseTarget> {
+        let target_id = request_job_id.clone().or_else(|| project.clone())?;
+        Some(RunnerExecutionLeaseTarget {
+            kind: SecretLeaseTargetKind::Task,
+            target_id,
+            project,
+        })
+    };
+    match operation {
+        RunnerOperation::McpGateway(operation) => Some(RunnerExecutionLeaseTarget {
+            kind: SecretLeaseTargetKind::McpProvider,
+            target_id: operation.provider_id().to_string(),
+            project: request_project,
+        }),
+        RunnerOperation::PluginGateway(operation) => {
+            let provider_id = match operation {
+                PluginGatewayRequest::Check { provider_id }
+                | PluginGatewayRequest::ToolsList { provider_id, .. }
+                | PluginGatewayRequest::ToolsCall { provider_id, .. } => provider_id.as_str(),
+                PluginGatewayRequest::Reload
+                | PluginGatewayRequest::ProjectCatalog { .. }
+                | PluginGatewayRequest::ProvidersList => return None,
+            };
+            let project = match operation {
+                PluginGatewayRequest::ToolsCall {
+                    project_target: Some(target),
+                    ..
+                } => non_empty_trimmed(&target.project_id).or_else(|| request_project.clone()),
+                _ => request_project.clone(),
+            };
+            Some(RunnerExecutionLeaseTarget {
+                kind: SecretLeaseTargetKind::NativePlugin,
+                target_id: provider_id.to_string(),
+                project,
+            })
+        }
+        RunnerOperation::CodingAgent(operation) => {
+            let (provider_id, _) = operation.provider_binding()?;
+            let project = match operation {
+                CodingAgentRequest::Start(request) => {
+                    non_empty_trimmed(&request.runtime_project_id)
+                }
+                CodingAgentRequest::Diagnose(request) => {
+                    non_empty_trimmed(&request.runtime_project_id)
+                }
+                CodingAgentRequest::Observe(_) | CodingAgentRequest::Cancel(_) => None,
+            }
+            .or(request_project);
+            Some(RunnerExecutionLeaseTarget {
+                kind: SecretLeaseTargetKind::AcpAgent,
+                target_id: provider_id.to_string(),
+                project,
+            })
+        }
+        RunnerOperation::RunShell(operation) => {
+            let project = context_project(operation.job_context.as_ref()).or(request_project);
+            task_target(project)
+        }
+        RunnerOperation::RunProcess(_)
+        | RunnerOperation::RunScript(_)
+        | RunnerOperation::RunInternalPosixScript(_)
+        | RunnerOperation::RunSkillResource(_)
+        | RunnerOperation::Validation { .. } => task_target(request_project),
+        RunnerOperation::PersistentShell(operation) => {
+            let project = context_project(operation.job_context.as_ref())
+                .or_else(|| non_empty_trimmed(&operation.request.runtime_project_id))
+                .or(request_project);
+            task_target(project)
+        }
+        RunnerOperation::Job(operation) => {
+            let project = context_project(operation.context()).or(request_project);
+            let target_id = non_empty_trimmed(operation.job_id()).or_else(|| project.clone())?;
+            Some(RunnerExecutionLeaseTarget {
+                kind: SecretLeaseTargetKind::Task,
+                target_id,
+                project,
+            })
+        }
+        RunnerOperation::JobInput(operation) => Some(RunnerExecutionLeaseTarget {
+            kind: SecretLeaseTargetKind::Task,
+            target_id: operation.job_id.clone(),
+            project: non_empty_trimmed(&operation.project).or(request_project),
+        }),
+        _ => None,
+    }
+}
+
 impl RunnerRequest {
     /// Decode and validate the V2 optional-field bag into one canonical closed
     /// semantic operation. Explicit unknown kinds and conflicting payloads fail
@@ -905,6 +1022,17 @@ impl RunnerRequest {
     /// because the historical serde default remains on `RunnerRequest.kind`.
     pub fn decode_operation(&self) -> Result<RunnerOperation, String> {
         decode_operation(self)
+    }
+
+    /// Exact secret-lease target for this request, derived from the decoded
+    /// operation and its safe job context. Invalid decoded requests attach none.
+    pub fn execution_lease_target(&self) -> Option<RunnerExecutionLeaseTarget> {
+        let operation = self.decode_operation().ok()?;
+        execution_lease_target_for_operation(
+            &operation,
+            self.job_id.as_deref(),
+            self.job_context.as_ref(),
+        )
     }
 
     pub fn decode_invocation(&self) -> Result<RunnerInvocation, String> {
@@ -969,6 +1097,7 @@ fn empty_wire(metadata: RunnerInvocationMetadata, kind: &str, timeout_secs: u64)
         mcp_gateway: None,
         plugin_gateway: None,
         coding_agent: None,
+        security_context: None,
     }
 }
 

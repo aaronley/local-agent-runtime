@@ -16,6 +16,7 @@ pub fn managed_spawn_options(silent_child_breakaway: bool) -> SpawnOptions {
     SpawnOptions {
         windows_creation_flags: CREATE_NO_WINDOW,
         windows_silent_child_breakaway: silent_child_breakaway,
+        ..SpawnOptions::default()
     }
 }
 

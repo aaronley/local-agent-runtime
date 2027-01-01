@@ -13,6 +13,14 @@ pub(crate) const AUTHORITY_MODE_ENV: &str = "WEBCODEX_AUTHORITY_MODE";
 /// Retired setting detected only to fail closed, never translated or ignored.
 pub(crate) const LEGACY_PERMISSION_MODE_ENV: &str = "WEBCODEX_PERMISSION_MODE";
 
+/// Orthogonal security profile (`standard` | `guarded`).
+pub(crate) const SECURITY_PROFILE_ENV: &str = "WEBCODEX_SECURITY_PROFILE";
+
+/// Orthogonal human approval gate mode (`off` | `high_risk` | `all_consequential`).
+pub(crate) const APPROVAL_GATE_ENV: &str = "WEBCODEX_APPROVAL_GATE";
+
+pub(crate) use webcodex_core::security_plane::{HumanApprovalGateMode, SecurityProfile};
+
 /// Canonical authority mode (soft policy; never overrides hard safety).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthorityMode {

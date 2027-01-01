@@ -186,6 +186,7 @@ async fn pump_exit_terminates_pending_reader_and_reconciles_exact_connection() {
                 PendingReader,
                 writer_task,
                 pump_task,
+                None,
             ),
         )
         .await
@@ -222,6 +223,7 @@ async fn pump_task_panic_terminates_session() {
             PendingReader,
             writer_task,
             pump_task,
+            None,
         ),
     )
     .await

@@ -34,6 +34,7 @@ pub(crate) mod context_projection;
 mod continuation_feedback;
 pub(crate) mod control_sidecar;
 pub(crate) mod conversation_import;
+pub(crate) mod data_egress;
 mod discovery_tools;
 mod dispatch;
 mod docx_document;

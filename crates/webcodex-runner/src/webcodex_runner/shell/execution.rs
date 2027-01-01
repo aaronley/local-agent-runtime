@@ -141,13 +141,75 @@ fn execute_configured_command_impl(
         // receive a closed/null input handle instead.
         cmd.stdin(Stdio::null());
     }
+    // Per-task temp directory with deterministic cleanup on every exit path.
+    struct TaskTempDirGuard(PathBuf);
+    impl Drop for TaskTempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let task_temp = policy
+        .create_task_temp_dir(Some(cwd_path), "shell")
+        .ok()
+        .map(|path| {
+            cmd.env("TMPDIR", &path)
+                .env("TEMP", &path)
+                .env("TMP", &path);
+            let path_for_guard = path.clone();
+            (path, TaskTempDirGuard(path_for_guard))
+        });
+    let mut extra_writable = Vec::new();
+    if let Some((path, _)) = &task_temp {
+        extra_writable.push(path.clone());
+    }
+    // Non-AppContainer modes cannot enforce a host allowlist at the kernel
+    // level. When the operator configured an Allowlist/PublicOnly egress
+    // policy, mediate shell egress through the authenticated local proxy and
+    // drop it as soon as the command exits.
+    let _egress_proxy = if matches!(
+        policy.egress.mode,
+        webcodex_core::egress_policy::EgressMode::Allowlist
+            | webcodex_core::egress_policy::EgressMode::PublicOnly
+    ) && policy.sandbox.mode
+        != webcodex_core::security_plane::SandboxMode::OsSandbox
+    {
+        match crate::webcodex_runner::egress_proxy::EgressProxy::start(policy.egress_policy()) {
+            Ok(proxy) => {
+                let proxy_url = proxy.proxy_url();
+                cmd.env("HTTP_PROXY", &proxy_url)
+                    .env("HTTPS_PROXY", &proxy_url)
+                    .env("ALL_PROXY", &proxy_url)
+                    .env("http_proxy", &proxy_url)
+                    .env("https_proxy", &proxy_url)
+                    .env("all_proxy", &proxy_url)
+                    .env("NO_PROXY", "")
+                    .env("no_proxy", "");
+                Some(proxy)
+            }
+            Err(error) => {
+                drop(task_temp);
+                return ShellCommandResult::not_started(CommandResult {
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                    duration_ms: Some(start.elapsed().as_millis() as u64),
+                    error: Some(format!(
+                        "{spawn_error_prefix}: egress_proxy_unavailable: {error}"
+                    )),
+                });
+            }
+        }
+    } else {
+        None
+    };
+    let spawn_options = policy.spawn_options(Some(cwd_path), extra_writable);
     // ManagedChild owns the whole process tree: a private process group on
-    // Unix, a kill-on-close Job Object on Windows. `child_mut()` below only
-    // accesses pipe handles; every termination still uses the managed tree.
-    let spawn = ManagedChild::spawn_background(&mut cmd);
+    // Unix, a kill-on-close Job Object on Windows.
+    let spawn = ManagedChild::spawn_with_policy(&mut cmd, spawn_options);
     let mut child = match spawn {
         Ok(child) => child,
         Err(error) => {
+            drop(task_temp);
             return ShellCommandResult::not_started(CommandResult {
                 exit_code: None,
                 stdout: None,
@@ -157,6 +219,9 @@ fn execute_configured_command_impl(
             });
         }
     };
+    if stdin.is_none() {
+        drop(child.take_stdin());
+    }
     // Structured execution must drain both OS pipes for the entire child
     // lifetime. Starting independent bounded readers before any lifecycle wait
     // prevents either stdout or stderr pipe capacity from throttling the child,
@@ -179,7 +244,7 @@ fn execute_configured_command_impl(
         on_started();
     }
     let mut stdin_writer = match stdin {
-        Some(input) => match child.child_mut().stdin.take() {
+        Some(input) => match child.take_stdin() {
             Some(mut child_stdin) => {
                 let input = input.as_bytes().to_vec();
                 let (tx, rx) = mpsc::sync_channel(1);

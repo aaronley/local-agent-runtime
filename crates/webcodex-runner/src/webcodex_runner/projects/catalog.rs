@@ -215,12 +215,12 @@ pub(crate) fn find_project_shell_context_by_id(
 }
 
 #[derive(Debug)]
-pub(super) struct BoundedGitOutput {
-    pub(super) status: std::process::ExitStatus,
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
-    pub(super) stdout_capped: bool,
-    pub(super) stderr_capped: bool,
+pub(crate) struct BoundedGitOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_capped: bool,
+    pub(crate) stderr_capped: bool,
 }
 
 fn spawn_bounded_git_reader(
@@ -360,7 +360,7 @@ pub(super) fn run_git_bounded(
 /// being hardcoded to `"git"`, so lifecycle tests can drive a cross-platform
 /// fixture binary through the same bounded tree lifecycle. Production always
 /// calls [`run_git_bounded`], which passes `"git"`.
-pub(super) fn run_git_bounded_with_program(
+pub(crate) fn run_git_bounded_with_program(
     program: &str,
     path: &Path,
     args: &[&str],
@@ -377,13 +377,15 @@ pub(super) fn run_git_bounded_with_program(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::webcodex_runner::config::scrub_sensitive_env_from_command(&mut command);
     // ManagedChild owns the whole Git process tree: a private process group on
     // Unix, a kill-on-close Job Object on Windows. Spawn remains direct process
     // spawning with the standard Command spawn failure semantics.
-    let mut child = match ManagedChild::spawn_background(&mut command) {
-        Ok(child) => child,
-        Err(error) => return Err(format!("failed to spawn git: {error}")),
-    };
+    let mut child =
+        match crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command) {
+            Ok(child) => child,
+            Err(error) => return Err(format!("failed to spawn git: {error}")),
+        };
     let Some(stdout) = child.child_mut().stdout.take() else {
         let cleanup_deadline = Instant::now() + PROJECT_GIT_CLEANUP_TIMEOUT;
         let _ = terminate_project_git_tree(&mut child, cleanup_deadline);

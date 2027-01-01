@@ -9,6 +9,14 @@ use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Shared project-identifier bounds: 1..=256 printable non-control bytes.
+pub(crate) fn is_valid_project_identifier(project: &str) -> bool {
+    let project = project.trim();
+    !project.is_empty()
+        && project.len() <= 256
+        && !project.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+}
+
 mod accounts;
 mod activity;
 mod admin_project_lifecycle;
@@ -16,9 +24,13 @@ mod agent_attention;
 mod agent_task;
 mod agent_wait;
 mod agent_wake;
+mod approvals;
 mod artifact_handoff;
 mod audit;
 mod audit_cleanup;
+mod egress_audit;
+mod project_security_policy;
+mod secret_leases;
 pub use audit_cleanup::{clean_runtime_status_audit, AuditCleanupMode, AuditCleanupReport};
 mod trace_query;
 pub use trace_query::{ToolTraceCallRecord, ToolTraceQueryFilter};
@@ -104,6 +116,11 @@ pub use self::agent_wake::{
     AgentWakeEnvelope, AgentWakeExplicitActivation, AgentWakePrepared, AgentWakeRecord,
     AgentWakeState, AGENT_WAKE_CONSUME_TOKEN_PREFIX, AGENT_WAKE_ID_PREFIX,
 };
+pub use self::approvals::{
+    bound_redacted_action_summary, ApprovalConsumeError, ApprovalStoreError, NewPendingApproval,
+    APPROVAL_RETENTION_SECS, DEFAULT_APPROVAL_TTL_SECS, MAX_ACTION_SUMMARY_BYTES,
+    MAX_APPROVAL_LIST_LIMIT, MAX_APPROVAL_TTL_SECS,
+};
 pub use self::artifact_handoff::{
     ArtifactHandoffAcceptance, ArtifactHandoffAcceptanceClaim, ArtifactHandoffAcceptanceOutcome,
     ArtifactHandoffAcceptanceState, ArtifactHandoffGrant, ArtifactHandoffGrantState,
@@ -124,6 +141,10 @@ pub use self::communication::{
     NewConversationMessage, MAX_COMMUNICATION_LIST_LIMIT, MAX_DURABLE_AGENTS,
 };
 pub(crate) use self::connection_observation::StoreDomain;
+pub use self::egress_audit::{
+    EGRESS_AUDIT_RETENTION_SECS, MAX_EGRESS_AUDIT_LIST_LIMIT, MAX_EGRESS_AUDIT_RULE_IDS,
+    MAX_RETAINED_EGRESS_AUDIT_ROWS,
+};
 pub use self::goal::{
     GoalCorrelation, GoalCorrelationKind, GoalDetail, GoalLifecycle, GoalMutation, GoalPage,
     GoalPatch, GoalStoreError, GoalSummary, NewGoal, GOAL_ID_PREFIX, MAX_GOAL_CORRELATIONS,
@@ -167,6 +188,10 @@ pub use self::peer_collaboration::{
     MAX_PEER_MESSAGE_LIMIT,
 };
 pub use self::project_reference::{ProjectReferenceRecord, ProjectReferenceStoreError};
+pub use self::secret_leases::{
+    NewSecretLease, SecretLeaseError, DEFAULT_SECRET_LEASE_TTL_SECS, MAX_SECRET_LEASE_LIST_LIMIT,
+    MAX_SECRET_LEASE_TTL_SECS,
+};
 pub use self::server_instance::ServerInstanceGuard;
 pub use self::store_primitives::{
     CommunicationPrincipal, CommunicationStoreError, COMMUNICATION_PRINCIPAL_DIGEST_PREFIX,
@@ -239,7 +264,7 @@ impl Database {
         )
     }
 
-    pub(crate) fn state_path(&self) -> &Path {
+    pub fn state_path(&self) -> &Path {
         &self.state_path
     }
 }

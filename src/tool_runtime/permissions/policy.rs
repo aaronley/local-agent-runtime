@@ -4,8 +4,9 @@
 //! implemented here and must never be weakened by mode choice.
 
 use super::model::{
-    new_permission_decision, AuthorityMode, AuthorityModeParseError, PermissionDecision,
-    PermissionOutcome, AUTHORITY_MODE_ENV, LEGACY_PERMISSION_MODE_ENV,
+    new_permission_decision, AuthorityMode, AuthorityModeParseError, HumanApprovalGateMode,
+    PermissionDecision, PermissionOutcome, SecurityProfile, APPROVAL_GATE_ENV, AUTHORITY_MODE_ENV,
+    LEGACY_PERMISSION_MODE_ENV, SECURITY_PROFILE_ENV,
 };
 use serde_json::{json, Value};
 
@@ -164,6 +165,114 @@ pub(crate) fn resolve_authority_mode(
     }
 }
 
+/// Orthogonal security profile + human approval gate configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EffectiveSecurityGateConfig {
+    Active {
+        profile: SecurityProfile,
+        gate: HumanApprovalGateMode,
+    },
+    Invalid {
+        reason: String,
+    },
+}
+
+impl EffectiveSecurityGateConfig {
+    pub(crate) fn from_env() -> Self {
+        let read = |name| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err("<non-utf8>".to_string()),
+        };
+        let profile = match read(SECURITY_PROFILE_ENV) {
+            Ok(value) => value,
+            Err(value) => return Self::invalid(SECURITY_PROFILE_ENV, &value),
+        };
+        let gate = match read(APPROVAL_GATE_ENV) {
+            Ok(value) => value,
+            Err(value) => return Self::invalid(APPROVAL_GATE_ENV, &value),
+        };
+        Self::from_values(profile.as_deref(), gate.as_deref())
+    }
+
+    fn invalid(env: &str, value: &str) -> Self {
+        let code = if env == SECURITY_PROFILE_ENV {
+            "invalid_security_profile"
+        } else {
+            "invalid_approval_gate"
+        };
+        Self::Invalid {
+            reason: format!("{code}:{value}"),
+        }
+    }
+
+    pub(crate) fn from_values(profile_raw: Option<&str>, gate_raw: Option<&str>) -> Self {
+        let profile = match profile_raw.map(str::trim).filter(|v| !v.is_empty()) {
+            None => SecurityProfile::Standard,
+            Some("standard") => SecurityProfile::Standard,
+            Some("guarded") => SecurityProfile::Guarded,
+            Some(other) => return Self::invalid(SECURITY_PROFILE_ENV, other),
+        };
+        let explicit_gate = gate_raw.map(str::trim).filter(|v| !v.is_empty());
+        let gate = match (explicit_gate, profile) {
+            (Some("off"), SecurityProfile::Guarded) => {
+                return Self::Invalid {
+                    reason: "invalid_approval_gate:guarded_requires_gate".to_string(),
+                }
+            }
+            (Some("off"), _) => HumanApprovalGateMode::Off,
+            (Some("high_risk"), _) => HumanApprovalGateMode::HighRisk,
+            (Some("all_consequential"), _) => HumanApprovalGateMode::AllConsequential,
+            (Some(other), _) => return Self::invalid(APPROVAL_GATE_ENV, other),
+            (None, SecurityProfile::Guarded) => HumanApprovalGateMode::HighRisk,
+            (None, SecurityProfile::Standard) => HumanApprovalGateMode::Off,
+        };
+        Self::Active { profile, gate }
+    }
+
+    pub(crate) fn standard() -> Self {
+        Self::Active {
+            profile: SecurityProfile::Standard,
+            gate: HumanApprovalGateMode::Off,
+        }
+    }
+
+    pub(crate) fn profile_name(&self) -> &str {
+        match self {
+            Self::Active { profile, .. } => match profile {
+                SecurityProfile::Standard => "standard",
+                SecurityProfile::Guarded => "guarded",
+            },
+            Self::Invalid { .. } => "invalid",
+        }
+    }
+
+    pub(crate) fn gate_name(&self) -> &str {
+        match self {
+            Self::Active { gate, .. } => match gate {
+                HumanApprovalGateMode::Off => "off",
+                HumanApprovalGateMode::HighRisk => "high_risk",
+                HumanApprovalGateMode::AllConsequential => "all_consequential",
+            },
+            Self::Invalid { .. } => "invalid",
+        }
+    }
+
+    pub(crate) fn gate(&self) -> Option<HumanApprovalGateMode> {
+        match self {
+            Self::Active { gate, .. } => Some(*gate),
+            Self::Invalid { .. } => None,
+        }
+    }
+
+    pub(crate) fn invalid_reason(&self) -> Option<&str> {
+        match self {
+            Self::Active { .. } => None,
+            Self::Invalid { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
 /// Apply mode policy for a permission-bearing tool call.
 ///
 /// Caller must already have determined that the tool requires permission.
@@ -211,6 +320,7 @@ pub(crate) fn decide_for_required_tool(
 /// startup / health surfaces). Never exposes tokens or raw policy internals.
 pub(crate) fn authority_profile_payload_for(config: &EffectiveAuthorityConfig) -> Value {
     let auto = config.auto_authorize();
+    let gate = EffectiveSecurityGateConfig::from_env();
     json!({
         "mode": config.mode_name(),
         "source": config.source().as_str(),
@@ -224,6 +334,8 @@ pub(crate) fn authority_profile_payload_for(config: &EffectiveAuthorityConfig) -
         // user's task explicitly includes that action and target.
         "release": if auto { "user_task_scoped" } else { "human_approval" },
         "human_approval_required": config.human_approval_required(),
+        "security_profile": gate.profile_name(),
+        "approval_gate": gate.gate_name(),
     })
 }
 

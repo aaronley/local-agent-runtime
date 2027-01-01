@@ -394,7 +394,7 @@ async fn handle_quic_connection(
     // 7-9. Pump, reader loop, and teardown are shared with the WebSocket
     //      transport. The reader adapter wraps the QUIC receive stream.
     let reader = QuicReader { recv };
-    crate::runner_session::run_runner_session(
+    crate::runner_session::run_runner_session_with_db(
         crate::runner_session::SessionContext {
             registry: &registry,
             client_id: &client_id,
@@ -407,6 +407,7 @@ async fn handle_quic_connection(
         out_tx,
         reader,
         writer_task,
+        db,
     )
     .await;
     // The shared session has already drained/stopped its stream writer and

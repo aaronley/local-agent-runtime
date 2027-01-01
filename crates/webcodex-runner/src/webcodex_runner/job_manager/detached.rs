@@ -313,6 +313,18 @@ impl JobManager {
         if !matches!(operation, RunnerJobOperation::StartDetachedProcess(_)) {
             unreachable!("detached Job starter received non-detached operation");
         }
+        if policy.sandbox.require_os_sandbox {
+            // Detached payloads break away from the Runner Job/tree and cannot
+            // be enclosed in an AppContainer; fail closed instead of running
+            // unsandboxed when the operator requires an OS sandbox.
+            self.fail_job(
+                &operation,
+                "detached_os_sandbox_unsupported".to_string(),
+                None,
+            );
+            self.start_available_queued();
+            return;
+        }
         let (stop_requested, runner_instance_id) = {
             let _lifecycle = lock_unpoison(&self.lifecycle);
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -398,6 +410,7 @@ impl JobManager {
                     stdin: request.stdin.clone(),
                     env: prepared.env,
                     timeout_secs: prepared.timeout_secs,
+                    resource_limits: Some(policy.core_resource_limits()),
                 },
             };
             let outcome = match handoff_detached_job(&store, detached_request) {

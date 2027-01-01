@@ -14,7 +14,7 @@ use base64::{engine::general_purpose, Engine as _};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -33,6 +33,25 @@ const AUTO_SNAPSHOT_COMPACT_NODES: usize = 128;
 const DEFAULT_SNAPSHOT_DEPTH: u32 = 32;
 const ACTION_STABILITY_TIMEOUT: Duration = Duration::from_millis(1500);
 
+thread_local! {
+    static REQUEST_EGRESS_POLICIES: std::cell::RefCell<Vec<webcodex_core::egress_policy::EgressPolicy>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn request_egress_policy_override() -> Option<webcodex_core::egress_policy::EgressPolicy> {
+    REQUEST_EGRESS_POLICIES.with(|stack| stack.borrow().last().cloned())
+}
+
+struct RequestEgressPolicyGuard;
+
+impl Drop for RequestEgressPolicyGuard {
+    fn drop(&mut self) {
+        REQUEST_EGRESS_POLICIES.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct BrowserSupervisor {
     // Stop and join the shared worker before the final owner drops Browser state.
@@ -41,6 +60,7 @@ pub struct BrowserSupervisor {
     factory: Arc<dyn BackendFactory>,
     shutting_down: Arc<AtomicBool>,
     bridge: Option<Arc<crate::bridge::BridgeServer>>,
+    egress_policy: Arc<RwLock<Option<webcodex_core::egress_policy::EgressPolicy>>>,
 }
 
 struct SupervisorState {
@@ -78,6 +98,7 @@ struct BrowserRuntime {
     completed_user_handoffs: HashSet<(String, String)>,
     needs_handoff_snapshot: bool,
     handoff_snapshot_pages: HashSet<String>,
+    egress_policy: Option<webcodex_core::egress_policy::EgressPolicy>,
 }
 
 impl std::fmt::Debug for BrowserSupervisor {
@@ -130,7 +151,8 @@ impl BrowserSupervisor {
         })?;
         let lease = bridge.attach(attachment_id, Instant::now() + crate::REQUEST_TIMEOUT)?;
         let browser_id = opaque_id("browser");
-        let runtime = BrowserRuntime::new(crate::cdp::attach_external(lease));
+        let mut runtime = BrowserRuntime::new(crate::cdp::attach_external(lease));
+        runtime.egress_policy = self.effective_launch_egress_policy();
         let summary = BrowserSummary {
             browser_id: browser_id.clone(),
             ownership: runtime.backend.ownership(),
@@ -155,7 +177,52 @@ impl BrowserSupervisor {
             factory,
             shutting_down,
             bridge: None,
+            egress_policy: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attach an egress policy enforced on initial navigation, post-redirect
+    /// final URLs, and newly observed targets/popups.
+    pub fn with_egress_policy(self, policy: webcodex_core::egress_policy::EgressPolicy) -> Self {
+        self.set_egress_policy(Some(policy));
+        self
+    }
+
+    /// Replace the Runner policy egress policy for future launches and all
+    /// live Browser runtimes without restarting the supervisor.
+    pub fn set_egress_policy(&self, policy: Option<webcodex_core::egress_policy::EgressPolicy>) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *self
+            .egress_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy.clone();
+        for runtime in state.browsers.values_mut() {
+            runtime.egress_policy = policy.clone();
+        }
+    }
+
+    /// Apply a per-request security-context egress override for the duration of
+    /// one Browser operation on this thread.
+    pub fn with_request_egress_policy<T>(
+        &self,
+        policy: Option<webcodex_core::egress_policy::EgressPolicy>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let Some(policy) = policy else {
+            return f();
+        };
+        REQUEST_EGRESS_POLICIES.with(|stack| stack.borrow_mut().push(policy));
+        let _guard = RequestEgressPolicyGuard;
+        f()
+    }
+
+    fn effective_launch_egress_policy(&self) -> Option<webcodex_core::egress_policy::EgressPolicy> {
+        request_egress_policy_override().or_else(|| {
+            self.egress_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
     }
 
     pub fn available(&self) -> bool {
@@ -213,7 +280,8 @@ impl BrowserSupervisor {
             None => self.factory.launch()?,
         };
         let browser_id = opaque_id("browser");
-        let runtime = BrowserRuntime::new(backend);
+        let mut runtime = BrowserRuntime::new(backend);
+        runtime.egress_policy = self.effective_launch_egress_policy();
         let summary = BrowserSummary {
             browser_id: browser_id.clone(),
             ownership: runtime.backend.ownership(),
@@ -252,6 +320,7 @@ impl BrowserSupervisor {
             .get_mut(browser_id)
             .ok_or_else(|| stale_browser(browser_id))?;
         let observed = runtime.backend.pages()?;
+        runtime.enforce_egress_on_pages(&observed)?;
         runtime.reconcile_pages(observed.clone());
         Ok(observed
             .into_iter()
@@ -315,6 +384,13 @@ impl BrowserSupervisor {
                 Some("pages"),
             )
         })?;
+        runtime
+            .enforce_egress_on_pages(&pages)
+            .map_err(|mut error| {
+                error.execution_state = ExecutionState::Completed;
+                error.recovery_action = Some("pages");
+                error
+            })?;
         runtime.reconcile_pages(pages.clone());
         let page = pages
             .into_iter()
@@ -744,13 +820,16 @@ impl BrowserSupervisor {
             .browsers
             .get_mut(browser_id)
             .ok_or_else(|| stale_browser(browser_id))?;
+        runtime.enforce_egress_url(url)?;
         runtime.admit_automatic_effect(Some(page_id))?;
         let target_id = runtime.page_target(page_id)?;
         // Navigation can replace the document. Fence prior element authority before
         // dispatch; uncertain outcomes remain stale rather than silently retargeting.
         runtime.invalidate_elements_for_page(page_id);
         runtime.backend.navigate(&target_id, url)?;
-        Ok(runtime.wait_after_effect(&target_id))
+        let stability = runtime.wait_after_effect(&target_id);
+        runtime.enforce_egress_post_effect()?;
+        Ok(stability)
     }
 
     pub fn reload(&self, browser_id: &str, page_id: &str) -> BrowserResult<BrowserStability> {
@@ -764,7 +843,9 @@ impl BrowserSupervisor {
         let target_id = runtime.page_target(page_id)?;
         runtime.invalidate_elements_for_page(page_id);
         runtime.backend.reload(&target_id)?;
-        Ok(runtime.wait_after_effect(&target_id))
+        let stability = runtime.wait_after_effect(&target_id);
+        runtime.enforce_egress_post_effect()?;
+        Ok(stability)
     }
 
     pub fn click(
@@ -921,7 +1002,9 @@ impl BrowserSupervisor {
         let target_id = runtime.page_target(page_id)?;
         runtime.refresh_document_fence(page_id, &target_id)?;
         runtime.backend.key(&target_id, key)?;
-        Ok(runtime.wait_after_effect(&target_id))
+        let stability = runtime.wait_after_effect(&target_id);
+        runtime.enforce_egress_post_effect()?;
+        Ok(stability)
     }
 
     pub fn close_page(&self, browser_id: &str, page_id: &str) -> BrowserResult<()> {
@@ -1129,6 +1212,10 @@ impl BrowserSupervisor {
                 error.execution_state = ExecutionState::Completed;
                 result.stopped_at_index = Some(operations.len() - 1);
                 result.error = Some(error);
+            } else if let Err(mut error) = runtime.enforce_egress_post_effect() {
+                error.execution_state = ExecutionState::Completed;
+                result.stopped_at_index = Some(operations.len().saturating_sub(1));
+                result.error = Some(error);
             }
         }
         result.needs_snapshot =
@@ -1163,7 +1250,9 @@ impl BrowserSupervisor {
             &target_id,
             element.backend_node_id,
         )?;
-        Ok(runtime.wait_after_effect(&target_id))
+        let stability = runtime.wait_after_effect(&target_id);
+        runtime.enforce_egress_post_effect()?;
+        Ok(stability)
     }
 
     fn reject_if_shutting_down(&self) -> BrowserResult<()> {
@@ -1255,6 +1344,7 @@ impl BrowserRuntime {
             completed_user_handoffs: HashSet::new(),
             needs_handoff_snapshot: false,
             handoff_snapshot_pages: HashSet::new(),
+            egress_policy: None,
         }
     }
 
@@ -1270,6 +1360,41 @@ impl BrowserRuntime {
                 waited_ms: 0,
                 reason: "observation_failed".to_string(),
             })
+    }
+
+    fn active_egress_policy(&self) -> Option<webcodex_core::egress_policy::EgressPolicy> {
+        request_egress_policy_override().or_else(|| self.egress_policy.clone())
+    }
+
+    fn enforce_egress_url(&self, url: &str) -> BrowserResult<()> {
+        if let Some(policy) = self.active_egress_policy() {
+            crate::types::resolve_and_validate_egress_url(&policy, url)?;
+        }
+        Ok(())
+    }
+
+    fn enforce_egress_on_pages(&self, pages: &[BackendPage]) -> BrowserResult<()> {
+        if self.active_egress_policy().is_none() {
+            return Ok(());
+        }
+        for page in pages {
+            self.enforce_egress_url(&page.url)?;
+        }
+        Ok(())
+    }
+
+    /// Post-effect enforcement catches redirects and popups that reached a
+    /// blocked egress target after the effect was dispatched.
+    fn enforce_egress_post_effect(&mut self) -> BrowserResult<()> {
+        if self.active_egress_policy().is_none() {
+            return Ok(());
+        }
+        let pages = self.backend.pages()?;
+        self.enforce_egress_on_pages(&pages).map_err(|mut error| {
+            error.execution_state = ExecutionState::Completed;
+            error.recovery_action = Some("pages");
+            error
+        })
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -1678,6 +1803,7 @@ mod tests {
     #[derive(Default)]
     struct FakeFactory {
         launches: AtomicUsize,
+        navigate_redirect_to: Option<String>,
     }
 
     impl BackendFactory for FakeFactory {
@@ -1687,7 +1813,9 @@ mod tests {
 
         fn launch(&self) -> BrowserResult<Box<dyn BrowserBackend>> {
             self.launches.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(FakeBackend::new()))
+            let mut backend = FakeBackend::new();
+            backend.navigate_redirect_to = self.navigate_redirect_to.clone();
+            Ok(Box::new(backend))
         }
     }
 
@@ -1711,6 +1839,7 @@ mod tests {
         managed: bool,
         control_state_page: bool,
         iframe_control_state: bool,
+        navigate_redirect_to: Option<String>,
     }
 
     impl FakeBackend {
@@ -1727,7 +1856,7 @@ mod tests {
                 pages: vec![BackendPage {
                     target_id: "private-target".to_string(),
                     title: "Fixture".to_string(),
-                    url: "https://example.test/?private=query".to_string(),
+                    url: "https://1.1.1.1/?private=query".to_string(),
                     document_id: "doc-1".to_string(),
                 }],
                 document_generation: 1,
@@ -1744,6 +1873,7 @@ mod tests {
                 managed: false,
                 control_state_page: false,
                 iframe_control_state: false,
+                navigate_redirect_to: None,
             }
         }
 
@@ -2155,6 +2285,11 @@ mod tests {
             for page in &mut self.pages {
                 page.document_id = format!("doc-{}", self.document_generation);
             }
+            if let Some(redirect) = &self.navigate_redirect_to {
+                if let Some(page) = self.pages.first_mut() {
+                    page.url = redirect.clone();
+                }
+            }
             Ok(())
         }
         fn reload(&mut self, _target_id: &str) -> BrowserResult<()> {
@@ -2540,6 +2675,46 @@ mod tests {
 
     fn fixture() -> BrowserSupervisor {
         BrowserSupervisor::with_factory(Arc::new(FakeFactory::default()))
+    }
+
+    #[test]
+    fn egress_policy_rejects_redirect_to_blocked_host() {
+        use webcodex_core::egress_policy::{EgressHostRule, EgressMode, EgressPolicy};
+        let factory = FakeFactory {
+            navigate_redirect_to: Some("https://169.254.169.254/latest/meta-data/".to_string()),
+            ..FakeFactory::default()
+        };
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            // Literal public IP avoids coupling this redirect test to ambient
+            // DNS resolution; allowlisted domain resolution is covered by the
+            // dedicated DNS egress tests.
+            allowed_hosts: vec![EgressHostRule::new("1.1.1.1", Vec::new())],
+            allow_loopback: false,
+            allow_private_ips: false,
+            enforce_https_only: true,
+            require_kernel_egress_enforcement: false,
+        };
+        let supervisor =
+            BrowserSupervisor::with_factory(Arc::new(factory)).with_egress_policy(policy);
+        let browser = supervisor.launch().unwrap();
+        let page = supervisor.pages(&browser.browser_id, 8).unwrap().remove(0);
+        // Unlisted host is rejected before dispatch.
+        let error = supervisor
+            .navigate(&browser.browser_id, &page.page_id, "https://evil.test/")
+            .unwrap_err();
+        assert_eq!(error.kind, "egress_denied");
+        // Allowlisted host whose redirect lands on a blocked metadata target is
+        // rejected post-redirect.
+        let error = supervisor
+            .navigate(
+                &browser.browser_id,
+                &page.page_id,
+                "https://1.1.1.1/redirect",
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, "egress_denied");
+        assert!(error.message.contains("CloudMetadata"), "{}", error.message);
     }
 
     #[test]

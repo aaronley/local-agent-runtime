@@ -56,6 +56,7 @@ impl EphemeralAcpProbe {
     ) -> Result<Self, AcpFailure> {
         let mut command = Command::new(&config.executable);
         command.args(&config.args).env_clear();
+        webcodex_process::mark_command_environment_isolated(&mut command);
         for (key, value) in environment {
             command.env(key, value);
         }
@@ -64,8 +65,9 @@ impl EphemeralAcpProbe {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = ManagedChild::spawn_background(&mut command)
-            .map_err(|error| AcpFailure::SpawnIo(error.kind()))?;
+        let mut child =
+            crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command)
+                .map_err(|error| AcpFailure::SpawnIo(error.kind()))?;
         let stdin = child
             .child_mut()
             .stdin

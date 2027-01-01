@@ -32,6 +32,21 @@ pub(super) fn registered_ack(ack: RunnerEnvelope) -> Result<ShellProjectInventor
     }
 }
 
+/// Transport-neutral control-envelope handler shared by WS/QUIC/polling
+/// control paths. Returns the acknowledgement envelope to send back.
+pub(crate) fn handle_control_envelope(
+    config: &ReloadableRunnerConfig,
+    envelope: RunnerEnvelope,
+) -> Option<RunnerEnvelope> {
+    match envelope {
+        RunnerEnvelope::RevokeSecretLease { request } => {
+            let ack = config.handle_revoke_secret_lease(config.secret_leases().as_ref(), &request);
+            Some(RunnerEnvelope::RevokeSecretLeaseAck { ack })
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn handle_stream_envelope(
     transport: StreamTransport,
     envelope: RunnerEnvelope,
@@ -41,6 +56,12 @@ pub(super) fn handle_stream_envelope(
     project_inventory: &mut StreamingProjectInventoryCoordinator,
     runtime: &RunnerRuntimeState,
 ) -> Option<String> {
+    if matches!(&envelope, RunnerEnvelope::RevokeSecretLease { .. }) {
+        if let Some(response) = handle_control_envelope(&runtime.config, envelope) {
+            let _ = try_send_runner_stream_control(transport, out_tx, response);
+        }
+        return None;
+    }
     let envelope_kind = envelope.kind();
     observe_runner_stream_incoming_envelope(transport, envelope_kind);
     match envelope {
@@ -94,6 +115,8 @@ pub(super) fn handle_stream_envelope(
             let _ = try_send_runner_stream_control(transport, out_tx, RunnerEnvelope::Pong { ts });
             None
         }
+        RunnerEnvelope::RevokeSecretLease { .. } => None,
+        RunnerEnvelope::RevokeSecretLeaseAck { .. } => None,
         RunnerEnvelope::Pong { .. } => None,
         RunnerEnvelope::ProjectInventoryStatus { status } => {
             project_inventory.handle_status(transport, status, runtime, out_tx);

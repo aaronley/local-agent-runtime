@@ -233,6 +233,7 @@ fn runner_request(kind: &str, root: &Path, path: &str, content: Option<Value>) -
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 

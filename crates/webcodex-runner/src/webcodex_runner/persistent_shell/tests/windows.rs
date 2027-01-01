@@ -46,6 +46,7 @@ fn request(action: &str, shell_id: &str, command: Option<&str>) -> RunnerRequest
             timeout_secs: Some(5),
             purpose: None,
         }),
+        security_context: None,
     }
 }
 
@@ -107,6 +108,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, RunnerPolicy) {
         managed_worktree_root: None,
         max_timeout_secs: 30,
         max_output_bytes: 16 * 1024,
+        ..RunnerPolicy::default()
     };
     (temp, project, projects, policy)
 }

@@ -477,6 +477,7 @@ fn json_file_op_request(
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 
@@ -1162,6 +1163,7 @@ fn project_request(kind: &str, payload: serde_json::Value) -> RunnerRequest {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 

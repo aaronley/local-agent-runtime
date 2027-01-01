@@ -158,6 +158,24 @@ The model sees tool results, not arbitrary local files. Access is bounded by:
 - scoped user tokens for the client surfaces,
 - Runner tokens bound to a `client_id` for transport,
 - `allowed_roots` and path policy on the Runner,
+- the Phase 2 security execution plane: protected local secret vault plus
+  metadata-only target-bound secret leases, a distinct per-boot
+  `LocalOperatorSession` human approver credential, an orthogonal
+  `standard|guarded` security profile with argument-bound one-shot human
+  approvals (`_wc.approval_id` on full MCP, stripped top-level `approval_id`
+  on CLI), Server→Runner security capability fail-closed checks, and a
+  universal pre-persistence `DataEgressGate` that redacts or blocks secret
+  material (including JSON object keys and outbound text caps) before SQLite
+  session/audit/projection/emission, plus immediate Server→Runner
+  `RevokeSecretLease` push with reconnect delivery of un-acked revocations,
+  polling-response revocation delivery, and per-Runner acknowledgement tracking.
+  The Runner hot policy reload also refreshes LSP spawn defaults and Browser
+  egress policy, and background worker threads inherit the loaded hot policy.
+  Durable policy, approval, lease, and secret-free egress audit state lives in
+  the Store; the Desktop Approvals panel is mounted in the real Desktop shell
+  with a pending-count navigation badge as a minimal local-operator UI over
+  `/api/admin/approvals`. See [`permission-model.md`](agent/permission-model.md)
+  and [`PHASE2_SECURITY_EXECUTION_PLANE_CHARTER.md`](PHASE2_SECURITY_EXECUTION_PLANE_CHARTER.md);
 - an authority mode that auto-authorizes consequential tools after hard safety
   checks (`trusted_agent`) or denies them (`restricted`); restricted mode does
   not create an approval queue,

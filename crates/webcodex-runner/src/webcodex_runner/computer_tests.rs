@@ -90,6 +90,7 @@ fn request(kind: &str, payload: &str) -> RunnerRequest {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 

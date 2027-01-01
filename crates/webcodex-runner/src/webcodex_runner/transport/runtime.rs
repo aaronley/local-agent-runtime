@@ -1,6 +1,7 @@
 //! Process-wide Runner resources and ordered shutdown.
 
 use super::*;
+use webcodex_lsp::LspSupervisorConfig;
 
 enum ProjectScanPublishOutcome {
     Published,
@@ -18,24 +19,54 @@ impl RunnerRuntimeState {
         path: PathBuf,
         budget: Duration,
     ) -> Self {
+        // Reclaim any OS sandbox profiles/ACEs/temp dirs left by a crashed
+        // prior Runner before accepting new work.
+        let sandbox_journal = cfg
+            .policy
+            .sandbox
+            .temp_root
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("webcodex-sandbox-journal");
+        let _ = webcodex_process::sweep_orphaned_sandboxes(&sandbox_journal);
+        // Probe real host sandbox readiness once at Runner startup so
+        // registration reports probed, not compile-time, capability facts.
+        let _ = webcodex_process::probe_host_sandbox_capabilities();
         let config = Arc::new(ReloadableRunnerConfig::new(cfg.clone(), path));
         let jobs = config.jobs.clone();
         // Persistent shells reuse the same authenticated OpenSSH multiplex pool
         // as async jobs: one transport per (session, resource, generation),
         // never a second SSH configuration or connection pool.
         let persistent_shells = PersistentShellManager::new(&cfg.shell, jobs.ssh_pool().clone());
+        let lsp = LspSupervisor::new(LspSupervisorConfig {
+            default_spawn_options: Some(cfg.policy.spawn_options(None, Vec::new())),
+            ..LspSupervisorConfig::default()
+        });
+        let browser = {
+            #[cfg(test)]
+            {
+                BrowserSupervisor::new()
+            }
+            #[cfg(not(test))]
+            {
+                BrowserSupervisor::new_with_extension_bridge()
+                    .with_egress_policy(cfg.policy.egress_policy())
+            }
+        };
+        {
+            let lsp_observer = lsp.clone();
+            config.register_reload_observer(Arc::new(move |policy| {
+                lsp_observer
+                    .set_default_spawn_options(Some(policy.spawn_options(None, Vec::new())));
+            }));
+            let browser_observer = browser.clone();
+            config.register_reload_observer(Arc::new(move |policy| {
+                browser_observer.set_egress_policy(Some(policy.egress_policy()));
+            }));
+        }
         Self {
-            lsp: LspSupervisor::default(),
-            browser: {
-                #[cfg(test)]
-                {
-                    BrowserSupervisor::new()
-                }
-                #[cfg(not(test))]
-                {
-                    BrowserSupervisor::new_with_extension_bridge()
-                }
-            },
+            lsp,
+            browser,
             config,
             jobs,
             persistent_shells,

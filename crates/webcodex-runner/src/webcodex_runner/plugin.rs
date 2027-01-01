@@ -906,6 +906,21 @@ impl PluginManager {
         }
     }
 
+    /// Retire one native-plugin provider after secret-lease revocation.
+    pub(crate) fn retire_secret_lease_target(&self, target_id: &str) -> u32 {
+        let committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match committed.providers.get(target_id) {
+            Some(entry) => {
+                entry.retire("secret_lease_revoked");
+                1
+            }
+            None => 0,
+        }
+    }
+
     pub(crate) fn shutdown(&self) {
         if self.stopping.swap(true, Ordering::SeqCst) {
             return;
@@ -1324,22 +1339,23 @@ fn prepare_provider(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match ManagedChild::spawn_background(&mut command) {
-        Ok(child) => child,
-        Err(_) => {
-            entry.retire("plugin_spawn_failed");
-            return (
-                entry,
-                None,
-                Some(ProviderPreparationFailure {
-                    phase: PluginCheckPhase::Spawn,
-                    code: "plugin_spawn_failed",
-                    detail: "configured Plugin executable could not be started",
-                    diagnostic: None,
-                }),
-            );
-        }
-    };
+    let mut child =
+        match crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command) {
+            Ok(child) => child,
+            Err(_) => {
+                entry.retire("plugin_spawn_failed");
+                return (
+                    entry,
+                    None,
+                    Some(ProviderPreparationFailure {
+                        phase: PluginCheckPhase::Spawn,
+                        code: "plugin_spawn_failed",
+                        detail: "configured Plugin executable could not be started",
+                        diagnostic: None,
+                    }),
+                );
+            }
+        };
     let stdin = match child.child_mut().stdin.take() {
         Some(stdin) => stdin,
         None => {

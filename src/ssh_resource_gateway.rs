@@ -301,6 +301,8 @@ pub(crate) fn audit_arguments(arguments: &Value) -> Value {
 pub(crate) struct SshResourceInvocationResult {
     operation: SshResourceOperation,
     result: Result<Value, GatewayError>,
+    canonical_project: Option<String>,
+    authority_event: Option<Value>,
 }
 
 impl SshResourceInvocationResult {
@@ -322,6 +324,25 @@ impl SshResourceInvocationResult {
 
     pub(crate) fn failure_kind(&self) -> Option<&str> {
         self.result.as_ref().err().map(|error| error.code)
+    }
+
+    pub(crate) fn canonical_project(&self) -> Option<&str> {
+        self.canonical_project.as_deref()
+    }
+
+    pub(crate) fn authority_event(&self) -> Option<&Value> {
+        self.authority_event.as_ref()
+    }
+
+    pub(crate) fn into_tool_result_with_meta(
+        self,
+    ) -> super::tool_runtime::specialized::SpecializedGatewayMeta {
+        let result = self.to_tool_result();
+        super::tool_runtime::specialized::SpecializedGatewayMeta {
+            result,
+            canonical_project: self.canonical_project.clone(),
+            authority_event: self.authority_event.clone(),
+        }
     }
 
     pub(crate) fn to_mcp_result(&self) -> Value {
@@ -354,39 +375,54 @@ pub(crate) async fn invoke(
     recording_session_id: Option<&str>,
     auth: Option<&AuthContext>,
     transport: SessionTransport,
+    approval_id: Option<&str>,
 ) -> Result<SshResourceInvocationResult, SpecializedGovernanceDenial> {
     let Some(operation) = SshResourceOperation::parse(&request.action) else {
-        return Err(SpecializedGovernanceDenial::Tool(
-            ToolResult::err_with_output(
+        return Err(SpecializedGovernanceDenial::Tool {
+            result: ToolResult::err_with_output(
                 "action must be one of list, register, or remove",
                 json!({
                     "error_kind": "ssh_resource_invalid",
                     "dispatch_state": "not_started",
                 }),
             ),
-        ));
+            canonical_project: None,
+        });
     };
     let policy = operation.policy();
-    let audit = audit_arguments(&serde_json::to_value(&request).unwrap_or_else(|_| json!({})));
+    let business_args = serde_json::to_value(&request).unwrap_or_else(|_| json!({}));
+    let audit = audit_arguments(&business_args);
     let permit = runtime
-        .govern_specialized_invocation(
+        .govern_specialized_invocation_on_project_with_approval(
             SSH_RESOURCE_TOOL_NAME,
             policy,
             transport,
             recording_session_id,
             auth,
             &audit,
+            None,
+            approval_id,
+            &business_args,
         )
         .await?;
+    let canonical_project = permit.canonical_project().map(str::to_string);
     let result = execute_business(runtime, operation, request, auth).await;
-    let invocation = SshResourceInvocationResult { operation, result };
-    runtime.finish_specialized_invocation(
+    let invocation = SshResourceInvocationResult {
+        operation,
+        result,
+        canonical_project,
+        authority_event: None,
+    };
+    let authority_event = runtime.finish_specialized_invocation(
         permit,
         invocation.success(),
         invocation.dispatch_certainty(),
         invocation.failure_kind(),
     );
-    Ok(invocation)
+    Ok(SshResourceInvocationResult {
+        authority_event,
+        ..invocation
+    })
 }
 
 async fn execute_business(
@@ -907,8 +943,8 @@ mod tests {
             target: None,
             default_cwd: None,
         };
-        let result = invoke(&runtime, request, None, None, SessionTransport::Mcp).await;
-        let Err(SpecializedGovernanceDenial::Tool(result)) = result else {
+        let result = invoke(&runtime, request, None, None, SessionTransport::Mcp, None).await;
+        let Err(SpecializedGovernanceDenial::Tool { result, .. }) = result else {
             panic!("invalid direct SSH resource action must fail as a bounded tool error");
         };
         assert!(!result.success);

@@ -94,6 +94,7 @@ async fn computer_streaming_pump_skips_abandoned_queue_but_preserves_backpressur
                 transport,
             },
             out_tx,
+            None,
         );
         tokio::time::timeout(Duration::from_secs(2), telemetry.notify.notified())
             .await

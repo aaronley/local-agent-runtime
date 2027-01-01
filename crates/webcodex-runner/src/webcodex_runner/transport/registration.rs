@@ -166,6 +166,10 @@ pub(crate) fn runner_register_capabilities(cfg: &RunnerConfig) -> RunnerCapabili
     // requests. Older Runners omit the bit so current Servers fail closed.
     capabilities.set(RunnerCapabilityId::ExplicitShellSelection, true);
     capabilities.set(RunnerCapabilityId::BashLoginShell, true);
+    // Phase 2 Wave 2 security execution-plane capabilities.
+    capabilities.set(RunnerCapabilityId::SandboxPolicyV1, true);
+    capabilities.set(RunnerCapabilityId::EgressPolicyV1, true);
+    capabilities.set(RunnerCapabilityId::SecretLeasesV1, true);
     capabilities.set(RunnerCapabilityId::Jobs, true);
     capabilities.set(RunnerCapabilityId::FileRead, true);
     capabilities.set(RunnerCapabilityId::FileWrite, true);
@@ -697,6 +701,11 @@ pub(crate) fn register_policy_summary(
     tool_providers: runner_protocol::ToolProvidersStatus,
     mcp_gateway_providers: Vec<webcodex_core::mcp_gateway::McpGatewayProvider>,
 ) -> RunnerPolicySummary {
+    let capabilities = webcodex_process::probe_host_sandbox_capabilities();
+    let enforcement = sandbox_enforcement_level(&cfg.policy, &capabilities);
+    let probed_appcontainer_ok = cfg.policy.sandbox.mode
+        == webcodex_core::security_plane::SandboxMode::OsSandbox
+        && capabilities.os_sandbox_supported;
     RunnerPolicySummary {
         allow_raw_shell: cfg.policy.allow_raw_shell,
         file_access: cfg.file_access_policy(),
@@ -708,6 +717,37 @@ pub(crate) fn register_policy_summary(
         )),
         tool_providers: Some(tool_providers),
         mcp_gateway_providers: Some(mcp_gateway_providers),
+        sandbox_mode: Some(cfg.policy.sandbox.mode),
+        sandbox_enforcement_level: Some(enforcement),
+        require_os_sandbox: Some(cfg.policy.sandbox.require_os_sandbox),
+        os_sandbox_active: Some(probed_appcontainer_ok && cfg.policy.sandbox.require_os_sandbox),
+        os_sandbox_supported: Some(capabilities.os_sandbox_supported),
+        egress_mode: Some(cfg.policy.egress.mode),
+    }
+}
+
+fn sandbox_enforcement_level(
+    policy: &crate::webcodex_runner::config::RunnerPolicy,
+    capabilities: &webcodex_process::ProcessSandboxCapabilities,
+) -> webcodex_core::security_plane::SandboxEnforcementLevel {
+    use webcodex_core::security_plane::{SandboxEnforcementLevel, SandboxMode};
+    match policy.sandbox.mode {
+        SandboxMode::Disabled => SandboxEnforcementLevel::None,
+        SandboxMode::ResourceLimitsOnly => SandboxEnforcementLevel::ResourceLimitsOnly,
+        SandboxMode::RestrictedToken => {
+            if capabilities.restricted_token_supported {
+                SandboxEnforcementLevel::RestrictedTokenLowIntegrity
+            } else {
+                SandboxEnforcementLevel::ResourceLimitsOnly
+            }
+        }
+        SandboxMode::OsSandbox => {
+            if capabilities.os_sandbox_supported {
+                SandboxEnforcementLevel::WindowsAppContainer
+            } else {
+                SandboxEnforcementLevel::ResourceLimitsOnly
+            }
+        }
     }
 }
 

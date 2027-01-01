@@ -126,7 +126,12 @@ impl JobManager {
             return;
         };
         let start = Instant::now();
-        let spawn = ManagedChild::spawn_background(&mut command);
+        crate::webcodex_runner::config::scrub_sensitive_env_from_command_preserving(
+            &mut command,
+            &["SSH_AUTH_SOCK"],
+        );
+        let spawn =
+            crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command);
         let mut child = match spawn {
             Ok(child) => child,
             Err(error) => {

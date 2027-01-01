@@ -82,6 +82,86 @@ fn main() {
                 .expect("read parent lease stdin");
             std::fs::write(marker, b"parent_eof").expect("write parent EOF marker");
         }
+        "probe-read" => {
+            let path = args.get(2).expect("probe path");
+            match std::fs::read_to_string(path) {
+                Ok(contents) => {
+                    println!("OK:{}", contents.len());
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    println!("ERR:{}:{:?}", err.raw_os_error().unwrap_or(-1), err.kind());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "probe-write" => {
+            let path = args.get(2).expect("probe path");
+            let content = args.get(3).map(String::as_str).unwrap_or("");
+            match std::fs::write(path, content) {
+                Ok(()) => {
+                    println!("OK");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    println!("ERR:{}:{:?}", err.raw_os_error().unwrap_or(-1), err.kind());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "probe-tcp" => {
+            for var in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                std::env::remove_var(var);
+            }
+            let addr = args.get(2).expect("probe addr");
+            let parsed: std::net::SocketAddr = addr.parse().expect("socket addr");
+            match std::net::TcpStream::connect_timeout(&parsed, std::time::Duration::from_secs(2)) {
+                Ok(_) => {
+                    println!("CONNECTED");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    println!("ERR:{}:{:?}", err.raw_os_error().unwrap_or(-1), err.kind());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "probe-fork-children" => {
+            let count: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let self_exe = std::env::current_exe().expect("current_exe");
+            let mut spawned = Vec::new();
+            let mut errors = Vec::new();
+            for _ in 0..count {
+                let mut cmd = Command::new(&self_exe);
+                cmd.args(["sleep", "3"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                match cmd.spawn() {
+                    Ok(child) => spawned.push(child),
+                    Err(err) => errors.push(format!(
+                        "{}:{:?}",
+                        err.raw_os_error().unwrap_or(-1),
+                        err.kind()
+                    )),
+                }
+            }
+            println!("SPAWNED:{}", spawned.len());
+            println!("FAILED:{}", errors.len());
+            println!("ERRORS:{}", errors.join(","));
+            let _ = std::io::stdout().flush();
+            for mut child in spawned {
+                let _ = child.wait();
+            }
+            std::process::exit(0);
+        }
         other => {
             eprintln!("process-tree-helper: unknown mode: {other}");
             std::process::exit(2);

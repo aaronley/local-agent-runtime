@@ -40,6 +40,7 @@ use salvo::prelude::*;
 // ---------------------------------------------------------------------------
 
 mod context;
+mod local_operator;
 mod project_credential;
 pub mod scopes;
 
@@ -57,6 +58,9 @@ pub(crate) mod tokens;
 // so that existing `use crate::auth::*` imports continue to work.
 
 pub use context::{AuthContext, AuthError, AuthKind};
+pub(crate) use local_operator::{
+    require_local_operator_request, LocalOperatorAuth, LocalOperatorError, LocalOperatorIdentity,
+};
 #[cfg(any(not(windows), test))]
 pub(crate) use project_credential::read_protected_secret;
 pub(crate) use project_credential::{

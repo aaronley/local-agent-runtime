@@ -52,6 +52,7 @@ fn shell_lsp_request(payload: RunnerLspPayload) -> RunnerRequest {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 
@@ -701,6 +702,7 @@ fn status_does_not_start_server_and_unavailable_succeeds() {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     let result = handle_lsp_request(&policy, &project_registry_dir, &supervisor, &req);
     let envelope = parse_runner_lsp_result_envelope(result.stdout.as_deref().unwrap()).unwrap();
@@ -1720,6 +1722,7 @@ fn missing_lsp_payload_returns_structured_error() {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     let result = handle_lsp_request(
         &fixture.policy,
@@ -1772,6 +1775,7 @@ fn lsp_request_ignores_command_field() {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     let result = handle_lsp_request(
         &fixture.policy,

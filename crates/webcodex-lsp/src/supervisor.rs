@@ -11,7 +11,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -185,11 +185,28 @@ impl fmt::Display for LspError {
     }
 }
 
+/// WebCodex-internal sensitive keys that must never reach a language server.
+/// Delegates to the single canonical taxonomy in `webcodex-core`.
+fn is_sensitive_lsp_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    webcodex_core::security_plane::is_webcodex_sensitive_env_key(key)
+        || upper.starts_with("DESKTOP_MCP_ENV_")
+        || upper.starts_with(webcodex_runner_config::DESKTOP_MCP_ENV_PREFIX)
+}
+
+/// Ambient cloud/AI/VCS credentials stripped from language-server environments.
+/// Delegates to the single canonical taxonomy in `webcodex-core`.
+fn is_ambient_secret_lsp_env_key(key: &str) -> bool {
+    webcodex_core::security_plane::is_ambient_secret_env_key(key)
+}
+
 #[derive(Debug, Clone)]
 pub struct LspCommand {
     program: OsString,
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
+    spawn_options: Option<webcodex_process::SpawnOptions>,
+    scrub_ambient_secrets: bool,
 }
 
 impl LspCommand {
@@ -198,11 +215,36 @@ impl LspCommand {
             program: program.into(),
             args: Vec::new(),
             env: Vec::new(),
+            spawn_options: None,
+            scrub_ambient_secrets: true,
         }
     }
 
     pub fn arg(mut self, value: impl Into<OsString>) -> Self {
         self.args.push(value.into());
+        self
+    }
+
+    /// Attach process sandbox/resource-limit options from the Runner.
+    fn with_default_spawn_options(
+        mut self,
+        options: &Option<webcodex_process::SpawnOptions>,
+    ) -> Self {
+        if self.spawn_options.is_none() {
+            self.spawn_options = options.clone();
+        }
+        self
+    }
+
+    pub fn spawn_options(mut self, options: webcodex_process::SpawnOptions) -> Self {
+        self.spawn_options = Some(options);
+        self
+    }
+
+    /// Explicitly control whether ambient cloud/AI/VCS secret env keys are
+    /// scrubbed (WebCodex-internal sensitive keys are always scrubbed).
+    pub fn scrub_ambient_secrets(mut self, scrub: bool) -> Self {
+        self.scrub_ambient_secrets = scrub;
         self
     }
 
@@ -218,18 +260,45 @@ impl LspCommand {
         kind: LspServerKind,
     ) -> Result<webcodex_process::ManagedChild, LspError> {
         let mut command = Command::new(&self.program);
+        command.args(&self.args).env_clear();
+        // Filtered host environment: never inherit WebCodex secrets,
+        // DESKTOP_MCP_ENV_*, or ambient cloud/AI/VCS credentials.
+        for (key, value) in std::env::vars_os() {
+            let Some(key_text) = key.to_str() else {
+                continue;
+            };
+            if is_sensitive_lsp_env_key(key_text)
+                || (self.scrub_ambient_secrets && is_ambient_secret_lsp_env_key(key_text))
+            {
+                continue;
+            }
+            command.env(key, value);
+        }
+        for (key, value) in &self.env {
+            let key_text = key.to_string_lossy();
+            if is_sensitive_lsp_env_key(&key_text)
+                || (self.scrub_ambient_secrets && is_ambient_secret_lsp_env_key(&key_text))
+            {
+                continue;
+            }
+            command.env(key, value);
+        }
+        // Profile-owned process environment is part of the semantic-navigation
+        // trust boundary and wins over any explicitly configured test env.
+        for (key, value) in profile_for_kind(kind).process_env.iter().copied() {
+            command.env(key, value);
+        }
         command
-            .args(&self.args)
-            .envs(self.env.iter().cloned())
-            // Profile-owned process environment is part of the semantic-navigation
-            // trust boundary and wins over any explicitly configured test env.
-            .envs(profile_for_kind(kind).process_env.iter().copied())
             .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        webcodex_process::ManagedChild::spawn_background(&mut command)
-            .map_err(|error| LspError::SpawnFailed(error.to_string()))
+        webcodex_process::mark_command_environment_isolated(&mut command);
+        webcodex_process::ManagedChild::spawn_with_policy(
+            &mut command,
+            self.spawn_options.clone().unwrap_or_default(),
+        )
+        .map_err(|error| LspError::SpawnFailed(error.to_string()))
     }
 
     fn is_available(&self, kind: LspServerKind) -> bool {
@@ -272,6 +341,9 @@ pub struct LspSupervisorConfig {
     /// `cleanup_idle` calls. Tests that pin manual `cleanup_idle` semantics
     /// disable this to stay deterministic.
     pub background_reaper: bool,
+    /// Runner-policy spawn options applied to every resolved language-server
+    /// command that does not carry its own explicit spawn options.
+    pub default_spawn_options: Option<webcodex_process::SpawnOptions>,
 }
 
 impl Default for LspSupervisorConfig {
@@ -285,6 +357,7 @@ impl Default for LspSupervisorConfig {
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             idle_ttl: DEFAULT_IDLE_TTL,
             background_reaper: true,
+            default_spawn_options: None,
         }
     }
 }
@@ -308,6 +381,7 @@ enum SlotState {
 
 struct SupervisorInner {
     config: LspSupervisorConfig,
+    default_spawn_options: RwLock<Option<webcodex_process::SpawnOptions>>,
     servers: Mutex<HashMap<ProcessKey, Arc<ServerSlot>>>,
     shutting_down: Arc<AtomicBool>,
     shutdown_deadline: Arc<Mutex<Option<Instant>>>,
@@ -339,9 +413,11 @@ impl Default for LspSupervisor {
 
 impl LspSupervisor {
     pub fn new(config: LspSupervisorConfig) -> Self {
+        let default_spawn_options = config.default_spawn_options.clone();
         Self {
             inner: Arc::new(SupervisorInner {
                 config,
+                default_spawn_options: RwLock::new(default_spawn_options),
                 servers: Mutex::new(HashMap::new()),
                 shutting_down: Arc::new(AtomicBool::new(false)),
                 shutdown_deadline: Arc::new(Mutex::new(None)),
@@ -352,6 +428,16 @@ impl LspSupervisor {
                 reaper_thread: Mutex::new(None),
             }),
         }
+    }
+
+    /// Replace the Runner policy spawn options applied to newly resolved
+    /// language-server commands, without restarting the supervisor.
+    pub fn set_default_spawn_options(&self, options: Option<webcodex_process::SpawnOptions>) {
+        *self
+            .inner
+            .default_spawn_options
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = options;
     }
 
     /// Resolve command availability and source without starting a server and
@@ -1221,9 +1307,16 @@ impl LspSupervisor {
         env_override: Option<OsString>,
         path: Option<&OsStr>,
     ) -> Option<(LspCommand, crate::lsp_bridge::LspCommandSource)> {
+        let defaults = self
+            .inner
+            .default_spawn_options
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let defaults = &defaults;
         if let Some(command) = self.inner.config.commands.get(&kind) {
             return Some((
-                command.clone(),
+                command.clone().with_default_spawn_options(defaults),
                 crate::lsp_bridge::LspCommandSource::Configured,
             ));
         }
@@ -1247,7 +1340,8 @@ impl LspSupervisor {
                         resolve_program_in_path(&program.to_string_lossy(), search_path)?;
                     let resolved: OsString = resolved.path().as_os_str().to_os_string();
                     return Some((
-                        command_with_default_args(resolved, profile),
+                        command_with_default_args(resolved, profile)
+                            .with_default_spawn_options(defaults),
                         crate::lsp_bridge::LspCommandSource::Environment,
                     ));
                 }
@@ -1255,7 +1349,8 @@ impl LspSupervisor {
                 {
                     let _ = path;
                     return Some((
-                        command_with_default_args(program, profile),
+                        command_with_default_args(program, profile)
+                            .with_default_spawn_options(defaults),
                         crate::lsp_bridge::LspCommandSource::Environment,
                     ));
                 }
@@ -1264,7 +1359,8 @@ impl LspSupervisor {
         path.and_then(|path| find_executable_in_path(profile.executable, path))
             .map(|program| {
                 (
-                    command_with_default_args(program, profile),
+                    command_with_default_args(program, profile)
+                        .with_default_spawn_options(defaults),
                     crate::lsp_bridge::LspCommandSource::Path,
                 )
             })
@@ -2038,19 +2134,19 @@ impl ServerInstance {
                 .unwrap_or(ordinary_deadline)
         };
         let mut managed = command.spawn(&key.project_root, key.kind)?;
-        let Some(stdin) = managed.child_mut().stdin.take() else {
+        let Some(stdin) = managed.take_stdin() else {
             cleanup_failed_lsp_child(&mut managed, cleanup_deadline());
             return Err(LspError::SpawnFailed(
                 "stdin pipe was unavailable".to_string(),
             ));
         };
-        let Some(stdout) = managed.child_mut().stdout.take() else {
+        let Some(stdout) = managed.take_stdout() else {
             cleanup_failed_lsp_child(&mut managed, cleanup_deadline());
             return Err(LspError::SpawnFailed(
                 "stdout pipe was unavailable".to_string(),
             ));
         };
-        let Some(stderr) = managed.child_mut().stderr.take() else {
+        let Some(stderr) = managed.take_stderr() else {
             cleanup_failed_lsp_child(&mut managed, cleanup_deadline());
             return Err(LspError::SpawnFailed(
                 "stderr pipe was unavailable".to_string(),
@@ -2774,3 +2870,98 @@ pub(crate) fn classify_uri_against_project_root(
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod lsp_env_scrub_tests {
+    use super::*;
+
+    #[test]
+    fn lsp_env_probe_child() {
+        if let Some(marker) = std::env::var_os("WEBCODEX_LSP_ENV_PROBE") {
+            let mut body = String::new();
+            for key in [
+                "OPENAI_API_KEY",
+                "GITHUB_TOKEN",
+                "AWS_SECRET_ACCESS_KEY",
+                "WEBCODEX_TOKEN",
+                "DESKTOP_MCP_ENV_TEST",
+                "WEBCODEX_LSP_EXPLICIT_OK",
+            ] {
+                body.push_str(&format!(
+                    "{key}={}\n",
+                    std::env::var(key).unwrap_or_else(|_| "<absent>".to_string())
+                ));
+            }
+            std::fs::write(&marker, body).expect("write probe marker");
+        }
+    }
+
+    #[test]
+    fn lsp_supervisor_scrubs_ambient_secret_env() {
+        let _env_lock = crate::test_support::test_env_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker_path = temp.path().join("env.txt");
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).expect("project dir");
+        let _env = crate::test_support::EnvGuard::new()
+            .set("OPENAI_API_KEY", "sk-sentinel-ambient")
+            .set("GITHUB_TOKEN", "ghp_sentinel_ambient")
+            .set("AWS_SECRET_ACCESS_KEY", "aws-sentinel-ambient")
+            .set("WEBCODEX_TOKEN", "wc-sentinel-token")
+            .set("DESKTOP_MCP_ENV_TEST", "1");
+        let exe = std::env::current_exe().expect("current test exe");
+        let command = LspCommand::new(exe.as_os_str().to_os_string())
+            .arg("--exact")
+            .arg("supervisor::lsp_env_scrub_tests::lsp_env_probe_child")
+            .arg("--nocapture")
+            .env("WEBCODEX_LSP_ENV_PROBE", &marker_path)
+            .env("WEBCODEX_LSP_EXPLICIT_OK", "yes");
+        let mut child = command
+            .spawn(&root, LspServerKind::RustAnalyzer)
+            .expect("spawn env probe");
+        let mut stdout = child.take_stdout();
+        let mut stderr = child.take_stderr();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.terminate_tree();
+                panic!("environment probe child timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut stdout_text = String::new();
+        let mut stderr_text = String::new();
+        if let Some(stdout) = stdout.as_mut() {
+            use std::io::Read;
+            let _ = stdout.read_to_string(&mut stdout_text);
+        }
+        if let Some(stderr) = stderr.as_mut() {
+            use std::io::Read;
+            let _ = stderr.read_to_string(&mut stderr_text);
+        }
+        let body = std::fs::read_to_string(&marker_path).unwrap_or_else(|error| {
+            panic!(
+                "probe marker unavailable: {error}; stdout={stdout_text:?} stderr={stderr_text:?}"
+            )
+        });
+        for key in [
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "WEBCODEX_TOKEN",
+            "DESKTOP_MCP_ENV_TEST",
+        ] {
+            assert!(
+                body.contains(&format!("{key}=<absent>")),
+                "ambient secret {key} must not be inherited by LSP server: {body}"
+            );
+        }
+        assert!(
+            body.contains("WEBCODEX_LSP_EXPLICIT_OK=yes"),
+            "explicit non-secret env must reach the LSP server: {body}"
+        );
+    }
+}

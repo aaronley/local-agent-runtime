@@ -10,7 +10,9 @@
 //! and is never bypassed by authority mode. See
 //! `docs/agent/permission-model.md`.
 
+pub(crate) mod approval_gate;
 mod evaluator;
+pub(crate) mod high_risk;
 mod model;
 mod policy;
 mod risk;
@@ -20,7 +22,7 @@ mod tests;
 
 pub(crate) use evaluator::PermissionEvaluator;
 pub(crate) use model::{PermissionDecision, DEFAULT_PERMISSION_RECENT_LIMIT};
-pub(crate) use policy::EffectiveAuthorityConfig;
+pub(crate) use policy::{EffectiveAuthorityConfig, EffectiveSecurityGateConfig};
 
 #[cfg(test)]
 pub(crate) use model::AuthorityMode;
@@ -30,8 +32,12 @@ pub(crate) use policy::TRUSTED_AGENT_AUTO_REASON;
 // Test-facing surface: mode parsing, outcomes, constants, compatibility wrapper.
 #[cfg(test)]
 pub(crate) use evaluator::permission_decision_for_tool;
+pub(crate) use model::PermissionOutcome;
 #[cfg(test)]
-pub(crate) use model::{PermissionOutcome, AUTHORITY_MODE_ENV};
+pub(crate) use model::{
+    HumanApprovalGateMode, SecurityProfile, APPROVAL_GATE_ENV, AUTHORITY_MODE_ENV,
+    SECURITY_PROFILE_ENV,
+};
 #[cfg(test)]
 pub(crate) use policy::{resolve_authority_mode, RESTRICTED_DENY_REASON};
 

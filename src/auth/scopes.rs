@@ -168,6 +168,11 @@ pub(crate) fn enforce_route_scope(
     method: &str,
     path: &str,
 ) -> Result<(), (Option<&'static str>, String)> {
+    if crate::auth::local_operator::is_security_plane_admin_path(path) {
+        // Handlers enforce the strict local-operator session + loopback +
+        // confirmation + origin guard for the entire surface.
+        return Ok(());
+    }
     let policy = oauth_route_scope_policy_for_path_method(method, path);
     match policy {
         OAuthRouteScopePolicy::Public | OAuthRouteScopePolicy::BodyAware(_) => Ok(()),

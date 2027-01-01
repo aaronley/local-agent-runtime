@@ -190,8 +190,28 @@ struct GeneratedRunnerConfig {
     transport: String,
     poll_interval_ms: u64,
     project_registry_dir: PathBuf,
+    shell: GeneratedShellConfig,
     capabilities: RunnerCapabilities,
     policy: GeneratedRunnerPolicy,
+}
+
+#[derive(Debug, Serialize)]
+struct GeneratedShellConfig {
+    environment_mode: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct GeneratedSandboxPolicy {
+    mode: &'static str,
+    require_os_sandbox: bool,
+    max_processes: u32,
+    max_memory_mb: u64,
+    restrict_ui: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct GeneratedEgressPolicy {
+    mode: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -201,6 +221,8 @@ struct GeneratedRunnerPolicy {
     allowed_roots: Vec<PathBuf>,
     max_timeout_secs: u64,
     max_output_bytes: usize,
+    sandbox: GeneratedSandboxPolicy,
+    egress: GeneratedEgressPolicy,
 }
 
 pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, String> {
@@ -218,6 +240,9 @@ pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, 
         transport: opts.transport.clone(),
         poll_interval_ms: opts.poll_interval_ms,
         project_registry_dir: opts.project_registry_dir.clone(),
+        shell: GeneratedShellConfig {
+            environment_mode: "isolated",
+        },
         capabilities: RunnerCapabilities {
             shell: true,
             // Structured explicit-shell selection is advertised only by the
@@ -430,6 +455,9 @@ pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, 
             // generated static runner.toml capability block.
             runner_config_control: false,
             instruction_runtime: false,
+            sandbox_policy_v1: false,
+            egress_policy_v1: false,
+            secret_leases_v1: false,
         },
         policy: GeneratedRunnerPolicy {
             allow_raw_shell: true,
@@ -437,6 +465,18 @@ pub fn generated_runner_config_toml(opts: &RunnerInitOptions) -> Result<String, 
             allowed_roots: effective_roots,
             max_timeout_secs: DEFAULT_MAX_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            sandbox: GeneratedSandboxPolicy {
+                mode: if cfg!(windows) {
+                    "os_sandbox"
+                } else {
+                    "resource_limits_only"
+                },
+                require_os_sandbox: cfg!(windows),
+                max_processes: 64,
+                max_memory_mb: 4096,
+                restrict_ui: true,
+            },
+            egress: GeneratedEgressPolicy { mode: "deny_all" },
         },
     };
     toml::to_string_pretty(&cfg).map_err(|e| format!("failed to serialize Runner config: {}", e))
@@ -623,6 +663,53 @@ mod tests {
             assert!(!content.contains("structured_go_test_json"));
             assert!(!content.contains("structured_go_test_tool"));
             assert!(!content.contains("job_state_reconciliation"));
+        }
+    }
+
+    #[test]
+    fn generated_config_sets_secure_security_defaults() {
+        let opts = init_opts(PathBuf::from("-"));
+        let content = generated_runner_config_toml(&opts).unwrap();
+        let parsed: toml::Value = toml::from_str(&content).unwrap();
+        assert_eq!(
+            parsed["shell"]["environment_mode"].as_str(),
+            Some("isolated")
+        );
+        let expected_mode = if cfg!(windows) {
+            "os_sandbox"
+        } else {
+            "resource_limits_only"
+        };
+        assert_eq!(
+            parsed["policy"]["sandbox"]["mode"].as_str(),
+            Some(expected_mode)
+        );
+        assert_eq!(
+            parsed["policy"]["sandbox"]["require_os_sandbox"].as_bool(),
+            Some(cfg!(windows))
+        );
+        assert_eq!(
+            parsed["policy"]["sandbox"]["max_processes"].as_integer(),
+            Some(64)
+        );
+        assert_eq!(
+            parsed["policy"]["sandbox"]["max_memory_mb"].as_integer(),
+            Some(4096)
+        );
+        assert_eq!(
+            parsed["policy"]["sandbox"]["restrict_ui"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed["policy"]["egress"]["mode"].as_str(),
+            Some("deny_all")
+        );
+        let capabilities = parsed["capabilities"].as_table().unwrap();
+        for key in ["sandbox_policy_v1", "egress_policy_v1", "secret_leases_v1"] {
+            assert!(
+                capabilities.get(key).is_none(),
+                "false baseline capability {key} must be omitted"
+            );
         }
     }
 

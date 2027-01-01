@@ -478,6 +478,25 @@ impl CodingAgentManager {
         CodingAgentRunInventory { runs }
     }
 
+    /// Cancel active ACP runs bound to one provider after secret-lease
+    /// revocation. Returns the number of matching non-terminal runs.
+    pub(crate) fn retire_secret_lease_target(&self, target_id: &str) -> u32 {
+        let runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut retired = 0u32;
+        for entry in runs.values() {
+            let snapshot = entry.snapshot();
+            if snapshot.provider_id == target_id && snapshot.terminal.is_none() {
+                entry.cancel_requested.store(true, Ordering::SeqCst);
+                entry.changed.notify_all();
+                retired = retired.saturating_add(1);
+            }
+        }
+        retired
+    }
+
     pub(crate) fn stop_accepting(&self) {
         // Publish shutdown intent before taking the admission fence. A Start that
         // already owns admission may finish publishing its authoritative RunEntry,

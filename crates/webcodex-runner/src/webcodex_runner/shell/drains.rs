@@ -73,11 +73,9 @@ impl ContinuousPipeDrain {
         prefix: Option<StdoutPrefixLimit>,
     ) -> Result<Self, String> {
         let stdout = child
-            .child_mut()
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| "stdout pipe missing".to_string())?;
-        let stderr = match child.child_mut().stderr.take() {
+        let stderr = match child.take_stderr() {
             Some(stderr) => stderr,
             None => {
                 drop(stdout);

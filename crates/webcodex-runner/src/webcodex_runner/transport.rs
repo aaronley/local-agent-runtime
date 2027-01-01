@@ -204,7 +204,7 @@ mod bootstrap;
 mod diagnostics;
 mod listeners;
 mod metrics;
-mod polling;
+pub(crate) mod polling;
 mod quic;
 mod runtime;
 mod stream;
@@ -258,6 +258,8 @@ use stream::{
     serve_registered_stream, wait_for_quic_peer_close, RegisteredStream, RunnerWebSocket,
     StreamWriterExit,
 };
+#[cfg(test)]
+pub(crate) use stream_envelopes::handle_control_envelope;
 use stream_envelopes::{handle_stream_envelope, registered_ack};
 pub(crate) use supervisor::RunnerSessionExit;
 #[cfg(test)]

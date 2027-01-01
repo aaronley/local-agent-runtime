@@ -270,3 +270,185 @@ async fn workbench_upgrade_reports_unsupported_development_goal_id_without_rewri
         .unwrap();
     assert_eq!(preserved, historical);
 }
+
+#[tokio::test]
+async fn workbench_guarded_settings_require_approval_and_record_outcome() {
+    use crate::tool_runtime::permissions::{
+        AuthorityMode, EffectiveSecurityGateConfig, PermissionEvaluator,
+    };
+    use webcodex_core::security_plane::ApprovalStatus;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::Database::open(&temp.path().join("guarded-settings.db")).unwrap());
+    let runtime = ToolRuntime::new_for_tests()
+        .with_communication_database(db.clone())
+        .with_security_db(db.clone())
+        .with_permission_evaluator(
+            PermissionEvaluator::with_mode(AuthorityMode::TrustedAgent).with_security_gate(
+                EffectiveSecurityGateConfig::from_values(Some("guarded"), None),
+            ),
+        );
+    let owner = auth("guarded-owner", true);
+    let pending = request(
+        &runtime,
+        Some(&owner),
+        "tools/call",
+        json!({"name":"update_workbench_settings","arguments":{"display_name":"Guarded Name"}}),
+        true,
+    )
+    .await;
+    let sc = &pending["result"]["structuredContent"];
+    assert_eq!(sc["success"], false, "{pending}");
+    assert_eq!(
+        sc["output"]["failure_kind"], "human_approval_required",
+        "{pending}"
+    );
+    let approval_id = sc["output"]["approval_id"]
+        .as_str()
+        .expect("pending approval id")
+        .to_string();
+    let row = db.get_approval(&approval_id).unwrap().unwrap();
+    assert_eq!(row.status, ApprovalStatus::Pending);
+    assert_eq!(row.tool_name, "update_workbench_settings");
+    assert_eq!(
+        runtime.workbench_settings(Some(&owner)).output["display_name"],
+        "WebCodex"
+    );
+    db.decide_approval(
+        &approval_id,
+        true,
+        "local_operator:local",
+        "local_operator_session",
+        "desktop_local",
+        Some("127.0.0.1"),
+        None,
+        chrono::Utc::now().timestamp(),
+    )
+    .unwrap()
+    .unwrap();
+    let retry = request(
+        &runtime,
+        Some(&owner),
+        "tools/call",
+        json!({
+            "name":"update_workbench_settings",
+            "arguments":{"display_name":"Guarded Name","_wc":{"approval_id":approval_id}}
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(
+        retry["result"]["structuredContent"]["success"], true,
+        "{retry}"
+    );
+    assert_eq!(
+        retry["result"]["structuredContent"]["output"]["display_name"],
+        "Guarded Name"
+    );
+    let consumed = db.get_approval(&approval_id).unwrap().unwrap();
+    assert_eq!(consumed.status, ApprovalStatus::Consumed);
+    assert_eq!(consumed.execution_outcome.as_deref(), Some("completed"));
+}
+
+#[tokio::test]
+async fn workbench_guarded_submit_work_is_gated_before_execution() {
+    use crate::tool_runtime::permissions::{
+        AuthorityMode, EffectiveSecurityGateConfig, PermissionEvaluator,
+    };
+    use webcodex_core::security_plane::ApprovalStatus;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::Database::open(&temp.path().join("guarded-submit.db")).unwrap());
+    let runtime = ToolRuntime::new_for_tests()
+        .with_communication_database(db.clone())
+        .with_security_db(db.clone())
+        .with_permission_evaluator(
+            PermissionEvaluator::with_mode(AuthorityMode::TrustedAgent).with_security_gate(
+                EffectiveSecurityGateConfig::from_values(Some("guarded"), None),
+            ),
+        );
+    let client = "workbench-guard-runner";
+    runtime
+        .runner_registry
+        .register(crate::test_support::runner_registration(
+            client,
+            "inst",
+            RunnerCapabilities {
+                sandbox_policy_v1: true,
+                egress_policy_v1: true,
+                secret_leases_v1: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    crate::test_support::apply_project_inventory_snapshot(
+        &runtime.runner_registry,
+        client,
+        "inst",
+        vec![RunnerProjectSummary {
+            deferred_root_path: None,
+            registration_incarnation: None,
+            id: "guard-project".into(),
+            name: Some("guard-project".into()),
+            path: "/tmp/guard-project".into(),
+            allow_patch: true,
+            kind: Some("repo".into()),
+            registration_source: None,
+            description: None,
+            hooks: vec![],
+            disabled: false,
+            revision: None,
+            root_fingerprint: None,
+            lineage: None,
+            git_branch: None,
+            git_head: None,
+            git_dirty: None,
+            updated_at: 1,
+            shell_profile: None,
+        }],
+    )
+    .await;
+    let mut bootstrap = crate::auth::AuthContext::new(crate::auth::AuthKind::Bootstrap);
+    bootstrap.is_bootstrap = true;
+    bootstrap.role = Some("admin".into());
+    bootstrap.scopes = vec!["admin".into()];
+    let expected_project = runtime
+        .resolve_project_input_for_auth("guard-project", Some(&bootstrap))
+        .await
+        .unwrap()
+        .resolved_id;
+    let pending = request(
+        &runtime,
+        Some(&bootstrap),
+        "tools/call",
+        json!({"name":"submit_workbench_work","arguments":{
+            "project":"guard-project",
+            "title":"Guarded work",
+            "instruction":"Do not execute before approval",
+            "execution":{"kind":"runner","agent_id":"workbench-agent","provider_id":"codex"},
+            "idempotency_key":"guard-submit-1"
+        }}),
+        true,
+    )
+    .await;
+    let sc = &pending["result"]["structuredContent"];
+    assert_eq!(sc["success"], false, "{pending}");
+    assert_eq!(
+        sc["output"]["failure_kind"], "human_approval_required",
+        "{pending}"
+    );
+    let approval_id = sc["output"]["approval_id"]
+        .as_str()
+        .expect("pending approval id")
+        .to_string();
+    let row = db.get_approval(&approval_id).unwrap().unwrap();
+    assert_eq!(row.status, ApprovalStatus::Pending);
+    assert_eq!(row.tool_name, "submit_workbench_work");
+    assert_eq!(row.project.as_deref(), Some(expected_project.as_str()));
+    let tasks: i64 = db
+        .conn_for_tests()
+        .query_row("SELECT COUNT(*) FROM wc_agent_tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tasks, 0, "guarded submit must be gated before execution");
+}

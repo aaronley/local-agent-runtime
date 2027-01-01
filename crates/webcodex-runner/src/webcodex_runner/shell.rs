@@ -170,13 +170,17 @@ use commands::{powershell_command_text, powershell_init_command_text, POWERSHELL
 use drains::terminate_and_read_pipes;
 use drains::{terminate_and_collect_pipes, ContinuousPipeDrain};
 use environment::{
-    apply_env_snapshot, apply_shell_environment, env_lookup, remove_sensitive_env, resolve_dialect,
+    apply_env_snapshot, apply_shell_environment, env_lookup, resolve_dialect,
     resolved_shell_program, should_inherit_env_key,
 };
-pub(crate) use environment::{base_shell_env, env_keys_equal, is_sensitive_env_key};
+pub(crate) use environment::{
+    base_shell_env, env_keys_equal, is_ambient_secret_env_key, is_sensitive_env_key,
+    remove_sensitive_env,
+};
 use execution::execute_configured_command;
 #[cfg(test)]
 use execution::spawned_output_failure;
+pub(crate) use profiles::parse_env_payload;
 
 #[cfg(test)]
 use output::IncrementalUtf8Validator;

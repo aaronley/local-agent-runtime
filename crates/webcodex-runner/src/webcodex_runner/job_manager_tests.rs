@@ -1137,6 +1137,7 @@ fn detached_job_request(
             stdin: None,
             env,
             timeout_secs: 30,
+            resource_limits: None,
         },
     }
 }
@@ -5751,6 +5752,7 @@ pub(crate) fn shell_job_request(cwd: &Path, command: &str) -> RunnerRequest {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 
@@ -6098,6 +6100,7 @@ fn job_manager_stop_all_clears_queue_and_requests_running_stop() {
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     };
     let mut rejected_request = request.clone();
     rejected_request.request_id = "req-after-shutdown".to_string();

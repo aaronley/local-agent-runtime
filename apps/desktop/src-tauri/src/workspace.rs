@@ -3,12 +3,15 @@
 //! The WebView never receives a credential or chooses a URL, header, or tool.
 use crate::error::{DesktopError, DesktopResult};
 use crate::models::StoredRuntime;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 const CHATGPT_CHECK_ROUTE: &str = "/api/runtime-console/chatgpt-check";
+const APPROVALS_ROUTE: &str = "/api/admin/approvals";
+const OPERATOR_CONFIRM_HEADER: &str = "x-webcodex-operator-confirm";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -49,7 +52,8 @@ pub enum WorkspaceRequest {
 }
 
 fn route_stage(route: &str) -> &'static str {
-    match route.split_once('?').map_or(route, |(path, _)| path) {
+    let path = route.split_once('?').map_or(route, |(path, _)| path);
+    match path {
         "/api/runtime-console/overview" => "workspace_overview",
         "/api/runtime-console/projects" => "workspace_projects",
         "/api/runtime-console/runner" => "workspace_runner",
@@ -63,6 +67,8 @@ fn route_stage(route: &str) -> &'static str {
         "/api/runtime-console/project-git" => "workspace_project_git",
         "/api/runtime-console/instruction" => "workspace_instruction",
         "/api/runtime-console/plugin-reload" => "workspace_plugin_reload",
+        APPROVALS_ROUTE => "approvals_list",
+        path if path.starts_with("/api/admin/approvals/") => "approvals_decide",
         _ => "workspace_request",
     }
 }
@@ -185,6 +191,234 @@ pub(crate) async fn observe_runner(
         Duration::from_secs(12),
     )
     .await
+}
+
+fn approvals_local_only() -> DesktopError {
+    DesktopError::new(
+        "approvals_local_only",
+        "Local approvals are only available for an owned local Server",
+        "Connect to the local WebCodex runtime to manage pending approvals.",
+    )
+}
+
+fn approvals_invalid_request() -> DesktopError {
+    DesktopError::new(
+        "approvals_invalid_request",
+        "The approval request is invalid",
+        "Refresh the approvals list and try again.",
+    )
+}
+
+fn approvals_unreachable() -> DesktopError {
+    DesktopError::new(
+        "approvals_server_unreachable",
+        "The local Server could not be reached",
+        "Check the local Server status, then refresh approvals.",
+    )
+}
+
+fn approval_response_error(status: reqwest::StatusCode) -> DesktopError {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => DesktopError::new(
+            "approvals_authentication_required",
+            "Local operator authorization is missing or expired",
+            "Reconnect to the local WebCodex runtime, then refresh approvals.",
+        ),
+        reqwest::StatusCode::FORBIDDEN => DesktopError::new(
+            "approvals_permission_denied",
+            "The operator cannot manage approvals",
+            "Use the Desktop-owned local Server, then refresh approvals.",
+        ),
+        reqwest::StatusCode::BAD_REQUEST => approvals_invalid_request(),
+        reqwest::StatusCode::NOT_FOUND => DesktopError::new(
+            "approvals_not_found",
+            "The approval request was not found",
+            "Refresh the approvals list.",
+        ),
+        reqwest::StatusCode::CONFLICT => DesktopError::new(
+            "approvals_conflict",
+            "The approval is no longer pending",
+            "Refresh the approvals list and review the current state.",
+        ),
+        _ => DesktopError::new(
+            "approvals_request_failed",
+            "Approvals could not be read or updated",
+            "Check the local Server status, then refresh.",
+        ),
+    }
+    .with_http_status(status.as_u16())
+}
+
+fn operator_headers(token: &str) -> DesktopResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+        .map_err(|_| approvals_invalid_request().with_stage("approvals_auth"))?;
+    headers.insert(AUTHORIZATION, authorization);
+    headers.insert(OPERATOR_CONFIRM_HEADER, HeaderValue::from_static("1"));
+    Ok(headers)
+}
+
+fn normalized_approval_status(status: Option<String>) -> DesktopResult<Option<String>> {
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let status = status.trim();
+    if status.is_empty() {
+        return Ok(None);
+    }
+    if status.len() > 64 || status.chars().any(char::is_control) {
+        return Err(approvals_invalid_request().with_stage("approvals_list"));
+    }
+    Ok(Some(status.to_owned()))
+}
+
+fn approval_action(decision: &str) -> DesktopResult<&'static str> {
+    match decision {
+        "approve" => Ok("approve"),
+        "deny" => Ok("deny"),
+        "revoke" => Ok("revoke"),
+        _ => Err(approvals_invalid_request().with_stage("approvals_decide")),
+    }
+}
+
+fn validate_approval_id(approval_id: &str) -> DesktopResult<()> {
+    if webcodex_core::security_plane::is_valid_approval_id(approval_id) {
+        Ok(())
+    } else {
+        Err(approvals_invalid_request().with_stage("approvals_decide"))
+    }
+}
+
+fn approval_decision_body(reason: Option<&str>) -> Value {
+    json!({ "reason": reason })
+}
+
+fn build_approval_url(
+    base_url: &str,
+    stage: &'static str,
+    segments: &[&str],
+    status: Option<&str>,
+) -> DesktopResult<url::Url> {
+    let mut url = url::Url::parse(base_url).map_err(|_| unavailable().with_stage(stage))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(unavailable().with_stage(stage));
+    }
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| unavailable().with_stage(stage))?;
+        path.clear();
+        for segment in segments {
+            path.push(segment);
+        }
+    }
+    if let Some(status) = status {
+        url.query_pairs_mut().append_pair("status", status);
+    }
+    Ok(url)
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalOperatorAccess {
+    pub base_url: String,
+    pub operator_token: String,
+}
+
+pub async fn local_operator_access(
+    runtime: &StoredRuntime,
+    owned_local: bool,
+) -> DesktopResult<LocalOperatorAccess> {
+    if !owned_local {
+        return Err(approvals_local_only());
+    }
+    let operator_token = crate::state::read_local_operator_token(runtime).await?;
+    Ok(LocalOperatorAccess {
+        base_url: runtime.server_url.clone(),
+        operator_token,
+    })
+}
+
+pub async fn list_human_approvals(
+    runtime: &StoredRuntime,
+    owned_local: bool,
+    status: Option<String>,
+) -> DesktopResult<Value> {
+    if !owned_local {
+        return Err(approvals_local_only());
+    }
+    let stage = route_stage(APPROVALS_ROUTE);
+    let status = normalized_approval_status(status)?;
+    let url = build_approval_url(
+        &runtime.server_url,
+        stage,
+        &["api", "admin", "approvals"],
+        status.as_deref(),
+    )?;
+    let token = crate::state::read_local_operator_token(runtime).await?;
+    local_operator_request(stage, url, token, None).await
+}
+
+pub async fn decide_human_approval(
+    runtime: &StoredRuntime,
+    owned_local: bool,
+    approval_id: String,
+    decision: String,
+    reason: Option<String>,
+) -> DesktopResult<Value> {
+    if !owned_local {
+        return Err(approvals_local_only());
+    }
+    let stage = "approvals_decide";
+    let action = approval_action(&decision)?;
+    validate_approval_id(&approval_id)?;
+    let url = build_approval_url(
+        &runtime.server_url,
+        stage,
+        &["api", "admin", "approvals", &approval_id, action],
+        None,
+    )?;
+    let token = crate::state::read_local_operator_token(runtime).await?;
+    local_operator_request(
+        stage,
+        url,
+        token,
+        Some(approval_decision_body(reason.as_deref())),
+    )
+    .await
+}
+
+async fn local_operator_request(
+    stage: &'static str,
+    url: url::Url,
+    token: String,
+    body: Option<Value>,
+) -> DesktopResult<Value> {
+    let headers = operator_headers(&token)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(12))
+        .no_proxy()
+        .build()
+        .map_err(|_| unavailable().with_stage(stage))?;
+    let request = if let Some(body) = body {
+        client.post(url).json(&body)
+    } else {
+        client.get(url)
+    };
+    let result = request.headers(headers).send().await;
+    drop(token);
+    let mut response = result.map_err(|_| approvals_unreachable().with_stage(stage))?;
+    if !response.status().is_success() {
+        return Err(approval_response_error(response.status()).with_stage(stage));
+    }
+    read_bounded_json(&mut response, stage).await
 }
 
 pub async fn query(runtime: &StoredRuntime, request: WorkspaceRequest) -> DesktopResult<Value> {
@@ -329,6 +563,13 @@ async fn post_authorized<T: DeserializeOwned>(
     if !response.status().is_success() {
         return Err(response_error(response.status()).with_stage(stage));
     }
+    read_bounded_json(&mut response, stage).await
+}
+
+async fn read_bounded_json<T: DeserializeOwned>(
+    response: &mut reqwest::Response,
+    stage: &'static str,
+) -> DesktopResult<T> {
     if response
         .content_length()
         .is_some_and(|size| size > MAX_RESPONSE_BYTES as u64)
@@ -367,6 +608,104 @@ mod tests {
             "workspace_unavailable"
         );
     }
+    #[test]
+    fn approval_routes_encode_status_and_validate_decisions() {
+        let list = build_approval_url(
+            "http://127.0.0.1:8080",
+            "approvals_list",
+            &["api", "admin", "approvals"],
+            Some("pending"),
+        )
+        .unwrap();
+        assert_eq!(
+            list.as_str(),
+            "http://127.0.0.1:8080/api/admin/approvals?status=pending"
+        );
+        let encoded = build_approval_url(
+            "http://127.0.0.1:8080",
+            "approvals_list",
+            &["api", "admin", "approvals"],
+            Some("pending&limit=1"),
+        )
+        .unwrap();
+        assert_eq!(
+            encoded
+                .query_pairs()
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect::<Vec<_>>(),
+            vec![("status".to_string(), "pending&limit=1".to_string())]
+        );
+        let decide = build_approval_url(
+            "http://127.0.0.1:8080",
+            "approvals_decide",
+            &["api", "admin", "approvals", "wc_appr_abcdefgh", "revoke"],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            decide.as_str(),
+            "http://127.0.0.1:8080/api/admin/approvals/wc_appr_abcdefgh/revoke"
+        );
+        assert!(build_approval_url(
+            "http://192.168.1.5:8080",
+            "approvals_list",
+            &["api", "admin", "approvals"],
+            None,
+        )
+        .is_err());
+        for decision in ["approve", "deny", "revoke"] {
+            assert_eq!(approval_action(decision).unwrap(), decision);
+        }
+        assert_eq!(
+            approval_action("delete").unwrap_err().code,
+            "approvals_invalid_request"
+        );
+        assert_eq!(
+            approval_action("Approve").unwrap_err().code,
+            "approvals_invalid_request"
+        );
+        assert!(validate_approval_id("wc_appr_abcdefgh").is_ok());
+        assert!(validate_approval_id("../escape").is_err());
+        assert_eq!(normalized_approval_status(None).unwrap(), None);
+        assert_eq!(
+            normalized_approval_status(Some(" pending ".into())).unwrap(),
+            Some("pending".into())
+        );
+        assert!(normalized_approval_status(Some("bad\nstatus".into())).is_err());
+        assert_eq!(
+            approval_decision_body(Some("operator reason")),
+            json!({"reason": "operator reason"})
+        );
+        assert_eq!(approval_decision_body(None), json!({"reason": null}));
+    }
+
+    #[test]
+    fn operator_headers_include_bearer_and_confirmation() {
+        let headers = operator_headers("wc_op_test").unwrap();
+        assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer wc_op_test");
+        assert_eq!(headers.get(OPERATOR_CONFIRM_HEADER).unwrap(), "1");
+        assert!(operator_headers("wc_op_bad\ntoken").is_err());
+    }
+
+    #[test]
+    fn approval_response_failures_are_serializable_errors() {
+        let unauthorized = approval_response_error(reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(unauthorized.code, "approvals_authentication_required");
+        assert!(serde_json::to_string(&unauthorized).is_ok());
+        assert_eq!(
+            approval_response_error(reqwest::StatusCode::FORBIDDEN).code,
+            "approvals_permission_denied"
+        );
+        assert_eq!(
+            approval_response_error(reqwest::StatusCode::CONFLICT).code,
+            "approvals_conflict"
+        );
+        assert_eq!(
+            approval_response_error(reqwest::StatusCode::BAD_REQUEST).code,
+            "approvals_invalid_request"
+        );
+    }
+
     #[test]
     fn request_vocabulary_is_closed_and_selectors_are_bounded() {
         assert!(serde_json::from_value::<WorkspaceRequest>(

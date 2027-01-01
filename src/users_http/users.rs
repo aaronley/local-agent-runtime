@@ -44,6 +44,7 @@ fn auth_kind_name(kind: AuthKind) -> &'static str {
         AuthKind::SharedKey => "shared-key",
         AuthKind::ProjectCredential => "project",
         AuthKind::OpenAnonymous => "open",
+        AuthKind::LocalOperatorSession => "local_operator",
     }
 }
 

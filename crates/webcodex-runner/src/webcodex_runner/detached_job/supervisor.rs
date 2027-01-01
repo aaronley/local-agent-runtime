@@ -620,6 +620,7 @@ pub(super) fn internal_mode_command(mode: &str, args: &[String]) -> Result<Comma
                 serde_json::to_string(args)
                     .map_err(|error| format!("failed to encode detached test args: {error}"))?,
             );
+        webcodex_process::mark_command_environment_isolated(&mut command);
         return Ok(command);
     }
     #[cfg(not(test))]
@@ -629,6 +630,7 @@ pub(super) fn internal_mode_command(mode: &str, args: &[String]) -> Result<Comma
                 format!("failed to locate webcodex-runner executable: {error}")
             })?);
         command.arg(mode).args(args).env_clear();
+        webcodex_process::mark_command_environment_isolated(&mut command);
         Ok(command)
     }
 }

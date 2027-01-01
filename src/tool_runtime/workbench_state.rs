@@ -57,6 +57,24 @@ impl ToolRuntime {
         display_name: Option<String>,
         auth: Option<&AuthContext>,
     ) -> ToolResult {
+        // This app-only adapter does not enter the canonical ToolCall dispatcher.
+        // Reuse its authority evaluator before persisting either a name or a clear.
+        let permission = self.permission_evaluator.evaluate_resolved_required(
+            "update_workbench_settings",
+            None,
+            "write",
+        );
+        self.update_workbench_settings_with_permission(display_name, auth, permission)
+    }
+
+    /// Persist a Workbench settings update using an already-evaluated decision
+    /// (the MCP adapter evaluates and gates before execution).
+    pub(crate) fn update_workbench_settings_with_permission(
+        &self,
+        display_name: Option<String>,
+        auth: Option<&AuthContext>,
+        permission: crate::tool_runtime::permissions::PermissionDecision,
+    ) -> ToolResult {
         if auth.is_some_and(|auth| auth.kind == AuthKind::OpenAnonymous) {
             return error(
                 "workbench_settings_access_denied",
@@ -83,14 +101,9 @@ impl ToolRuntime {
             Ok(config) => config,
             Err(message) => return error("invalid_instance_name", &message),
         };
-        // This app-only adapter does not enter the canonical ToolCall dispatcher.
-        // Reuse its authority evaluator before persisting either a name or a clear.
-        let permission = self.permission_evaluator.evaluate_resolved_required(
-            "update_workbench_settings",
-            None,
-            "write",
-        );
-        if matches!(permission.status.as_str(), "denied" | "pending") {
+        if matches!(permission.status.as_str(), "denied" | "pending")
+            || !permission.allows_execution()
+        {
             let mut result = permission_execution_denied_result(&permission);
             add_permission_to_result(&mut result, &permission);
             result.output["state_changed"] = json!(false);

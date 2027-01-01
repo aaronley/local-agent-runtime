@@ -1,5 +1,5 @@
 import type { Navigation } from "./Sidebar";
-import { Activity, Blocks, Cable, FolderKanban, House, Monitor, Settings2 } from "lucide-react";
+import { Activity, Blocks, Cable, FolderKanban, House, Monitor, Settings2, ShieldCheck } from "lucide-react";
 
 const icons = {
   home: House,
@@ -7,6 +7,7 @@ const icons = {
   connection: Cable,
   extensions: Blocks,
   activity: Activity,
+  approvals: ShieldCheck,
   settings: Settings2,
   console: Monitor,
 } satisfies Record<Navigation, typeof House>;

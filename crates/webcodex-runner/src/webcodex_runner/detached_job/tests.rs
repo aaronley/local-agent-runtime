@@ -106,6 +106,7 @@ fn test_request(executable: String, args: Vec<String>) -> DetachedStartRequest {
             stdin: None,
             env: Vec::new(),
             timeout_secs: 10,
+            resource_limits: None,
         },
     }
 }

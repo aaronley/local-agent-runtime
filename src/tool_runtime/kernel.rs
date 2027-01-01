@@ -350,7 +350,7 @@ impl ToolRuntime {
 
     async fn call_tool_with_context_inner(
         &self,
-        request: ToolCallRequest,
+        mut request: ToolCallRequest,
         context: ToolCallContext<'_>,
         invocation_metadata: ToolInvocationMetadata,
         capabilities: ToolProtocolCapabilities,
@@ -360,6 +360,13 @@ impl ToolRuntime {
     ) -> ToolCallOutcome {
         // Admit before any tool-specific await or side effect. The permit is
         // retained through the complete call, including direct SSH effects.
+        // Internal adapter-carried one-shot approval id. Stripped before any
+        // tool argument decoding or canonical business hashing.
+        let approval_id = request
+            .arguments
+            .as_object_mut()
+            .and_then(|object| object.remove("__webcodex_approval_id"))
+            .and_then(|value| value.as_str().map(str::to_string));
         let _maintenance_permit = match self.runner_registry.admit_runtime_call().await {
             Ok(permit) => permit,
             Err(message) => {
@@ -406,8 +413,13 @@ impl ToolRuntime {
         };
         // Action-dependent gateways resolve exact policy before the generic
         // static Session/permission lifecycle and own one specialized ledger.
-        if let Some(mut outcome) =
-            super::specialized::try_dispatch_specialized_gateway(self, &request, context).await
+        if let Some(mut outcome) = super::specialized::try_dispatch_specialized_gateway(
+            self,
+            &request,
+            context,
+            approval_id.as_deref(),
+        )
+        .await
         {
             if !capabilities.execution_only
                 && super::tool_definition::is_model_visible_tool_name(&request.tool_name)
@@ -503,6 +515,7 @@ impl ToolRuntime {
                     capabilities,
                     discovery_tools: invocation_metadata.discovery_tools.clone(),
                     return_timing,
+                    approval_id,
                     ..super::dispatch::DispatchContext::new(context)
                 },
             )

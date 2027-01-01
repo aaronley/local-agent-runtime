@@ -19,6 +19,8 @@ use webcodex_core::runner_protocol::RunnerProjectSummary;
 use webcodex_core::runner_protocol::RunnerRequest;
 
 mod catalog;
+#[cfg(test)]
+pub(crate) use catalog::run_git_bounded_with_program;
 mod created_paths;
 mod lifecycle;
 mod managed_worktree;

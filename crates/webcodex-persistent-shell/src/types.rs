@@ -45,6 +45,8 @@ pub struct ShellLaunch {
     /// succeeds. Its output is drained but never returned to later commands.
     pub initialization: Option<String>,
     pub max_output_bytes: usize,
+    /// Optional Runner sandbox/resource-limit policy for the shell process.
+    pub spawn_options: Option<webcodex_process::SpawnOptions>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

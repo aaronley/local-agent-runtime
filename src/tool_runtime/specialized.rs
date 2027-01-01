@@ -47,6 +47,7 @@ pub(crate) async fn try_dispatch_specialized_gateway(
     runtime: &ToolRuntime,
     request: &super::kernel::ToolCallRequest,
     context: super::kernel::ToolCallContext<'_>,
+    approval_id: Option<&str>,
 ) -> Option<super::kernel::ToolCallOutcome> {
     use super::kernel::{ToolCallErrorStatus, ToolCallOutcome};
     use super::sessions::strip_tool_call_expectation_metadata;
@@ -80,69 +81,120 @@ pub(crate) async fn try_dispatch_specialized_gateway(
             });
         }
     };
-    let invocation = match call {
+    let invocation: Result<SpecializedGatewayMeta, SpecializedGovernanceDenial> = match call {
         ToolCall::PluginTool(call) => crate::plugin_gateway::invoke(
             runtime,
             call,
             context.session_id,
             context.auth,
             context.transport.into(),
+            approval_id,
         )
         .await
-        .map(|invocation| invocation.to_tool_result()),
+        .map(|invocation| invocation.into_tool_result_with_meta()),
         ToolCall::SshResource(call) => crate::ssh_resource_gateway::invoke(
             runtime,
             call,
             context.session_id,
             context.auth,
             context.transport.into(),
+            approval_id,
         )
         .await
-        .map(|invocation| invocation.to_tool_result()),
-        ToolCall::BrowserObserve(call) => {
-            runtime
-                .invoke_browser_observe_gateway(
-                    call,
-                    context.session_id,
-                    context.auth,
-                    context.transport.into(),
-                )
-                .await
-        }
-        ToolCall::BrowserAct(call) => {
-            runtime
-                .invoke_browser_act_gateway(
-                    call,
-                    context.session_id,
-                    context.auth,
-                    context.transport.into(),
-                )
-                .await
-        }
-        ToolCall::ComputerObserve(call) => {
-            runtime
-                .invoke_computer_observe_gateway(
-                    call,
-                    context.session_id,
-                    context.auth,
-                    context.transport.into(),
-                )
-                .await
-        }
-        ToolCall::ComputerControl(call) => {
-            runtime
-                .invoke_computer_control_gateway(
-                    call,
-                    context.session_id,
-                    context.auth,
-                    context.transport.into(),
-                )
-                .await
-        }
+        .map(|invocation| invocation.into_tool_result_with_meta()),
+        ToolCall::BrowserObserve(call) => runtime
+            .invoke_browser_observe_gateway(
+                call,
+                context.session_id,
+                context.auth,
+                context.transport.into(),
+                approval_id,
+            )
+            .await
+            .map(|(result, meta)| SpecializedGatewayMeta { result, ..meta }),
+        ToolCall::BrowserAct(call) => runtime
+            .invoke_browser_act_gateway(
+                call,
+                context.session_id,
+                context.auth,
+                context.transport.into(),
+                approval_id,
+            )
+            .await
+            .map(|(result, meta)| SpecializedGatewayMeta { result, ..meta }),
+        ToolCall::ComputerObserve(call) => runtime
+            .invoke_computer_observe_gateway(
+                call,
+                context.session_id,
+                context.auth,
+                context.transport.into(),
+                approval_id,
+            )
+            .await
+            .map(|(result, meta)| SpecializedGatewayMeta { result, ..meta }),
+        ToolCall::ComputerControl(call) => runtime
+            .invoke_computer_control_gateway(
+                call,
+                context.session_id,
+                context.auth,
+                context.transport.into(),
+                approval_id,
+            )
+            .await
+            .map(|(result, meta)| SpecializedGatewayMeta { result, ..meta }),
         _ => unreachable!("specialized gateway name must parse to its canonical ToolCall"),
     };
+    let transport = match context.transport {
+        super::kernel::ToolTransport::Mcp => "mcp",
+        _ => "api",
+    };
     Some(match invocation {
-        Ok(result) => {
+        Ok(mut meta) => {
+            runtime.data_egress.enforce_tool_result(
+                runtime.security_db.as_ref(),
+                meta.canonical_project.as_deref(),
+                &request.tool_name,
+                transport,
+                "local",
+                &mut meta.result,
+            );
+            let mut correlation = super::window_activity::ToolCallCorrelation::default();
+            if let Some(session_id) = context.session_id {
+                correlation.add_workflow_session(
+                    super::window_activity::WorkflowSessionCorrelation {
+                        session_id: session_id.to_string(),
+                        project: runtime.sessions.session_project(session_id).flatten(),
+                        relation:
+                            super::window_activity::WorkflowSessionCorrelationRelation::Recording,
+                    },
+                );
+            }
+            if let Some(authority_event) = meta.authority_event.take() {
+                correlation.authority_event = Some(authority_event);
+            }
+            ToolCallOutcome {
+                success: meta.result.success,
+                result: Some(meta.result),
+                error_status: None,
+                project: None,
+                model_ergonomics: None,
+                canonical_audit_output: None,
+                canonical_state_changed: None,
+                correlation,
+            }
+        }
+        Err(SpecializedGovernanceDenial::Tool {
+            mut result,
+            canonical_project,
+        }) => {
+            runtime.data_egress.enforce_tool_result(
+                runtime.security_db.as_ref(),
+                canonical_project.as_deref(),
+                &request.tool_name,
+                transport,
+                "local",
+                &mut result,
+            );
             let mut correlation = super::window_activity::ToolCallCorrelation::default();
             if let Some(session_id) = context.session_id {
                 correlation.add_workflow_session(
@@ -165,16 +217,6 @@ pub(crate) async fn try_dispatch_specialized_gateway(
                 correlation,
             }
         }
-        Err(SpecializedGovernanceDenial::Tool(result)) => ToolCallOutcome {
-            success: result.success,
-            result: Some(result),
-            error_status: None,
-            project: None,
-            model_ergonomics: None,
-            canonical_audit_output: None,
-            canonical_state_changed: None,
-            correlation: Default::default(),
-        },
         Err(SpecializedGovernanceDenial::Scope {
             required_scope,
             description,
@@ -421,7 +463,17 @@ pub(crate) enum SpecializedGovernanceDenial {
         required_scope: &'static str,
         description: String,
     },
-    Tool(ToolResult),
+    Tool {
+        result: ToolResult,
+        canonical_project: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct SpecializedGatewayMeta {
+    pub(crate) result: ToolResult,
+    pub(crate) canonical_project: Option<String>,
+    pub(crate) authority_event: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -429,6 +481,19 @@ pub(crate) struct SpecializedInvocationPermit {
     policy: SpecializedOperationPolicy,
     session_start: Option<ToolCallStart>,
     permission: Option<PermissionDecision>,
+    canonical_project: Option<String>,
+    consumed_approval_id: Option<String>,
+    authority_event: Option<Value>,
+}
+
+impl SpecializedInvocationPermit {
+    pub(crate) fn canonical_project(&self) -> Option<&str> {
+        self.canonical_project.as_deref()
+    }
+
+    pub(crate) fn authority_event(&self) -> Option<&Value> {
+        self.authority_event.as_ref()
+    }
 }
 
 fn bounded_ledger_arguments(policy: SpecializedOperationPolicy, identity: &Value) -> Value {
@@ -460,7 +525,7 @@ impl ToolRuntime {
         auth: Option<&AuthContext>,
         identity: &Value,
     ) -> Result<SpecializedInvocationPermit, SpecializedGovernanceDenial> {
-        self.govern_specialized_invocation_on_project(
+        self.govern_specialized_invocation_on_project_with_approval(
             external_tool_name,
             policy,
             transport,
@@ -468,6 +533,8 @@ impl ToolRuntime {
             auth,
             identity,
             None,
+            None,
+            identity,
         )
         .await
     }
@@ -484,6 +551,33 @@ impl ToolRuntime {
         auth: Option<&AuthContext>,
         identity: &Value,
         target_project: Option<&str>,
+    ) -> Result<SpecializedInvocationPermit, SpecializedGovernanceDenial> {
+        self.govern_specialized_invocation_on_project_with_approval(
+            external_tool_name,
+            policy,
+            transport,
+            recording_session_id,
+            auth,
+            identity,
+            target_project,
+            None,
+            identity,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn govern_specialized_invocation_on_project_with_approval(
+        &self,
+        external_tool_name: &str,
+        policy: SpecializedOperationPolicy,
+        transport: SessionTransport,
+        recording_session_id: Option<&str>,
+        auth: Option<&AuthContext>,
+        identity: &Value,
+        target_project: Option<&str>,
+        approval_id: Option<&str>,
+        business_args: &Value,
     ) -> Result<SpecializedInvocationPermit, SpecializedGovernanceDenial> {
         if let Some(required_scope) = policy.authority.first_missing(auth) {
             return Err(SpecializedGovernanceDenial::Scope {
@@ -508,14 +602,36 @@ impl ToolRuntime {
                 }
                 Err(mut result) => {
                     result.output["dispatch_certainty"] = Value::String("not_started".to_string());
-                    return Err(SpecializedGovernanceDenial::Tool(result));
+                    return Err(SpecializedGovernanceDenial::Tool {
+                        result,
+                        canonical_project: target_project.map(str::to_string),
+                    });
                 }
             }
         }
 
-        let business_project = target_project
+        let requested_project = target_project
             .map(str::to_string)
             .or_else(|| resolved_session_project.clone());
+        let mut canonical_project = None;
+        let mut runner_client_id = None;
+        if let Some(project) = requested_project.as_deref() {
+            match self.resolve_project_input_for_auth(project, auth).await {
+                Ok(resolved) => {
+                    canonical_project = Some(resolved.resolved_id);
+                    runner_client_id = Some(resolved.config.client_id);
+                }
+                Err(error) => {
+                    let mut result = error.into_tool_result();
+                    result.output["dispatch_certainty"] = Value::String("not_started".to_string());
+                    return Err(SpecializedGovernanceDenial::Tool {
+                        result,
+                        canonical_project: None,
+                    });
+                }
+            }
+        }
+        let business_project = canonical_project.clone().or(requested_project);
         let contract = policy.session_contract();
         let recorder_metadata = ToolCallRecorderMetadata {
             recording_session_id: recording_session_id.map(str::to_string),
@@ -548,7 +664,10 @@ impl ToolRuntime {
                     result.error.as_deref(),
                     Some("session_lifecycle_denied"),
                 );
-                return Err(SpecializedGovernanceDenial::Tool(result));
+                return Err(SpecializedGovernanceDenial::Tool {
+                    result,
+                    canonical_project: canonical_project.clone(),
+                });
             }
             if let Some(denial) = self.sessions.guard_denial(session_id, contract) {
                 let mut result =
@@ -561,7 +680,10 @@ impl ToolRuntime {
                     result.error.as_deref(),
                     Some("session_guard_denied"),
                 );
-                return Err(SpecializedGovernanceDenial::Tool(result));
+                return Err(SpecializedGovernanceDenial::Tool {
+                    result,
+                    canonical_project: canonical_project.clone(),
+                });
             }
         }
 
@@ -586,17 +708,112 @@ impl ToolRuntime {
                     result.error.as_deref(),
                     Some("permission_denied"),
                 );
-                return Err(SpecializedGovernanceDenial::Tool(result));
+                return Err(SpecializedGovernanceDenial::Tool {
+                    result,
+                    canonical_project: canonical_project.clone(),
+                });
             }
             Some(decision)
         } else {
             None
         };
 
+        let gate_outcome = self
+            .enforce_gateway_approval_gate(
+                external_tool_name,
+                business_args.clone(),
+                auth,
+                approval_id,
+                canonical_project.as_deref(),
+                runner_client_id.as_deref(),
+                transport.as_str(),
+                permission.clone(),
+                policy.effect.consequential(),
+            )
+            .await;
+        let (permission, consumed_approval_id) = match gate_outcome {
+            crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Continue {
+                permission,
+                consumed_approval_id,
+            } => (permission, consumed_approval_id),
+            crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Stop {
+                mut result,
+                permission,
+            } => {
+                if let Some(decision) = permission.as_ref() {
+                    if let Some(start) = session_start.as_mut() {
+                        self.sessions
+                            .record_permission_decision(start, decision.clone());
+                    }
+                    add_permission_to_result(&mut result, decision);
+                }
+                result.output["dispatch_certainty"] = Value::String("not_started".to_string());
+                let failure_kind = result
+                    .output
+                    .get("failure_kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.sessions.record_tool_call_finished(
+                    session_start,
+                    false,
+                    &denial_terminal_projection(
+                        policy,
+                        failure_kind.as_deref().unwrap_or("human_approval_required"),
+                    ),
+                    result.error.as_deref(),
+                    failure_kind.as_deref(),
+                );
+                return Err(SpecializedGovernanceDenial::Tool {
+                    result,
+                    canonical_project: canonical_project.clone(),
+                });
+            }
+        };
+
+        let authority_event = permission
+            .as_ref()
+            .filter(|decision| {
+                decision.status == "auto_approved"
+                    && decision.required
+                    && policy.effect.consequential()
+            })
+            .map(|decision| {
+                let canonical = webcodex_core::security_plane::canonicalize_approval_args(
+                    business_args.clone(),
+                );
+                use sha2::Digest;
+                let action_hash = format!(
+                    "{:x}",
+                    sha2::Sha256::digest(serde_json::to_vec(&canonical).unwrap_or_default())
+                );
+                let summary = webcodex_store::bound_redacted_action_summary(&format!(
+                    "{} {}",
+                    external_tool_name,
+                    canonical_project.as_deref().unwrap_or("")
+                ));
+                let principal = auth
+                    .map(AuthContext::canonical_principal_key)
+                    .unwrap_or_else(|| "anonymous:unauthenticated".to_string());
+                json!({
+                    "event_type": "authority_auto_authorized",
+                    "mode": decision.policy,
+                    "source": self.permission_evaluator.authority_source_name(),
+                    "resolved_rule": decision.reason,
+                    "action_hash": action_hash,
+                    "action_summary": summary,
+                    "risk": decision.risk,
+                    "principal": principal,
+                    "project": canonical_project,
+                })
+            });
+
         Ok(SpecializedInvocationPermit {
             policy,
             session_start,
             permission,
+            canonical_project,
+            consumed_approval_id,
+            authority_event,
         })
     }
 
@@ -609,7 +826,19 @@ impl ToolRuntime {
         success: bool,
         dispatch_certainty: &str,
         failure_kind: Option<&str>,
-    ) {
+    ) -> Option<Value> {
+        let authority_event = permit.authority_event.clone();
+        if let Some(approval_id) = permit.consumed_approval_id.as_deref() {
+            let synthetic = ToolResult {
+                success,
+                output: json!({
+                    "dispatch_certainty": dispatch_certainty,
+                    "failure_kind": failure_kind,
+                }),
+                error: failure_kind.map(str::to_string),
+            };
+            self.record_approval_execution_outcome_from_result(Some(approval_id), &synthetic);
+        }
         let terminal = json!({
             "specialized": permit.policy.audit_projection(),
             "dispatch_certainty": dispatch_certainty,
@@ -624,6 +853,7 @@ impl ToolRuntime {
             (!success).then_some("specialized operation failed"),
             failure_kind,
         );
+        authority_event
     }
 }
 
@@ -717,7 +947,7 @@ mod tests {
             )
             .await
             .expect_err("read-only Session must deny local Plugin execution");
-        let SpecializedGovernanceDenial::Tool(result) = denied else {
+        let SpecializedGovernanceDenial::Tool { result, .. } = denied else {
             panic!("expected Session guard denial");
         };
         assert_eq!(result.output["error_kind"], "session_guard_denied");
@@ -770,7 +1000,7 @@ mod tests {
             )
             .await
             .expect_err("read-only Session must deny Browser control");
-        let SpecializedGovernanceDenial::Tool(result) = denied else {
+        let SpecializedGovernanceDenial::Tool { result, .. } = denied else {
             panic!("expected Browser Session guard denial");
         };
         assert_eq!(result.output["error_kind"], "session_guard_denied");
@@ -822,7 +1052,7 @@ mod tests {
             )
             .await
             .expect_err("Browser control requires Standard permission");
-        let SpecializedGovernanceDenial::Tool(result) = denied else {
+        let SpecializedGovernanceDenial::Tool { result, .. } = denied else {
             panic!("expected Browser permission denial");
         };
         assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -872,7 +1102,7 @@ mod tests {
             )
             .await
             .expect_err("restricted authority must deny specialized local execution");
-        let SpecializedGovernanceDenial::Tool(result) = denied else {
+        let SpecializedGovernanceDenial::Tool { result, .. } = denied else {
             panic!("expected permission denial");
         };
         assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -930,7 +1160,7 @@ mod tests {
             )
             .await
             .expect_err("foreign authority must not attach to exact recording Session");
-        let SpecializedGovernanceDenial::Tool(result) = denied else {
+        let SpecializedGovernanceDenial::Tool { result, .. } = denied else {
             panic!("expected exact Session authority denial");
         };
         assert_eq!(result.output["failure_kind"], "session_authority_denied");

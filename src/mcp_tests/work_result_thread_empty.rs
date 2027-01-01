@@ -29,6 +29,7 @@ async fn open_panel(
         crate::mcp::request_policy::McpSurface::Adaptive,
         None,
         runtime.runtime_info.mcp_text_json_compat_enabled,
+        None,
     )
     .await
 }

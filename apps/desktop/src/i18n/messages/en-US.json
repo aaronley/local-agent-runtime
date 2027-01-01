@@ -12,6 +12,7 @@
   "nav.home": "Home",
   "nav.projects": "Projects",
   "nav.activity": "Activity",
+  "nav.approvals": "Approvals",
   "nav.settings": "Settings",
   "locale.label": "Language",
   "appearance.label": "Appearance",
@@ -513,5 +514,14 @@
   "error.tailscaleAction": "Check Tailscale installation, sign-in, HTTPS certificates, and Funnel policy in the Tailscale admin console, then re-check.",
   "error.stage.tailscale_preflight": "Tailscale Funnel preflight check",
   "error.publicIngressActiveTitle": "Another public connection is already running",
-  "error.publicIngressActiveAction": "Stop the currently active public connection first, then start this one."
+  "error.publicIngressActiveAction": "Stop the currently active public connection first, then start this one.",
+  "approvals.title": "Approvals",
+  "approvals.pendingCount": "{{count}} pending approvals",
+  "approvals.empty": "No pending approvals",
+  "approvals.error": "Approvals could not be loaded or updated.",
+  "approvals.approve": "Approve",
+  "approvals.deny": "Deny",
+  "approvals.expiresIn": "Expires in {{time}}",
+  "approvals.expired": "Expired",
+  "approvals.localOnly": "Approvals are only available for the local WebCodex Server."
 }

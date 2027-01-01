@@ -61,6 +61,7 @@ fn launch(root: &Path, shell_id: &str, session_id: &str) -> ShellLaunch {
         env: std::env::vars().collect(),
         initialization: None,
         max_output_bytes: 4096,
+        spawn_options: None,
     }
 }
 

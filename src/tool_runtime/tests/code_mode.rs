@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 struct ObservedRunnerRequest {
     client_id: String,
     cwd: Option<String>,
+    security_context: None,
 }
 
 fn spawn_code_mode_call_with_transport(
@@ -158,6 +159,7 @@ async fn call_code_mode_with_local_runners(
             observed.push(ObservedRunnerRequest {
                 client_id: (*client_id).to_string(),
                 cwd: request.cwd.clone(),
+                security_context: None,
             });
             complete_agent_request_by_running_locally(runtime, client_id, request).await;
         }

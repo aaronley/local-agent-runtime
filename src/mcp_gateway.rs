@@ -7,8 +7,8 @@
 pub(crate) use webcodex_core::mcp_gateway::*;
 
 use crate::auth::{AuthContext, SCOPE_MCP_LOCAL};
-use crate::tool_runtime::ToolRuntime;
-use serde::Deserialize;
+use crate::tool_runtime::{ToolResult, ToolRuntime};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
@@ -129,7 +129,7 @@ enum GatewaySuccess {
     UpstreamToolResult(McpGatewayToolResult),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct McpToolArguments {
     action: String,
@@ -182,6 +182,10 @@ pub(crate) async fn call(
     runtime: &ToolRuntime,
     arguments: Value,
     auth: Option<&AuthContext>,
+    approval_id: Option<&str>,
+    canonical_project: Option<&str>,
+    runner_client_id: Option<&str>,
+    authority_event_out: Option<&mut Option<Value>>,
 ) -> Value {
     if !authorized(auth) {
         return gateway_error_result(GatewayError::local(
@@ -198,6 +202,85 @@ pub(crate) async fn call(
             ));
         }
     };
+    let consequential = parsed.action == "call";
+    let business_args = serde_json::to_value(&parsed).unwrap_or(Value::Null);
+    let decision = if consequential {
+        let decision = runtime.permission_evaluator.evaluate_resolved_required(
+            MCP_TOOL_NAME,
+            canonical_project,
+            "external_write",
+        );
+        if decision.status == "denied" || decision.status == "pending" {
+            let mut result =
+                crate::tool_runtime::permissions::permission_execution_denied_result(&decision);
+            crate::tool_runtime::permissions::add_permission_to_result(&mut result, &decision);
+            result.output["dispatch_certainty"] = Value::String("not_started".to_string());
+            return mcp_gateway_error_value(&result.output, result.error.as_deref());
+        }
+        Some(decision)
+    } else {
+        None
+    };
+    let gate_outcome = runtime
+        .enforce_gateway_approval_gate(
+            MCP_TOOL_NAME,
+            business_args.clone(),
+            auth,
+            approval_id,
+            canonical_project,
+            runner_client_id,
+            "mcp",
+            decision,
+            consequential,
+        )
+        .await;
+    let (permission, consumed_approval_id) = match gate_outcome {
+        crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Continue {
+            permission,
+            consumed_approval_id,
+        } => (permission, consumed_approval_id),
+        crate::tool_runtime::permissions::approval_gate::ApprovalGateOutcome::Stop {
+            mut result,
+            permission,
+        } => {
+            if let Some(decision) = permission.as_ref() {
+                crate::tool_runtime::permissions::add_permission_to_result(&mut result, decision);
+            }
+            result.output["dispatch_certainty"] = Value::String("not_started".to_string());
+            return mcp_gateway_error_value(&result.output, result.error.as_deref());
+        }
+    };
+    let authority_event = permission
+        .as_ref()
+        .filter(|decision| decision.status == "auto_approved" && decision.required && consequential)
+        .map(|decision| {
+            let canonical =
+                webcodex_core::security_plane::canonicalize_approval_args(business_args.clone());
+            use sha2::Digest;
+            let action_hash = format!(
+                "{:x}",
+                sha2::Sha256::digest(serde_json::to_vec(&canonical).unwrap_or_default())
+            );
+            let summary = webcodex_store::bound_redacted_action_summary(&format!(
+                "{} {}",
+                MCP_TOOL_NAME,
+                canonical_project.unwrap_or("")
+            ));
+            let principal = auth
+                .map(AuthContext::canonical_principal_key)
+                .unwrap_or_else(|| "anonymous:unauthenticated".to_string());
+            json!({
+                "event_type": "authority_auto_authorized",
+                "mode": decision.policy,
+                "source": runtime.permission_evaluator.authority_source_name(),
+                "resolved_rule": decision.reason,
+                "action_hash": action_hash,
+                "action_summary": summary,
+                "risk": decision.risk,
+                "principal": principal,
+                "project": canonical_project,
+            })
+        });
 
     let result = match parsed.action.as_str() {
         "list" => list(runtime, parsed, auth)
@@ -217,7 +300,61 @@ pub(crate) async fn call(
             "action must be one of list, status, describe, or call",
         )),
     };
-    render_gateway_result(result)
+    let rendered = render_gateway_result(result);
+    let mut tool_result = ToolResult::ok(rendered);
+    runtime.data_egress.enforce_tool_result(
+        runtime.security_db.as_ref(),
+        canonical_project,
+        MCP_TOOL_NAME,
+        "mcp",
+        "local",
+        &mut tool_result,
+    );
+    if let Some(decision) = permission.as_ref() {
+        crate::tool_runtime::permissions::add_permission_to_result(&mut tool_result, decision);
+    }
+    if let Some(approval_id) = consumed_approval_id.as_deref() {
+        if let Some(db) = runtime.security_db.as_ref() {
+            let is_error = tool_result.output.get("isError").and_then(Value::as_bool) == Some(true);
+            let dispatch_state = tool_result
+                .output
+                .pointer("/structuredContent/dispatchState")
+                .and_then(Value::as_str);
+            let outcome = if is_error && dispatch_state == Some("outcome_unknown") {
+                "outcome_unknown"
+            } else if is_error {
+                "failed"
+            } else {
+                "completed"
+            };
+            let _ = db.record_approval_execution_outcome(approval_id, outcome);
+        }
+    }
+    if let Some(slot) = authority_event_out {
+        if let Some(event) = authority_event {
+            *slot = Some(event);
+        }
+    }
+    if tool_result.success {
+        tool_result.output
+    } else {
+        mcp_gateway_error_value(&tool_result.output, tool_result.error.as_deref())
+    }
+}
+
+fn mcp_gateway_error_value(output: &Value, error: Option<&str>) -> Value {
+    let text = match output.get("content").and_then(Value::as_array) {
+        Some(_) => error
+            .map(str::to_string)
+            .unwrap_or_else(|| serde_json::to_string(output).unwrap_or_default()),
+        None => serde_json::to_string(output)
+            .unwrap_or_else(|_| error.unwrap_or("mcp_tool error").to_string()),
+    };
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": output,
+        "isError": true
+    })
 }
 
 async fn list(
@@ -1380,7 +1517,7 @@ mod tests {
                 json!({"action":"describe","server":"provider","tool":"echo"}),
                 json!({"action":"call","server":"provider","tool":"echo","arguments":{}}),
             ] {
-                let result = call(&runtime, args, auth).await;
+                let result = call(&runtime, args, auth, None, None, None, None).await;
                 assert_eq!(result["isError"], true);
                 assert_eq!(
                     result["structuredContent"]["error"]["code"],

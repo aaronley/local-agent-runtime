@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { WorkspaceProvider } from "./features/workspace/WorkspaceContext";
 import { Button } from "@mantine/core";
 import { DesktopMantineProvider } from "./components/DesktopMantineProvider";
@@ -20,6 +20,8 @@ import { ConnectionPanel } from "./features/connection/ConnectionPanel";
 import { ActivityPanel } from "./features/activity/ActivityPanel";
 import { SettingsPanel } from "./features/settings/SettingsPanel";
 import { RuntimeConsolePanel } from "./features/console/RuntimeConsolePanel";
+import { ApprovalsPanel } from "./features/approvals/ApprovalsPanel";
+import { listPendingApprovals } from "./features/approvals/approvals-api";
 import { useLocale } from "./i18n/locale";
 import { operationLabel } from "./i18n/presentation";
 
@@ -36,6 +38,50 @@ function DesktopApp() {
   const { state, activity, chatgptActivityQueryStatus, navigation, previousPage, activityTarget, setNavigation, refreshing, preserveWorkspacePollDeadline, error, setError, cancelSubmittingId, showSetup, setupOrigin, closeSetup, setStartupAttempt, mainRef, commitState, openSetup, refresh, resumeRuntime, cancelCurrentOperation, runStateOperation } = useDesktopWorkspace();
   const coreFailure = state?.runtime_error?.code === "desktop_core_unavailable" ? state.runtime_error : null;
   const updates = useRuntimeUpdates(Boolean(state && !state.current_operation && !state.configuration_issue && !coreFailure));
+  const [approvalAccess, setApprovalAccess] = useState<{ base_url: string; operator_token: string } | null>(null);
+  const [pendingApprovalCount, setPendingApprovalCount] = useState(0);
+  const topology = state?.topology;
+  const localTopology = Boolean(topology && topology.experience === "full" && topology.server.kind === "local" && topology.runner.kind === "local");
+  useEffect(() => {
+    let cancelled = false;
+    if (!localTopology) {
+      setApprovalAccess(null);
+      setPendingApprovalCount(0);
+      return;
+    }
+    const loadAccess = desktopApi.localOperatorApprovalAccess;
+    if (typeof loadAccess !== "function") {
+      setApprovalAccess(null);
+      return;
+    }
+    void loadAccess().then(access => {
+      if (!cancelled) setApprovalAccess(access);
+    }).catch(() => {
+      if (!cancelled) {
+        setApprovalAccess(null);
+        setPendingApprovalCount(0);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [localTopology, state?.persistent_environment]);
+  useEffect(() => {
+    if (!approvalAccess) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const rows = await listPendingApprovals({ baseUrl: approvalAccess.base_url, operatorToken: approvalAccess.operator_token });
+        if (!cancelled) setPendingApprovalCount(rows.length);
+      } catch {
+        if (!cancelled) setPendingApprovalCount(0);
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => { void poll(); }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [approvalAccess]);
   const openSettings = (section: "diagnostics" | "runtime" | "network" | "access") => { setSettingsSection(section); setNavigation("settings"); };
   if (!state) {
     return (
@@ -88,7 +134,7 @@ function DesktopApp() {
 
   return (
     <WorkspaceProvider state={state} suspended={refreshing} preservePollDeadline={preserveWorkspacePollDeadline}><div className="app-shell">
-      <Sidebar state={state} navigation={navigation} setNavigation={setNavigation} />
+      <Sidebar state={state} navigation={navigation} setNavigation={setNavigation} pendingApprovalCount={pendingApprovalCount} />
 
       <main className="main-content" ref={mainRef} tabIndex={-1}>
         {navigation === "settings" && previousPage === "connection" && <button className="back-button" onClick={() => setNavigation("connection")}>{t("setup.backConnections")}</button>}
@@ -177,6 +223,9 @@ function DesktopApp() {
         {navigation === "activity" && <ActivityPanel target={activityTarget} activity={activity} />}
         {navigation === "extensions" && <ExtensionsPanel state={state} onState={commitState} initialTab={extensionTab} />}
         {navigation === "console" && <RuntimeConsolePanel state={state} onSettings={() => openSettings("runtime")} />}
+        {navigation === "approvals" && (approvalAccess
+          ? <ApprovalsPanel baseUrl={approvalAccess.base_url} operatorToken={approvalAccess.operator_token} onPendingCount={setPendingApprovalCount} />
+          : <p className="approvals-unavailable">{t("approvals.localOnly")}</p>)}
         {navigation === "settings" && <SettingsPanel state={state} onState={commitState} onChangeSetup={() => { setSettingsSection("runtime"); openSetup(); }} onStopRuntime={() => void runStateOperation(desktopApi.stopLocalRuntime)} initialSection={settingsSection} onActivity={() => setNavigation("activity")} onConnection={() => setNavigation("connection")} updates={updates} />}
       </main>
     </div></WorkspaceProvider>

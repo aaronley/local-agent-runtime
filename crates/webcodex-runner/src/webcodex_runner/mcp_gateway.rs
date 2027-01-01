@@ -9,7 +9,7 @@
 
 use super::config::{McpGatewayConfig, McpGatewayProviderConfig, MCP_GATEWAY_MAX_CWD_BYTES};
 use super::mcp_gateway_http::{
-    build_pinned_http_client, mark_http_service_started, resolve_and_pin_endpoint,
+    build_pinned_http_client, mark_http_service_started, resolve_and_pin_endpoint_with_policy,
     resolve_streamable_http_headers, start_streamable_http_transport, StreamableHttpHandle,
 };
 #[cfg(windows)]
@@ -280,6 +280,22 @@ impl McpGatewayManager {
     /// Exact process-lifetime provider inventory projected in normal Runner
     /// registration. Reading it does not start a provider process and does not
     /// expose executable, argv, environment, PID, stderr, or secret material.
+    /// Retire the live session bound to one provider target after secret-lease
+    /// revocation. Returns the number of retired sessions.
+    pub(crate) fn retire_secret_lease_target(&self, target_id: &str) -> u32 {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.providers.get(target_id) {
+            Some(entry) => {
+                entry.retire_connection_nonblocking();
+                1
+            }
+            None => 0,
+        }
+    }
+
     pub(crate) fn provider_inventory(&self) -> Vec<McpGatewayProvider> {
         self.state
             .read()
@@ -1011,20 +1027,30 @@ impl ProviderConnection {
                     "provider_runtime_unavailable",
                 )
             })?;
-        let (endpoint, extra_root_cert_der) =
-            match runtime.block_on(resolve_and_pin_endpoint(url, timeout)) {
-                Ok(resolved) => resolved,
-                Err(code) => {
-                    // Do not block in `Runtime::drop` waiting on a hung OS DNS
-                    // `getaddrinfo` worker after `DNS_RESOLUTION_TIMEOUT_CAP`.
-                    runtime.shutdown_background();
-                    return Err(setup_failure(
-                        &diagnostics,
-                        ProviderFailureStage::Spawn,
-                        code,
-                    ));
-                }
-            };
+        // Effective Runner egress policy (DenyAll by operator default). When
+        // invoked outside a dispatch scope (direct unit usage), preserve the
+        // legacy SSRF-only baseline with an explicit Unrestricted policy.
+        let egress_policy = crate::webcodex_runner::config::active_spawn_policy()
+            .map(|policy| policy.egress_policy())
+            .unwrap_or_else(|| webcodex_core::egress_policy::EgressPolicy {
+                mode: webcodex_core::egress_policy::EgressMode::Unrestricted,
+                ..webcodex_core::egress_policy::EgressPolicy::default()
+            });
+        let (endpoint, extra_root_cert_der) = match runtime.block_on(
+            resolve_and_pin_endpoint_with_policy(url, timeout, &egress_policy),
+        ) {
+            Ok(resolved) => resolved,
+            Err(code) => {
+                // Do not block in `Runtime::drop` waiting on a hung OS DNS
+                // `getaddrinfo` worker after `DNS_RESOLUTION_TIMEOUT_CAP`.
+                runtime.shutdown_background();
+                return Err(setup_failure(
+                    &diagnostics,
+                    ProviderFailureStage::Spawn,
+                    code,
+                ));
+            }
+        };
         let remaining = match timeout
             .checked_sub(started.elapsed())
             .filter(|remaining| !remaining.is_zero())
@@ -1237,6 +1263,7 @@ impl ProviderConnection {
             // resolved environment below is limited to explicit env_from_env
             // mappings plus the minimal non-secret Windows OS bootstrap.
             .env_clear();
+        webcodex_process::mark_command_environment_isolated(&mut command);
         for (destination, value) in environment {
             command.env(destination, value);
         }
@@ -1247,8 +1274,9 @@ impl ProviderConnection {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = ManagedChild::spawn_background(&mut command)
-            .map_err(|_| ProviderFailure::before_send("provider_spawn_failed"))?;
+        let mut child =
+            crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command)
+                .map_err(|_| ProviderFailure::before_send("provider_spawn_failed"))?;
         update_provider_diagnostics(&diagnostics, |snapshot| {
             snapshot.phase = McpGatewayProviderPhase::Spawned;
             snapshot.process_alive = true;

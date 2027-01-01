@@ -16,6 +16,7 @@ import type {
 
 import type { CloudflareConnectionRequest, CloudflareConnectionStatus, CloudflareOAuthHandoff, GeminiProviderPreference, McpProviderRequest, TailscaleFunnelPreflight, TunnelProfileAction, TunnelProfileRequest } from "../models/connections-tools";
 import type { CodingAgentRequest, SshRegisterRequest, SshResourcesSnapshot, SshMutationResult, RunnerCapabilityAuthorizationSnapshot } from "../models/runner-capabilities";
+import type { ApprovalDecision, HumanApproval } from "../models/approvals";
 
 export const desktopApi = {
   shellRestoreOnly: () => invoke<boolean>("desktop_shell_restore_only"),
@@ -84,6 +85,15 @@ export const desktopApi = {
   requestComputerPermission: (action: "accessibility" | "screen_recording" | "open_settings" | "open_accessibility_settings" | "open_screen_recording_settings" | "show_runner") => invoke<ComputerPermissions>("request_computer_permission", { action }),
   updateTunnelConfig: (request: { action: "save"; tunnelId: string; apiKey: string | null } | { action: "use_environment" }) =>
     invoke<DesktopState>("update_tunnel_config", { request }),
+  localOperatorApprovalAccess: () => invoke<{ base_url: string; operator_token: string }>("local_operator_approval_access"),
+  listHumanApprovals: (status?: string | null) =>
+    invoke<HumanApproval[]>("list_human_approvals", { status: status ?? null }),
+  decideHumanApproval: (approvalId: string, decision: ApprovalDecision, reason?: string | null) =>
+    invoke<HumanApproval>("decide_human_approval", {
+      approvalId,
+      decision,
+      reason: reason ?? null,
+    }),
   getState: () => invoke<DesktopState>("get_desktop_state"),
   openPowerShellInstallGuide: () => invoke<void>("open_powershell_install_guide"),
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),

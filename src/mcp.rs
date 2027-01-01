@@ -909,6 +909,9 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             if let Some(job_trace) = correlation.job_audit_summary() {
                 summary["job_trace"] = job_trace;
             }
+            if let Some(authority_event) = correlation.authority_event_summary() {
+                summary["authority_event"] = authority_event;
+            }
             if let Some(import) = &import_summary {
                 summary["host_file_import"] = import.clone();
             }
@@ -1010,6 +1013,7 @@ pub async fn mcp_post(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                     surface,
                     default_project.as_deref(),
                     text_json_compat,
+                    request_header(req, "x-webcodex-approval-id"),
                 )),
             ),
         ),
@@ -1451,6 +1455,7 @@ async fn handle_mcp_request_with_lifecycle(
         request_policy::McpSurface::Adaptive,
         None,
         runtime.runtime_info.mcp_text_json_compat_enabled,
+        None,
     )
     .await
 }
@@ -1470,6 +1475,7 @@ async fn handle_mcp_request_for_surface(
     surface: request_policy::McpSurface,
     default_project: Option<&str>,
     text_json_compat: bool,
+    approval_header: Option<&str>,
 ) -> McpOutcome {
     let server_mcp_apps_enabled =
         server_mcp_apps_enabled && surface != request_policy::McpSurface::Cli;
@@ -1657,6 +1663,7 @@ async fn handle_mcp_request_for_surface(
                 surface,
                 default_project,
                 text_json_compat,
+                approval_header,
             )
             .await;
         }
@@ -1733,6 +1740,89 @@ pub(crate) fn cli_model_output_schema_for_test(tool: &str) -> Value {
 /// Observe one actual invocation immediately before and after CLI rendering.
 /// This does not replay effects or construct a replacement Runtime result.
 #[cfg(test)]
+pub(crate) fn parse_mcp_invocation_envelope_for_test(
+    tool: &str,
+    arguments: &mut Value,
+    full: bool,
+) -> Result<Option<String>, String> {
+    tools::parse_mcp_invocation_envelope(tool, arguments, full).map(|envelope| envelope.approval_id)
+}
+
+#[cfg(test)]
+pub(crate) async fn cli_call_outcome_for_test(
+    runtime: &ToolRuntime,
+    tool: &str,
+    arguments: Value,
+    auth: &AuthContext,
+) -> String {
+    let params = if cli::is_direct(tool) || tool == "search_mentions" {
+        json!({"name":tool,"arguments":arguments})
+    } else {
+        json!({"name":"call_runtime_tool","arguments":{"tool":tool,"arguments":arguments}})
+    };
+    let request = JsonRpcRequest {
+        jsonrpc: Some("2.0".into()),
+        method: "tools/call".into(),
+        id: Some(json!(1)),
+        params,
+    };
+    let outcome = handle_mcp_request_for_surface(
+        runtime,
+        request,
+        Some(auth),
+        McpProtocolEra::Legacy,
+        HostFileImportTrust::Untrusted,
+        None,
+        None,
+        None,
+        true,
+        true,
+        None,
+        request_policy::McpSurface::Cli,
+        None,
+        runtime.runtime_info.mcp_text_json_compat_enabled,
+        None,
+    )
+    .await;
+    format!("{outcome:?}")
+}
+
+#[cfg(test)]
+pub(crate) async fn cli_call_with_approval_header_for_test(
+    runtime: &ToolRuntime,
+    tool: &str,
+    arguments: Value,
+    auth: &AuthContext,
+    approval_header: Option<&str>,
+) -> String {
+    let request = JsonRpcRequest {
+        jsonrpc: Some("2.0".into()),
+        method: "tools/call".into(),
+        id: Some(json!(1)),
+        params: json!({"name":tool,"arguments":arguments}),
+    };
+    let outcome = handle_mcp_request_for_surface(
+        runtime,
+        request,
+        Some(auth),
+        McpProtocolEra::Legacy,
+        HostFileImportTrust::Untrusted,
+        None,
+        None,
+        None,
+        true,
+        true,
+        None,
+        request_policy::McpSurface::Cli,
+        None,
+        runtime.runtime_info.mcp_text_json_compat_enabled,
+        approval_header,
+    )
+    .await;
+    format!("{outcome:?}")
+}
+
+#[cfg(test)]
 pub(crate) async fn cli_call_with_model_for_test(
     runtime: &ToolRuntime,
     tool: &str,
@@ -1765,6 +1855,7 @@ pub(crate) async fn cli_call_with_model_for_test(
         request_policy::McpSurface::Cli,
         None,
         runtime.runtime_info.mcp_text_json_compat_enabled,
+        None,
     )
     .await;
     let McpOutcome::Ok(mut body) = outcome else {

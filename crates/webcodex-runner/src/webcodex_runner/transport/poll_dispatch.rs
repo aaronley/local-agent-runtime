@@ -570,6 +570,9 @@ pub(crate) fn handle_one_poll(
     if let Some((_, provider, revision)) = provider_update {
         provider.mark_status_reported(revision);
     }
+    for request in &response.pending_secret_lease_revocations {
+        runtime.handle_revoke_secret_lease(runtime.secret_leases().as_ref(), request);
+    }
     let sink = RunnerSink::Http(HttpSendConfig {
         client: client.clone(),
         server_url: cfg.server_url.clone(),

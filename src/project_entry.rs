@@ -24,6 +24,19 @@ pub(crate) mod tailscale_transport;
 #[path = "project_entry_windows.rs"]
 mod windows_private_state;
 
+#[cfg(windows)]
+pub(crate) fn protect_private_auth_directory(path: &std::path::Path) -> Result<(), String> {
+    windows_private_state::protect_private_directory(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn write_new_private_auth_file(
+    path: &std::path::Path,
+    content: &[u8],
+) -> Result<(), String> {
+    windows_private_state::write_new_private_file(path, content)
+}
+
 pub(crate) use openai_tunnel_service::{
     OpenAiTunnel, OpenAiTunnelPrerequisites, OpenAiTunnelRecovery,
 };

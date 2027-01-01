@@ -38,6 +38,7 @@ fn file_read_request(
         plugin_gateway: None,
         coding_agent: None,
         persistent_shell: None,
+        security_context: None,
     }
 }
 
