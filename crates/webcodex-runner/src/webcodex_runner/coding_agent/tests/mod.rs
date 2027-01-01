@@ -71,6 +71,7 @@ fn fake_config(executable: String, args: Vec<String>) -> AcpConfig {
             args,
             env_from_env: BTreeMap::new(),
             allowed_config_options: vec!["mode".to_string()],
+            cumulative_token_usage_v1: false,
         }],
     }
 }
@@ -121,7 +122,7 @@ def log(x):
  with open(log_path,'a',encoding='utf-8') as f: f.write(json.dumps(x,separators=(',',':'))+'\n')
 def send(x):
  log({'send':x}); print(json.dumps(x),flush=True)
-log({'startup_pid':os.getpid(),'env_keys':sorted(k for k in os.environ if k.startswith('WEBCODEX_TEST_ACP_') or k=='ACP_VISIBLE')})
+log({'startup_pid':os.getpid(),'env_keys':sorted(k for k in os.environ if k.startswith('WEBCODEX_TEST_ACP_') or k=='ACP_VISIBLE'),'secret_lease':os.environ.get('WEBCODEX_SECRET_LEASE')})
 for line in sys.stdin:
  m=json.loads(line); log({'recv':m}); method=m.get('method'); rid=m.get('id')
  if method=='initialize':
@@ -622,3 +623,104 @@ mod model_gateway;
 mod protocol;
 mod recovery;
 mod terminal;
+
+#[test]
+fn acp_environment_propagates_runner_owned_secret_lease_and_rejects_override_mapping() {
+    use super::super::secret_leases::SecretString;
+
+    let mut configured = fake_config("cmd".to_string(), Vec::new()).agents.remove(0);
+    configured.env_from_env.insert(
+        ACP_SECRET_LEASE_ENV.to_string(),
+        "SOURCE_SECRET".to_string(),
+    );
+    let error = resolve_environment(&configured, None).unwrap_err();
+    assert!(
+        error.contains("Runner-owned"),
+        "provider must not map {ACP_SECRET_LEASE_ENV}: {error}"
+    );
+
+    configured.env_from_env.clear();
+    let lease = ResolvedLeaseSecret {
+        lease_id: "lease-test".to_string(),
+        secret_ref: "provider-main".to_string(),
+        value: SecretString::new("lease-secret-value".to_string()),
+    };
+    let environment = resolve_environment(&configured, Some(&lease)).unwrap();
+    assert_eq!(environment.len(), 1);
+    assert_eq!(environment[0].0, ACP_SECRET_LEASE_ENV);
+    assert_eq!(
+        environment[0].1,
+        std::ffi::OsString::from("lease-secret-value")
+    );
+    assert!(resolve_environment(&configured, None).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn handle_with_security_propagates_active_policy_and_secret_lease_to_worker_and_live_probe() {
+    use super::super::secret_leases::SecretString;
+    use webcodex_core::coding_agent::{
+        CodingAgentDiagnoseOutcome, CodingAgentDiagnoseRequest, CodingAgentResponsePayload,
+    };
+    let temp = crate::tests::executable_tempdir();
+    let (exe, args) = fake_agent(&temp, "end");
+    let cfg = fake_config(exe, args);
+    let projects = project_fixture(&temp);
+    let root = temp.path().join("repo");
+    let manager = CodingAgentManager::with_store(&cfg, temp.path().join("store")).unwrap();
+    let lease = ResolvedLeaseSecret {
+        lease_id: "lease-test".to_string(),
+        secret_ref: "provider-main".to_string(),
+        value: SecretString::new("synthetic-lease-value".to_string()),
+    };
+    let policy = RunnerPolicy::default();
+    let run = "wc_agent_run_leasemw01";
+    let start = manager.handle_with_security(
+        start_request(&manager, &root, run, BTreeMap::new()),
+        &projects,
+        &policy,
+        Some(&lease),
+    );
+    assert!(start.error.is_none(), "{:?}", start.error);
+    let observation = wait_for_terminal_observation(&manager, run);
+    assert!(observation.run.state.terminal());
+
+    let provider = manager.providers().remove(0);
+    let diagnose = CodingAgentRequest::Diagnose(CodingAgentDiagnoseRequest {
+        run_id: "wc_agent_run_leasemwdiag01".to_string(),
+        runtime_project_id: "agent:test:demo".to_string(),
+        project_root: root.to_string_lossy().to_string(),
+        provider_id: provider.provider_id,
+        provider_instance_id: provider.provider_instance_id,
+        include_live_acp: true,
+    });
+    let response = manager.handle_with_security(diagnose, &projects, &policy, Some(&lease));
+    match response.payload {
+        Some(CodingAgentResponsePayload::Diagnose { live_acp, .. }) => {
+            let live = live_acp.expect("live probe result");
+            assert_eq!(live.outcome, CodingAgentDiagnoseOutcome::Ok);
+        }
+        other => panic!("expected Diagnose payload, got {other:?}"),
+    }
+    let startups: Vec<_> = wire_log(&temp)
+        .into_iter()
+        .filter(|entry| entry.get("startup_pid").is_some())
+        .collect();
+    assert!(
+        startups.len() >= 2,
+        "expected worker and probe startups: {startups:?}"
+    );
+    for startup in startups {
+        assert_eq!(
+            startup.get("secret_lease").and_then(Value::as_str),
+            Some("synthetic-lease-value"),
+            "spawned ACP process must receive Runner-owned lease: {startup:?}"
+        );
+    }
+    assert_eq!(
+        manager
+            .drain_workers_until(Instant::now() + Duration::from_secs(3))
+            .timed_out,
+        0
+    );
+}

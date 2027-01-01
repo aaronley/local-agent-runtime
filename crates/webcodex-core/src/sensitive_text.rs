@@ -173,6 +173,16 @@ fn bytes_start_pem_header(line: &[u8]) -> bool {
 }
 
 fn match_webcodex_token(bytes: &[u8], start: usize) -> Option<usize> {
+    const SERVER_AGENT_ID_PREFIXES: &[&[u8]] =
+        &[b"wc_agent_run_", b"wc_agent_task_", b"wc_agent_wait_"];
+    let tail = bytes.get(start..)?;
+    if SERVER_AGENT_ID_PREFIXES
+        .iter()
+        .any(|reserved| tail.starts_with(reserved))
+        && !tail.starts_with(b"wc_agent_task_fence_")
+    {
+        return None;
+    }
     for prefix in WEBCODEX_SECRET_PREFIXES {
         let prefix = prefix.as_bytes();
         if bytes[start..].starts_with(prefix) {
@@ -778,6 +788,29 @@ mod tests {
         assert_eq!(json_result.match_count, 1);
         assert_eq!(json_result.rule_ids, vec!["kv_secret_assignment"]);
         assert!(!json_result.text.contains("CanaryValue"));
+    }
+
+    #[test]
+    fn server_agent_ids_are_exempt_but_instruction_fences_are_redacted() {
+        for id in [
+            "wc_agent_run_abcdef123456",
+            "wc_agent_task_abcdef123456",
+            "wc_agent_wait_abcdef123456",
+            "wc_agent_task_attempt_abcdef123456",
+        ] {
+            assert!(
+                scan_sensitive_content(id).is_empty(),
+                "server identifier {id} must remain exempt"
+            );
+        }
+        let fence = "wc_agent_task_fence_0123456789abcdef";
+        let matches = scan_sensitive_content(fence);
+        assert_eq!(matches.len(), 1, "fence token must be treated as sensitive");
+        assert_eq!(matches[0].rule_id, "webcodex_token");
+        let redacted = redact_sensitive_content(&format!("before {fence} after"));
+        assert_eq!(redacted.match_count, 1);
+        assert!(!redacted.text.contains(fence));
+        assert!(redacted.text.contains("[redacted:egress:webcodex_token]"));
     }
 
     #[test]

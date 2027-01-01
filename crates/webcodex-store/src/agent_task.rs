@@ -42,6 +42,7 @@ pub(crate) const AGENT_TASK_ENDPOINT_TAKEOVER_LEASE_MS: i64 = 30 * 60_000;
 const OP_CREATE_AGENT_TASK: &str = "create_agent_task";
 const OP_START_AGENT_TASK_ATTEMPT: &str = "start_agent_task_attempt";
 const OP_COMPLETE_AGENT_TASK_ATTEMPT: &str = "complete_agent_task_attempt";
+const OP_CANCEL_AGENT_TASK: &str = "cancel_agent_task";
 
 include!("agent_task/models.rs");
 include!("agent_task/operations.rs");

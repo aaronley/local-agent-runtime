@@ -600,6 +600,7 @@ fn global_forced_config_is_multi_provider_admission_policy() {
         args: limited_args,
         env_from_env: BTreeMap::new(),
         allowed_config_options: vec!["mode".to_string()],
+        cumulative_token_usage_v1: false,
     });
     let projects = project_fixture(&temp);
     let root = temp.path().join("repo");

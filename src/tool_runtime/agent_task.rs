@@ -1,6 +1,6 @@
 use super::coding_agent::{
-    CodingAgentPreparedStart, CodingAgentStartCertainty, CodingAgentStartFailure,
-    CodingAgentTypedStartOutcome,
+    coding_agent_error, CodingAgentPreparedStart, CodingAgentStartCertainty,
+    CodingAgentStartFailure, CodingAgentTypedStartOutcome,
 };
 use super::{RecoveryKind, ToolResult, ToolRuntime};
 use crate::auth::AuthContext;
@@ -898,6 +898,41 @@ impl ToolRuntime {
         .await
     }
 
+    pub(crate) fn coding_agent_security_context_required(&self, runtime_project_id: &str) -> bool {
+        if self.permission_evaluator.security_gate().profile_name() == "guarded" {
+            return true;
+        }
+        let Some(db) = self.security_db.as_ref() else {
+            return false;
+        };
+        if !matches!(db.get_project_security_policy(runtime_project_id), Ok(None)) {
+            return true;
+        }
+        match db
+            .has_active_secret_lease_for_project(runtime_project_id, chrono::Utc::now().timestamp())
+        {
+            Ok(true) | Err(_) => true,
+            Ok(false) => false,
+        }
+    }
+
+    pub(crate) fn coding_agent_security_capability_missing_result(
+        run_id: Option<&str>,
+    ) -> ToolResult {
+        let mut result = coding_agent_error(
+            "runner_security_capability_missing",
+            "connected Runner does not advertise the required security capability",
+            "not_started",
+            RecoveryKind::Reobserve,
+            run_id,
+        );
+        result.output["error"] = json!("runner_security_capability_missing");
+        result.output["failure_kind"] = json!("runner_security_capability_missing");
+        result.output["missing_capability"] = json!("coding_agent_security_context_v1");
+        result.output["state_changed"] = json!(false);
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_agent_task_coding_run(
         &self,
@@ -932,7 +967,7 @@ impl ToolRuntime {
             Err(error) => return agent_task_error(error, RecoveryKind::Reconcile),
         };
         let replay_key = coding_run_replay_key(&attempt_id);
-        let prepared = match self
+        let mut prepared = match self
             .prepare_coding_agent_start(
                 project.clone(),
                 provider_id,
@@ -959,6 +994,23 @@ impl ToolRuntime {
             )
             .with_recovery(RecoveryKind::FixInput);
         }
+        if let Err(code) = self.data_egress.enforce_outbound_text(
+            self.security_db.as_ref(),
+            Some(&prepared.runtime_project_id),
+            "start_agent_task_coding_run",
+            "api",
+            &prepared.provider_id,
+            &mut prepared.instruction,
+        ) {
+            return coding_agent_error(
+                code,
+                "ACP prompt instructions were blocked by project data egress policy",
+                "not_started",
+                RecoveryKind::UserAction,
+                Some(&prepared.run_id),
+            );
+        }
+        prepared.recompute_intent_fingerprint();
         let binding_intent_fingerprint =
             coding_run_binding_fingerprint(&task_id, &attempt_id, &prepared);
         let binding_intent = AgentTaskCodingRunBindingIntent {
@@ -1348,5 +1400,128 @@ impl ToolRuntime {
             }
             Err(error) => agent_task_error(error, RecoveryKind::RetrySame),
         }
+    }
+
+    pub(crate) async fn cancel_agent_task(
+        &self,
+        auth: Option<&AuthContext>,
+        task_id: String,
+        idempotency_key: String,
+        reason: Option<String>,
+    ) -> ToolResult {
+        let principal = match task_principal(auth) {
+            Ok(principal) => principal,
+            Err(result) => return result,
+        };
+        let Some(db) = self.communication_db.as_ref() else {
+            return agent_task_store_unavailable();
+        };
+        let result =
+            match db.cancel_agent_task(&principal, &task_id, &idempotency_key, reason.as_deref()) {
+                Ok(result) => result,
+                Err(error) => return agent_task_error(error, RecoveryKind::RetrySame),
+            };
+        if result.state_changed {
+            if let Some(controller) = self.agent_continuations.as_ref() {
+                for agent_id in &result.attention_target_agent_ids {
+                    controller.schedule_agent(agent_id);
+                }
+                for agent_id in &result.wait_target_agent_ids {
+                    controller.schedule_agent(agent_id);
+                }
+            }
+        }
+        if result.cancel_requested && result.task.summary.state == AgentTaskState::Active {
+            let binding = match db.latest_agent_task_coding_run_binding(&principal, &task_id) {
+                Ok(binding) => binding,
+                Err(error) => return agent_task_error(error, RecoveryKind::RetrySame),
+            };
+            if let Some(binding) = binding {
+                let cancel_result = self.coding_agent_cancel(binding.run_id.clone(), auth).await;
+                if cancel_result.success {
+                    match cancel_result.output.get("state").and_then(Value::as_str) {
+                        Some("cancelled") => {
+                            match db.finalize_cancelled_agent_task_attempt(
+                                &principal,
+                                &task_id,
+                                &binding.attempt_id,
+                            ) {
+                                Ok(finalized) => {
+                                    if finalized.state_changed {
+                                        if let Some(controller) = self.agent_continuations.as_ref()
+                                        {
+                                            for agent_id in &finalized.attention_target_agent_ids {
+                                                controller.schedule_agent(agent_id);
+                                            }
+                                            for agent_id in &finalized.wait_target_agent_ids {
+                                                controller.schedule_agent(agent_id);
+                                            }
+                                        }
+                                    }
+                                    return serialized_task_success(finalized);
+                                }
+                                Err(error) => {
+                                    return agent_task_error(error, RecoveryKind::Reconcile);
+                                }
+                            }
+                        }
+                        Some("completed") | Some("failed") | Some("lost") => {
+                            let mut output = to_value(&result).unwrap_or_else(|_| json!({}));
+                            if let Some(object) = output.as_object_mut() {
+                                object.insert(
+                                    "error_kind".to_string(),
+                                    json!("agent_task_execution_outcome_unknown"),
+                                );
+                                object.insert(
+                                    "failure_kind".to_string(),
+                                    json!("execution_outcome_unknown"),
+                                );
+                                object.insert(
+                                    "execution_state".to_string(),
+                                    json!("outcome_unknown"),
+                                );
+                                object.insert("state_changed".to_string(), json!(false));
+                                object.insert("cancel_requested".to_string(), json!(true));
+                                object.insert(
+                                    "cancel_requested_at_unix_ms".to_string(),
+                                    json!(result.cancel_requested_at_unix_ms),
+                                );
+                                object.insert("cancel_result".to_string(), cancel_result.output);
+                            }
+                            return ToolResult::err_with_output(
+                                "AgentTask cancellation raced a terminal or lost CodingAgentRun state",
+                                output,
+                            );
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let mut output = to_value(&result).unwrap_or_else(|_| json!({}));
+                    if let Some(object) = output.as_object_mut() {
+                        object.insert(
+                            "error_kind".to_string(),
+                            json!("agent_task_cancellation_unconfirmed"),
+                        );
+                        object.insert(
+                            "failure_kind".to_string(),
+                            json!("execution_outcome_unknown"),
+                        );
+                        object.insert("execution_state".to_string(), json!("outcome_unknown"));
+                        object.insert("state_changed".to_string(), json!(false));
+                        object.insert("cancel_requested".to_string(), json!(true));
+                        object.insert(
+                            "cancel_requested_at_unix_ms".to_string(),
+                            json!(result.cancel_requested_at_unix_ms),
+                        );
+                        object.insert("cancel_result".to_string(), cancel_result.output);
+                    }
+                    return ToolResult::err_with_output(
+                        "AgentTask cancellation requested but bound CodingAgentRun cancellation is unconfirmed",
+                        output,
+                    );
+                }
+            }
+        }
+        serialized_task_success(result)
     }
 }

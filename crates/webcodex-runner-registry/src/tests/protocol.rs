@@ -285,6 +285,7 @@ async fn coding_agent_run_lookup_is_exact_when_bound_and_ambiguous_when_unbound(
                         provider_id: "codex".to_string(),
                         provider_instance_id: provider_instance_id.clone(),
                         name: "Codex".to_string(),
+                        cumulative_token_usage_v1: false,
                     },
                 ]),
                 coding_agent_inventory: Some(
@@ -342,6 +343,7 @@ async fn coding_agent_registration_rejects_semantically_contradictory_snapshot()
                 provider_id: "codex".to_string(),
                 provider_instance_id: "provider_test".to_string(),
                 name: "Codex".to_string(),
+                cumulative_token_usage_v1: false,
             }]),
             coding_agent_inventory: Some(webcodex_core::coding_agent::CodingAgentRunInventory {
                 runs: vec![run],
@@ -424,6 +426,7 @@ async fn runner_supports_recognizes_all_protocol_capability_names() {
                 provider_id: "codex".to_string(),
                 provider_instance_id: "provider_all".to_string(),
                 name: "Codex".to_string(),
+                cumulative_token_usage_v1: false,
             }]),
             coding_agent_inventory: Some(
                 webcodex_core::coding_agent::CodingAgentRunInventory::default(),

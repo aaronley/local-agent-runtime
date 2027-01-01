@@ -2505,6 +2505,19 @@ pub enum ToolCall {
         completion_key: String,
     },
 
+    /// Cancel one exact owned AgentTask with keyed idempotency.
+    CancelAgentTask {
+        /// Canonical durable AgentTask id.
+        #[schemars(regex(pattern = "^wc_agent_task_[A-Za-z0-9_-]{16}$"))]
+        task_id: String,
+        /// Caller-generated keyed cancellation key. Exact retry replays once; changed reuse conflicts.
+        #[schemars(length(min = 1, max = 128))]
+        idempotency_key: String,
+        /// Optional bounded cancellation reason metadata.
+        #[schemars(length(min = 1, max = 1024))]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Create a durable Server-owned Agent identity and mutable self-description card.
     CreateAgentIdentity(CreateAgentIdentityInput),
 

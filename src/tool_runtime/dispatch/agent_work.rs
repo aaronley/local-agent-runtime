@@ -172,6 +172,14 @@ impl ToolRuntime {
                 terminal_reason,
                 completion_key,
             ),
+            ToolCall::CancelAgentTask {
+                task_id,
+                idempotency_key,
+                reason,
+            } => {
+                self.cancel_agent_task(auth, task_id, idempotency_key, reason)
+                    .await
+            }
             _ => ToolResult::err("tool does not belong to the agent_work dispatch family"),
         }
     }

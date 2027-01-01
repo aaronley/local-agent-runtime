@@ -16,6 +16,7 @@ pub enum AgentTaskState {
     Active,
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 impl AgentTaskState {
@@ -25,6 +26,7 @@ impl AgentTaskState {
             Self::Active => "active",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -34,6 +36,7 @@ impl AgentTaskState {
             "active" => Ok(Self::Active),
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
             other => Err(rusqlite::Error::FromSqlConversionFailure(
                 index,
                 Type::Text,
@@ -43,7 +46,7 @@ impl AgentTaskState {
     }
 
     pub(crate) const fn terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed)
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -54,6 +57,7 @@ pub enum AgentTaskAttemptState {
     Expired,
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 impl AgentTaskAttemptState {
@@ -63,6 +67,7 @@ impl AgentTaskAttemptState {
             Self::Expired => "expired",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -72,6 +77,7 @@ impl AgentTaskAttemptState {
             "expired" => Ok(Self::Expired),
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
             other => Err(rusqlite::Error::FromSqlConversionFailure(
                 index,
                 Type::Text,
@@ -294,6 +300,16 @@ impl AgentTaskEndpointExecutionRecord {
             AgentWakeState::Retired => AgentTaskExecutionStatus::Terminal,
         }
     }
+
+    pub(crate) const fn blocks_replacement(&self) -> bool {
+        matches!(
+            self.wake_state,
+            AgentWakeState::Prepared
+                | AgentWakeState::Delivered
+                | AgentWakeState::Consumed
+                | AgentWakeState::DeliveryUnknown
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +362,8 @@ pub struct AgentTaskSummary {
     pub created_at_unix_ms: i64,
     pub updated_at_unix_ms: i64,
     pub terminal_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at_unix_ms: Option<i64>,
     pub latest_attempt: Option<AgentTaskAttemptRecord>,
     pub execution_bound: bool,
     pub execution_kind: Option<AgentTaskExecutionKind>,
@@ -398,6 +416,21 @@ pub struct AgentTaskAttemptCompletionMutation {
     pub attempt: AgentTaskAttemptRecord,
     pub replayed: bool,
     pub state_changed: bool,
+    #[serde(skip_serializing)]
+    pub attention_event_count: usize,
+    #[serde(skip_serializing)]
+    pub attention_target_agent_ids: Vec<String>,
+    #[serde(skip_serializing)]
+    pub wait_target_agent_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentTaskCancelMutation {
+    pub task: AgentTaskDetail,
+    pub replayed: bool,
+    pub state_changed: bool,
+    pub cancel_requested: bool,
+    pub cancel_requested_at_unix_ms: Option<i64>,
     #[serde(skip_serializing)]
     pub attention_event_count: usize,
     #[serde(skip_serializing)]
@@ -467,6 +500,7 @@ struct StoredTask {
     created_at_unix_ms: i64,
     updated_at_unix_ms: i64,
     terminal_at_unix_ms: Option<i64>,
+    cancel_requested_at_unix_ms: Option<i64>,
     latest_attempt: Option<StoredAttempt>,
     latest_coding_run: Option<AgentTaskCodingRunBindingRecord>,
     latest_endpoint_execution: Option<AgentTaskEndpointExecutionRecord>,
@@ -482,6 +516,10 @@ impl StoredTask {
                 .latest_coding_run
                 .as_ref()
                 .is_some_and(|binding| binding.dispatch_state.blocks_replacement())
+            && !self
+                .latest_endpoint_execution
+                .as_ref()
+                .is_some_and(|execution| execution.blocks_replacement())
         {
             AgentTaskState::Ready
         } else {
@@ -497,6 +535,7 @@ impl StoredTask {
                     AgentTaskAttemptState::Succeeded
                         | AgentTaskAttemptState::Failed
                         | AgentTaskAttemptState::Expired
+                        | AgentTaskAttemptState::Cancelled
                 )
             });
             if attempt_terminal {
@@ -516,6 +555,7 @@ impl StoredTask {
             created_at_unix_ms: self.created_at_unix_ms,
             updated_at_unix_ms: self.updated_at_unix_ms,
             terminal_at_unix_ms: self.terminal_at_unix_ms,
+            cancel_requested_at_unix_ms: self.cancel_requested_at_unix_ms,
             latest_attempt: self
                 .latest_attempt
                 .as_ref()

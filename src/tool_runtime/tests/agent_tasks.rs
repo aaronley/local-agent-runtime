@@ -13,9 +13,9 @@ use crate::tool_runtime::{RuntimeInfo, ToolCall, ToolRuntime};
 use serde_json::json;
 use std::sync::Arc;
 use webcodex_core::coding_agent::{
-    CodingAgentExecutionState, CodingAgentProvider, CodingAgentRequest, CodingAgentResponse,
-    CodingAgentResponsePayload, CodingAgentRunInventory, CodingAgentRunSnapshot,
-    CodingAgentRunState, CodingAgentTerminal,
+    CodingAgentDispatchState, CodingAgentExecutionState, CodingAgentProvider, CodingAgentRequest,
+    CodingAgentResponse, CodingAgentResponsePayload, CodingAgentRunInventory,
+    CodingAgentRunSnapshot, CodingAgentRunState, CodingAgentTerminal,
 };
 
 fn runtime_with_db() -> (tempfile::TempDir, Arc<crate::db::Database>, ToolRuntime) {
@@ -60,6 +60,7 @@ async fn register_coding_agent_task_runner(
                 provider_id: "codex".to_string(),
                 provider_instance_id: "codex-instance-a4a".to_string(),
                 name: "Codex A4a test provider".to_string(),
+                cumulative_token_usage_v1: false,
             }]),
             coding_agent_inventory: Some(inventory),
             display_name: Some("A4a test runner".to_string()),
@@ -1122,4 +1123,419 @@ fn foreign_runtime_task_ids_are_existence_hidden_and_project_reference_grants_no
         definition.metadata.risk,
         ToolRisk::ProjectWrite | ToolRisk::JobRun
     ));
+}
+
+#[tokio::test]
+async fn cancel_agent_task_tool_is_owner_scoped_idempotent_and_audited() {
+    let (_temp, _db, runtime) = runtime_with_db();
+    let alice = auth_context(Some("alice"), false);
+    let bob = auth_context(Some("bob"), false);
+    let agent_result = runtime.create_agent_identity(
+        Some(&alice),
+        webcodex_tool_contracts::CreateAgentIdentityInput {
+            handle: "cancel-tool-agent".to_string(),
+            display_name: "Cancel tool agent".to_string(),
+            description: None,
+            specialty_labels: Vec::new(),
+            idempotency_key: "cancel-tool-agent-create".to_string(),
+        },
+    );
+    assert!(agent_result.success, "{:?}", agent_result.output);
+    let agent_id = agent_result.output["agent"]["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = runtime.create_agent_task(
+        Some(&alice),
+        "Cancelable task".to_string(),
+        "Bounded instruction".to_string(),
+        Some(agent_id),
+        None,
+        None,
+        Some("agent:special:cancel-reference".to_string()),
+        "cancel-tool-create".to_string(),
+    );
+    assert!(created.success, "{:?}", created.output);
+    let task_id = created.output["task"]["summary"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let foreign = runtime
+        .cancel_agent_task(
+            Some(&bob),
+            task_id.clone(),
+            "cancel-tool-foreign".to_string(),
+            Some("not mine".to_string()),
+        )
+        .await;
+    assert!(!foreign.success);
+    assert_eq!(foreign.output["error_kind"], "agent_task_not_found");
+
+    let forbidden_reason = runtime
+        .cancel_agent_task(
+            Some(&alice),
+            task_id.clone(),
+            "cancel-tool-too-long".to_string(),
+            Some("r".repeat(1025)),
+        )
+        .await;
+    assert!(!forbidden_reason.success);
+    assert_eq!(
+        forbidden_reason.output["error_kind"],
+        "invalid_agent_task_cancel_reason"
+    );
+
+    let cancelled = runtime
+        .cancel_agent_task(
+            Some(&alice),
+            task_id.clone(),
+            "cancel-tool-key".to_string(),
+            Some("operator stop".to_string()),
+        )
+        .await;
+    assert!(cancelled.success, "{:?}", cancelled.output);
+    assert_eq!(cancelled.output["task"]["summary"]["state"], "cancelled");
+    assert_eq!(cancelled.output["state_changed"], true);
+    assert_eq!(cancelled.output["replayed"], false);
+    assert_eq!(cancelled.output["cancel_requested"], true);
+    assert!(cancelled.output["cancel_requested_at_unix_ms"].is_i64());
+
+    let replay = runtime
+        .cancel_agent_task(
+            Some(&alice),
+            task_id.clone(),
+            "cancel-tool-key".to_string(),
+            Some("operator stop".to_string()),
+        )
+        .await;
+    assert!(replay.success, "{:?}", replay.output);
+    assert_eq!(replay.output["replayed"], true);
+    assert_eq!(replay.output["state_changed"], false);
+    assert_eq!(replay.output["cancel_requested"], true);
+
+    let repeated = runtime
+        .cancel_agent_task(
+            Some(&alice),
+            task_id.clone(),
+            "cancel-tool-again".to_string(),
+            None,
+        )
+        .await;
+    assert!(repeated.success, "{:?}", repeated.output);
+    assert_eq!(repeated.output["replayed"], false);
+    assert_eq!(repeated.output["state_changed"], false);
+    assert_eq!(repeated.output["cancel_requested"], true);
+
+    let audit = crate::tool_runtime::tool_audit::session_log_arguments_for_tool_request(
+        "cancel_agent_task",
+        &json!({
+            "task_id": task_id,
+            "idempotency_key": "PRIVATE_CANCEL_KEY_DO_NOT_LOG",
+            "reason": "operator stop",
+        }),
+    );
+    assert_eq!(audit["task_id"], task_id);
+    assert_eq!(audit["reason"], "operator stop");
+    assert_eq!(audit["idempotency_key_present"], true);
+    assert!(audit.get("idempotency_key").is_none());
+}
+
+struct ActiveCodingCancelFixture {
+    _temp: tempfile::TempDir,
+    runtime: ToolRuntime,
+    auth: crate::auth::AuthContext,
+    task_id: String,
+    attempt_id: String,
+    client_id: String,
+    instance_id: String,
+    running: CodingAgentRunSnapshot,
+}
+
+async fn setup_active_coding_task_for_cancel(label: &str) -> ActiveCodingCancelFixture {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join(format!("agent-task-cancel-{label}.db"));
+    let db = Arc::new(crate::db::Database::open(&db_path).unwrap());
+    let runtime = runtime_with_agent_task_db(db.clone());
+    let client_id = format!("cancel-runner-{label}");
+    let instance_id = format!("cancel-runner-instance-{label}");
+    let project_id = format!("cancel-project-{label}");
+    let owner = format!("cancel-owner-{label}");
+    let auth = auth_context(Some(&owner), false);
+    let project = register_coding_agent_task_runner(
+        &runtime,
+        &client_id,
+        &instance_id,
+        &owner,
+        &project_id,
+        temp.path(),
+        CodingAgentRunInventory::default(),
+    )
+    .await;
+    let agent_result = runtime.create_agent_identity(
+        Some(&auth),
+        webcodex_tool_contracts::CreateAgentIdentityInput {
+            handle: format!("cancel-agent-{label}"),
+            display_name: "Cancel Agent".to_string(),
+            description: None,
+            specialty_labels: Vec::new(),
+            idempotency_key: format!("cancel-agent-create-{label}"),
+        },
+    );
+    assert!(agent_result.success, "{:?}", agent_result.output);
+    let assignee = agent_result.output["agent"]["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = runtime.create_agent_task(
+        Some(&auth),
+        "Active cancel task".to_string(),
+        "Bounded instruction".to_string(),
+        Some(assignee.clone()),
+        None,
+        None,
+        Some(project.clone()),
+        format!("cancel-task-create-{label}"),
+    );
+    assert!(created.success, "{:?}", created.output);
+    let task_id = created.output["task"]["summary"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let started = runtime.start_agent_task_attempt(
+        Some(&auth),
+        task_id.clone(),
+        assignee,
+        format!("cancel-task-start-{label}"),
+    );
+    assert!(started.success, "{:?}", started.output);
+    let attempt_ref = started.output["attempt_ref"].as_str().unwrap().to_string();
+    let attempt_id = started.output["attempt"]["attempt_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let start_runtime = runtime.clone();
+    let start_auth = auth.clone();
+    let start_project = project.clone();
+    let start_task = tokio::spawn(async move {
+        start_runtime
+            .start_agent_task_coding_run_with_selector(
+                Some(&start_auth),
+                start_project,
+                Some(attempt_ref),
+                None,
+                None,
+                None,
+                None,
+                None,
+                "codex".to_string(),
+                None,
+                Some(300),
+            )
+            .await
+    });
+    let request = wait_for_runner_request_for_instance(&runtime, &client_id, &instance_id).await;
+    let start = match request.coding_agent.as_ref() {
+        Some(CodingAgentRequest::Start(start)) => start.clone(),
+        other => panic!("expected CodingAgent Start request, got {other:?}"),
+    };
+    let run_now = chrono::Utc::now().timestamp();
+    let running = CodingAgentRunSnapshot {
+        run_id: start.run_id.clone(),
+        intent_fingerprint: start.intent_fingerprint.clone(),
+        authority_fingerprint: start.authority_fingerprint.clone(),
+        runtime_project_id: start.runtime_project_id.clone(),
+        provider_id: start.provider_id.clone(),
+        provider_instance_id: start.provider_instance_id.clone(),
+        state: CodingAgentRunState::Running,
+        execution_state: CodingAgentExecutionState::Started,
+        observation_revision: 1,
+        created_at: run_now,
+        updated_at: run_now,
+        terminal: None,
+    };
+    runtime
+        .runner_registry
+        .complete(RunnerResultPayload {
+            result: runner_result_request(
+                client_id.clone(),
+                instance_id.clone(),
+                request.request_id,
+            ),
+            command_execution_state: None,
+            mcp_gateway: None,
+            plugin_gateway: None,
+            coding_agent: Some(CodingAgentResponse::success(
+                CodingAgentResponsePayload::Start {
+                    run: running.clone(),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let start_result = start_task.await.unwrap();
+    assert!(start_result.success, "{:?}", start_result.output);
+    ActiveCodingCancelFixture {
+        _temp: temp,
+        runtime,
+        auth,
+        task_id,
+        attempt_id,
+        client_id,
+        instance_id,
+        running,
+    }
+}
+
+#[tokio::test]
+async fn active_task_cancel_confirms_finalize_and_handles_lost_or_unreachable() {
+    for scenario in ["cancelled", "lost", "unreachable"] {
+        let fixture = setup_active_coding_task_for_cancel(scenario).await;
+        let cancel_runtime = fixture.runtime.clone();
+        let cancel_auth = fixture.auth.clone();
+        let cancel_task_id = fixture.task_id.clone();
+        let cancel_task = tokio::spawn(async move {
+            cancel_runtime
+                .cancel_agent_task(
+                    Some(&cancel_auth),
+                    cancel_task_id,
+                    format!("cancel-key-{scenario}"),
+                    Some("operator requested".to_string()),
+                )
+                .await
+        });
+        let cancel_request = wait_for_runner_request_for_instance(
+            &fixture.runtime,
+            &fixture.client_id,
+            &fixture.instance_id,
+        )
+        .await;
+        match cancel_request.coding_agent.as_ref() {
+            Some(CodingAgentRequest::Cancel(cancel)) => {
+                assert_eq!(cancel.run_id, fixture.running.run_id);
+            }
+            other => panic!("expected CodingAgent Cancel request, got {other:?}"),
+        }
+        let run_now = chrono::Utc::now().timestamp();
+        let response = match scenario {
+            "cancelled" => CodingAgentResponse::success(CodingAgentResponsePayload::Cancel {
+                run: CodingAgentRunSnapshot {
+                    state: CodingAgentRunState::Cancelled,
+                    execution_state: CodingAgentExecutionState::Completed,
+                    observation_revision: 2,
+                    updated_at: run_now + 1,
+                    terminal: Some(CodingAgentTerminal {
+                        stop_reason: Some("cancelled".to_string()),
+                        error_code: None,
+                        message: Some("cancelled".to_string()),
+                        completed_at: run_now + 1,
+                    }),
+                    ..fixture.running.clone()
+                },
+            }),
+            "lost" => CodingAgentResponse::success(CodingAgentResponsePayload::Cancel {
+                run: CodingAgentRunSnapshot {
+                    state: CodingAgentRunState::Lost,
+                    execution_state: CodingAgentExecutionState::OutcomeUnknown,
+                    observation_revision: 2,
+                    updated_at: run_now + 1,
+                    terminal: Some(CodingAgentTerminal {
+                        stop_reason: None,
+                        error_code: Some("runner_unavailable".to_string()),
+                        message: Some("lost".to_string()),
+                        completed_at: run_now + 1,
+                    }),
+                    ..fixture.running.clone()
+                },
+            }),
+            _ => CodingAgentResponse::error(
+                CodingAgentDispatchState::OutcomeUnknown,
+                "coding_agent_cancel_unavailable",
+                "runner unreachable",
+                Some("execution_outcome_unknown"),
+                Some("reobserve"),
+            ),
+        };
+        fixture
+            .runtime
+            .runner_registry
+            .complete(RunnerResultPayload {
+                result: runner_result_request(
+                    fixture.client_id.clone(),
+                    fixture.instance_id.clone(),
+                    cancel_request.request_id,
+                ),
+                command_execution_state: None,
+                mcp_gateway: None,
+                plugin_gateway: None,
+                coding_agent: Some(response),
+            })
+            .await
+            .unwrap();
+        let cancelled = cancel_task.await.unwrap();
+        match scenario {
+            "cancelled" => {
+                assert!(cancelled.success, "{:?}", cancelled.output);
+                assert_eq!(cancelled.output["task"]["summary"]["state"], "cancelled");
+                assert_eq!(cancelled.output["state_changed"], true);
+                let attempt_state: String = fixture
+                    .runtime
+                    .communication_db
+                    .as_ref()
+                    .unwrap()
+                    .conn_for_tests()
+                    .query_row(
+                        "SELECT state FROM wc_agent_task_attempts WHERE attempt_id = ?1",
+                        [fixture.attempt_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(attempt_state, "cancelled");
+            }
+            "lost" => {
+                assert!(!cancelled.success, "{:?}", cancelled.output);
+                assert_eq!(
+                    cancelled.output["error_kind"],
+                    "agent_task_execution_outcome_unknown"
+                );
+                assert_eq!(
+                    cancelled.output["failure_kind"],
+                    "execution_outcome_unknown"
+                );
+                assert_eq!(cancelled.output["execution_state"], "outcome_unknown");
+                assert_eq!(cancelled.output["state_changed"], false);
+                assert_eq!(cancelled.output["cancel_requested"], true);
+                assert_eq!(cancelled.output["task"]["summary"]["state"], "active");
+                let attempt_state: String = fixture
+                    .runtime
+                    .communication_db
+                    .as_ref()
+                    .unwrap()
+                    .conn_for_tests()
+                    .query_row(
+                        "SELECT state FROM wc_agent_task_attempts WHERE attempt_id = ?1",
+                        [fixture.attempt_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(attempt_state, "active");
+            }
+            _ => {
+                assert!(!cancelled.success, "{:?}", cancelled.output);
+                assert_eq!(
+                    cancelled.output["error_kind"],
+                    "agent_task_cancellation_unconfirmed"
+                );
+                assert_eq!(
+                    cancelled.output["failure_kind"],
+                    "execution_outcome_unknown"
+                );
+                assert_eq!(cancelled.output["execution_state"], "outcome_unknown");
+                assert_eq!(cancelled.output["state_changed"], false);
+                assert_eq!(cancelled.output["cancel_requested"], true);
+                assert_eq!(cancelled.output["task"]["summary"]["state"], "active");
+            }
+        }
+    }
 }

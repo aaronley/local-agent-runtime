@@ -1609,3 +1609,287 @@ fn per_runner_revocation_tracking_survives_other_runner_ack() {
         "runner B ack retires its own pending revocation"
     );
 }
+
+fn acp_approval_call(project: &str, task_scoped: bool) -> ToolCall {
+    if task_scoped {
+        ToolCall::StartAgentTaskCodingRun {
+            project: project.to_string(),
+            attempt_ref: None,
+            task_id: None,
+            attempt_id: None,
+            assignee_agent_id: None,
+            attempt_fence: None,
+            attempt_controller_generation: None,
+            provider_id: "codex".to_string(),
+            config: None,
+            timeout_secs: Some(120),
+        }
+    } else {
+        ToolCall::CodingAgentStart {
+            project: project.to_string(),
+            provider_id: "codex".to_string(),
+            idempotency_key: "acp-approval-key".to_string(),
+            instruction: "inspect the repository".to_string(),
+            context_session_id: None,
+            config: None,
+            timeout_secs: Some(120),
+            recording_session_id: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_tools_require_guarded_approval_and_accept_only_bound_local_operator_approval() {
+    for task_scoped in [false, true] {
+        let (_dir, db) = secure_db();
+        let client = if task_scoped {
+            "redteam-acp-task-approval"
+        } else {
+            "redteam-acp-start-approval"
+        };
+        let runtime = runtime_with_security(
+            client,
+            db.clone(),
+            RunnerCapabilities {
+                sandbox_policy_v1: true,
+                egress_policy_v1: true,
+                secret_leases_v1: true,
+                coding_agent_security_context_v1: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let project = agent_test_project_id(client);
+        let bootstrap = auth_context(None, true);
+        let call = acp_approval_call(&project, task_scoped);
+        let tool_name = call.tool_name();
+        let altered = if task_scoped {
+            let mut altered = acp_approval_call(&project, true);
+            if let ToolCall::StartAgentTaskCodingRun { provider_id, .. } = &mut altered {
+                *provider_id = "other-provider".to_string();
+            }
+            altered
+        } else {
+            let mut altered = acp_approval_call(&project, false);
+            if let ToolCall::CodingAgentStart { instruction, .. } = &mut altered {
+                *instruction = "different instruction".to_string();
+            }
+            altered
+        };
+
+        let pending = runtime
+            .enforce_human_approval_gate(
+                &call,
+                Some(&bootstrap),
+                None,
+                Some(&project),
+                Some(client),
+                "api",
+                None,
+            )
+            .await;
+        let ApprovalGateOutcome::Stop { result, .. } = pending else {
+            panic!("{tool_name} must require approval under guarded profile");
+        };
+        assert!(!result.success);
+        assert_eq!(result.output["failure_kind"], "human_approval_required");
+        assert_eq!(result.output["risk_class"], "destructive_mutation");
+        assert_eq!(result.output["execution_state"], "not_started");
+        let approval_id = result.output["approval_id"]
+            .as_str()
+            .expect("pending approval id")
+            .to_string();
+
+        let now = chrono::Utc::now().timestamp();
+        db.decide_approval(
+            &approval_id,
+            true,
+            "local_operator:local",
+            "local_operator_session",
+            "desktop_local",
+            Some("127.0.0.1"),
+            None,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        let mismatch = runtime
+            .enforce_human_approval_gate(
+                &altered,
+                Some(&bootstrap),
+                Some(&approval_id),
+                Some(&project),
+                Some(client),
+                "api",
+                None,
+            )
+            .await;
+        let ApprovalGateOutcome::Stop { result, .. } = mismatch else {
+            panic!("{tool_name} must reject an approval bound to different arguments");
+        };
+        assert_eq!(result.output["failure_kind"], "approval_binding_mismatch");
+        let approved = runtime
+            .enforce_human_approval_gate(
+                &call,
+                Some(&bootstrap),
+                Some(&approval_id),
+                Some(&project),
+                Some(client),
+                "api",
+                None,
+            )
+            .await;
+        let ApprovalGateOutcome::Continue {
+            permission,
+            consumed_approval_id,
+        } = approved
+        else {
+            panic!("{tool_name} must accept a bound local operator approval");
+        };
+        assert_eq!(consumed_approval_id.as_deref(), Some(approval_id.as_str()));
+        assert_eq!(
+            permission.expect("approved permission").outcome(),
+            Some(super::super::permissions::PermissionOutcome::Approved)
+        );
+        assert_eq!(
+            db.get_approval(&approval_id).unwrap().unwrap().status,
+            ApprovalStatus::Consumed
+        );
+
+        let replay = runtime
+            .enforce_human_approval_gate(
+                &call,
+                Some(&bootstrap),
+                Some(&approval_id),
+                Some(&project),
+                Some(client),
+                "api",
+                None,
+            )
+            .await;
+        let ApprovalGateOutcome::Stop { result, .. } = replay else {
+            panic!("{tool_name} must not replay a consumed approval");
+        };
+        assert_eq!(result.output["failure_kind"], "approval_already_consumed");
+    }
+}
+
+#[tokio::test]
+async fn acp_tools_fail_closed_without_runner_security_context_capability() {
+    let (_dir, db) = secure_db();
+    let client = "redteam-acp-capability";
+    let guarded = runtime_with_security(client, db.clone(), RunnerCapabilities::default()).await;
+    let project = agent_test_project_id(client);
+    let bootstrap = auth_context(None, true);
+    for task_scoped in [false, true] {
+        let call = acp_approval_call(&project, task_scoped);
+        let outcome = guarded
+            .enforce_human_approval_gate(
+                &call,
+                Some(&bootstrap),
+                None,
+                Some(&project),
+                Some(client),
+                "api",
+                None,
+            )
+            .await;
+        let ApprovalGateOutcome::Stop { result, .. } = outcome else {
+            panic!("guarded ACP dispatch must fail closed without capability");
+        };
+        assert_eq!(
+            result.output["failure_kind"],
+            "runner_security_capability_missing"
+        );
+        assert_eq!(
+            result.output["missing_capability"],
+            "coding_agent_security_context_v1"
+        );
+        assert_eq!(result.output["execution_state"], "not_started");
+        assert_eq!(result.output["state_changed"], false);
+    }
+
+    // Standard profile without a project security policy is not governed by
+    // the ACP security-context contract and remains compatible with old Runners.
+    let standard = ToolRuntime::new_for_tests()
+        .with_security_db(db.clone())
+        .with_permission_evaluator(
+            PermissionEvaluator::with_mode(AuthorityMode::TrustedAgent).with_security_gate(
+                EffectiveSecurityGateConfig::from_values(Some("standard"), Some("off")),
+            ),
+        );
+    register_agent(&standard, client, None, RunnerCapabilities::default()).await;
+    let standard_call = acp_approval_call(&project, false);
+    let outcome = standard
+        .enforce_human_approval_gate(
+            &standard_call,
+            Some(&bootstrap),
+            None,
+            Some(&project),
+            Some(client),
+            "api",
+            None,
+        )
+        .await;
+    assert!(matches!(outcome, ApprovalGateOutcome::Continue { .. }));
+
+    // A project security policy makes ACP dispatch policy-governed even with
+    // the standard profile, so the capability remains mandatory.
+    let mut policy = ProjectSecurityPolicy::default();
+    policy.protected_dirs = vec![".github".to_string()];
+    db.upsert_project_security_policy(&project, &policy, "local_operator:test", 100)
+        .unwrap();
+    let outcome = standard
+        .enforce_human_approval_gate(
+            &standard_call,
+            Some(&bootstrap),
+            None,
+            Some(&project),
+            Some(client),
+            "api",
+            None,
+        )
+        .await;
+    let ApprovalGateOutcome::Stop { result, .. } = outcome else {
+        panic!("policy-governed ACP dispatch must fail closed without capability");
+    };
+    assert_eq!(
+        result.output["failure_kind"],
+        "runner_security_capability_missing"
+    );
+    assert_eq!(
+        result.output["missing_capability"],
+        "coding_agent_security_context_v1"
+    );
+}
+
+#[tokio::test]
+async fn standard_profile_high_risk_gate_requires_approval_when_not_guarded() {
+    let (_dir, db) = secure_db();
+    let client = "redteam-standard-high-risk";
+    let runtime = ToolRuntime::new_for_tests()
+        .with_security_db(db.clone())
+        .with_permission_evaluator(
+            PermissionEvaluator::with_mode(AuthorityMode::TrustedAgent).with_security_gate(
+                EffectiveSecurityGateConfig::from_values(Some("standard"), Some("high_risk")),
+            ),
+        );
+    register_agent(&runtime, client, None, RunnerCapabilities::default()).await;
+    let bootstrap = auth_context(None, true);
+    let pending = kernel_call(
+        &runtime,
+        &bootstrap,
+        "manage_ssh_resource",
+        json!({"action": "remove"}),
+    )
+    .await;
+    let result = pending.result.expect("pending specialized result");
+    assert!(!pending.success);
+    assert_eq!(result.output["failure_kind"], "human_approval_required");
+    assert_eq!(result.output["execution_state"], "not_started");
+    let approval_id = result.output["approval_id"].as_str().unwrap();
+    assert_eq!(
+        db.get_approval(approval_id).unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+}

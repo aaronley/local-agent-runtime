@@ -6,6 +6,7 @@
 //! caller's kill-on-close Job Object, and only then resume its initial thread.
 
 use std::collections::hash_map::RandomState;
+use std::collections::BTreeMap;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
@@ -28,26 +29,29 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     GetExplicitEntriesFromAclW, GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, DENY_ACCESS,
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, CopySid, CreateRestrictedToken, EqualSid, FreeSid, GetLengthSid,
-    SetTokenInformation, TokenIntegrityLevel, ACL, DACL_SECURITY_INFORMATION,
-    DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL,
+    AllocateAndInitializeSid, CopySid, CreateRestrictedToken, EqualSid, FreeSid, GetAce,
+    GetLengthSid, GetSecurityDescriptorControl, SetTokenInformation, TokenIntegrityLevel,
+    ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, LUA_TOKEN,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-    PIPE_ACCESS_OUTBOUND, READ_CONTROL, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WRITE_DAC,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, READ_CONTROL, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT, WRITE_DAC,
 };
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -147,6 +151,23 @@ fn probe_restricted_token() -> bool {
 /// never race a read-modify-write of the same path's DACL.
 static ACL_MUTEX: Mutex<()> = Mutex::new(());
 
+#[derive(Clone)]
+struct GitProtectionSnapshot {
+    dacl_words: Vec<u32>,
+    was_protected: bool,
+}
+
+struct GitProtectionState {
+    refs: usize,
+    snapshot: GitProtectionSnapshot,
+}
+
+/// Process-wide reference counts and original DACL snapshots for protected
+/// Git metadata paths. Concurrent sandboxes share the same source `.git`;
+/// only the last release restores the pre-existing DACL and control bit.
+static GIT_PROTECTION_STATES: Mutex<BTreeMap<PathBuf, GitProtectionState>> =
+    Mutex::new(BTreeMap::new());
+
 /// Per-process ephemeral profile sequence.
 static SANDBOX_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -231,6 +252,7 @@ enum TeardownInner {
         name_w: Vec<u16>,
         sid: OwnedSid,
         grants: Vec<PathBuf>,
+        protected: Vec<PathBuf>,
         journal: Option<PathBuf>,
         temp_dirs: Vec<PathBuf>,
     },
@@ -258,17 +280,30 @@ impl SandboxTeardown {
                 name_w,
                 sid,
                 grants,
+                protected,
                 journal,
                 temp_dirs,
             } => {
                 let mut revoke_failed = false;
+                let mut failed_grants: Vec<PathBuf> = Vec::new();
+                let mut failed_protected: Vec<PathBuf> = Vec::new();
                 {
+                    let journal_dir = journal.as_deref().and_then(Path::parent);
                     let _guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
                     for path in &grants {
                         if revoke_path_acl(path, sid.raw()).is_err() {
                             // Keep the journal so startup sweep can retry; never
                             // silently drop a still-present ACE from the record.
                             revoke_failed = true;
+                            failed_grants.push(path.clone());
+                        }
+                    }
+                    for path in &protected {
+                        if release_git_protection(path, sid.raw(), journal_dir, journal.as_deref())
+                            .is_err()
+                        {
+                            revoke_failed = true;
+                            failed_protected.push(path.clone());
                         }
                     }
                 }
@@ -277,7 +312,16 @@ impl SandboxTeardown {
                 let profile_failed = profile_hr < 0;
                 drop(sid);
                 if revoke_failed || profile_failed {
-                    // Leave the journal on disk for the next startup sweep.
+                    // Leave only still-outstanding entries on disk. Already
+                    // revoked/restored or untouched paths must never be replayed
+                    // by a later sweep against a pre-existing DACL.
+                    if let Some(journal_path) = journal.as_deref() {
+                        let _ = rewrite_journal_remaining(
+                            journal_path,
+                            &failed_grants,
+                            &failed_protected,
+                        );
+                    }
                     return;
                 }
                 for dir in &temp_dirs {
@@ -657,7 +701,12 @@ fn modify_pinned_dacl(
         return Err("SetEntriesInAclW returned NULL DACL".to_string());
     }
 
-    // SAFETY: new_dacl allocated by SetEntriesInAclW; handle still pinned.
+    // SetEntriesInAclW merges entries but does not guarantee canonical
+    // deny-before-allow ordering relative to pre-existing ACEs. Sort the
+    // resulting ACL deterministically so explicit deny ACEs always evaluate
+    // first (and inherited ACEs follow explicit ones).
+    let canonical = canonicalize_dacl_order(new_dacl)?;
+    // SAFETY: canonical buffer owns a valid copied ACL for the duration of the call.
     let err = unsafe {
         SetSecurityInfo(
             handle,
@@ -665,7 +714,7 @@ fn modify_pinned_dacl(
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            new_dacl,
+            canonical.as_ptr() as *const ACL,
             std::ptr::null_mut(),
         )
     };
@@ -673,6 +722,64 @@ fn modify_pinned_dacl(
         return Err(format!("SetSecurityInfo error {err}"));
     }
     Ok(())
+}
+
+fn canonicalize_dacl_order(dacl: *const ACL) -> Result<Vec<u32>, String> {
+    const INHERITED_ACE_FLAG: u8 = 0x10;
+    // SAFETY: dacl is a valid ACL returned by SetEntriesInAclW.
+    let count = unsafe { (*dacl).AceCount };
+    let mut aces: Vec<(u8, Vec<u8>)> = Vec::with_capacity(count as usize);
+    let mut total = size_of::<ACL>();
+    for index in 0..u32::from(count) {
+        let mut ace: *mut c_void = std::ptr::null_mut();
+        // SAFETY: dacl valid and ace output pointer valid.
+        let ok = unsafe { GetAce(dacl, index, &mut ace) };
+        if ok == 0 || ace.is_null() {
+            return Err(format!("GetAce failed at index {index}"));
+        }
+        // SAFETY: ACE header is at least 4 bytes; size at offset 2.
+        let header = unsafe { *(ace as *const ACE_HEADER) };
+        let size = usize::from(header.AceSize);
+        if size < size_of::<ACE_HEADER>() {
+            return Err(format!("invalid ACE size {size} at index {index}"));
+        }
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| "ACL size overflow".to_string())?;
+        let inherited = (header.AceFlags & INHERITED_ACE_FLAG) != 0;
+        let is_deny = matches!(header.AceType, 1 | 6 | 10);
+        let score = (u8::from(inherited) << 1) | u8::from(!is_deny);
+        // SAFETY: ACE has `size` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, size) }.to_vec();
+        aces.push((score, bytes));
+    }
+    if total > usize::from(u16::MAX) {
+        return Err("ACL exceeds u16 size limit".to_string());
+    }
+    aces.sort_by_key(|(score, _)| *score);
+    let words = total.div_ceil(size_of::<u32>());
+    let mut buffer = vec![0u32; words];
+    let ptr = buffer.as_mut_ptr() as *mut ACL;
+    // SAFETY: `buffer` is word-aligned and large enough for header + ACEs.
+    unsafe {
+        std::ptr::write(
+            ptr,
+            ACL {
+                AclRevision: (*dacl).AclRevision,
+                Sbz1: (*dacl).Sbz1,
+                AclSize: total as u16,
+                AceCount: count,
+                Sbz2: (*dacl).Sbz2,
+            },
+        );
+        let mut offset = size_of::<ACL>();
+        let base = ptr as *mut u8;
+        for (_, ace_bytes) in &aces {
+            std::ptr::copy_nonoverlapping(ace_bytes.as_ptr(), base.add(offset), ace_bytes.len());
+            offset += ace_bytes.len();
+        }
+    }
+    Ok(buffer)
 }
 
 /// Walk + pin the leaf and apply a DACL mutation to that exact handle.
@@ -694,9 +801,143 @@ fn revoke_path_acl(path: &Path, sid: PSID) -> io::Result<()> {
         return Ok(());
     }
     let handle = open_pinned_path_no_reparse(path, READ_CONTROL | WRITE_DAC)?;
-    // SAFETY: pinned handle and valid SID.
-    modify_pinned_dacl(handle.raw(), sid, 0, 0, REVOKE_ACCESS)
-        .map_err(|message| io::Error::new(io::ErrorKind::Other, message))
+    remove_trustee_from_pinned_dacl(handle.raw(), sid)
+}
+
+/// Remove every simple Allow/Deny ACE for `sid` directly from a pinned DACL.
+/// `SetEntriesInAcl(REVOKE_ACCESS)` only revokes Allow ACEs on current Windows,
+/// so explicit Deny ACEs must be removed explicitly to keep teardown and sweep
+/// deterministic for both kinds.
+fn remove_trustee_from_pinned_dacl(handle: HANDLE, sid: PSID) -> io::Result<()> {
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handle and output pointers; descriptor freed by guard.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old_dacl,
+            std::ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!("GetSecurityInfo error {err}")));
+    }
+    let _descriptor_guard = LocalAllocGuard(security_descriptor);
+    if old_dacl.is_null() {
+        return Err(io::Error::other(
+            "null_dacl_rejected: refusing to mutate NULL DACL",
+        ));
+    }
+    // SAFETY: old_dacl valid.
+    let ace_count = unsafe { (*old_dacl).AceCount };
+    let mut aces: Vec<Vec<u8>> = Vec::with_capacity(usize::from(ace_count));
+    let mut removed = false;
+    for index in 0..u32::from(ace_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid ACL and index.
+        let ok = unsafe { GetAce(old_dacl, index, &mut ace_ptr) };
+        if ok == 0 || ace_ptr.is_null() {
+            return Err(io::Error::other(format!("GetAce(revoke, {index}) failed")));
+        }
+        // SAFETY: ace_ptr points to a valid ACE header in the ACL buffer.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr as *const ACE_HEADER) };
+        let size = usize::from(header.AceSize);
+        if size < size_of::<ACE_HEADER>() {
+            return Err(io::Error::other(format!(
+                "DACL has invalid ACE size {size}"
+            )));
+        }
+        if matches!(header.AceType, 0 | 1) && size >= 8 {
+            let ace_sid = unsafe { (ace_ptr as *const u8).add(8) } as PSID;
+            // SAFETY: ACE size validated by OS; inline SID valid.
+            let sid_len = unsafe { GetLengthSid(ace_sid) } as usize;
+            if sid_len == 0 || size < 8 + sid_len {
+                return Err(io::Error::other("DACL has invalid ACE SID length"));
+            }
+            // SAFETY: valid SIDs for comparison.
+            if unsafe { EqualSid(ace_sid, sid) } != 0 {
+                removed = true;
+                continue;
+            }
+        }
+        // SAFETY: ACE has `size` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(ace_ptr as *const u8, size) }.to_vec();
+        aces.push(bytes);
+    }
+    if !removed {
+        // Strict no-op: an untouched path must not be rewritten or reordered.
+        return Ok(());
+    }
+    write_sorted_dacl(handle, old_dacl, aces, DACL_SECURITY_INFORMATION)
+}
+
+fn write_sorted_dacl(
+    handle: HANDLE,
+    source_dacl: *const ACL,
+    mut aces: Vec<Vec<u8>>,
+    security_information: u32,
+) -> io::Result<()> {
+    // SAFETY: source_dacl valid.
+    let revision = unsafe { (*source_dacl).AclRevision };
+    // SAFETY: source_dacl valid.
+    let sbz1 = unsafe { (*source_dacl).Sbz1 };
+    // SAFETY: source_dacl valid.
+    let sbz2 = unsafe { (*source_dacl).Sbz2 };
+    aces.sort_by_key(|bytes| {
+        let flags = bytes[1];
+        let inherited = (flags & INHERITED_ACE_FLAG) != 0;
+        let is_deny = matches!(bytes[0], 1 | 6 | 10);
+        (u8::from(inherited) << 1) | u8::from(!is_deny)
+    });
+    let mut total = size_of::<ACL>();
+    for bytes in &aces {
+        total = total
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("ACL size overflow"))?;
+    }
+    if total > usize::from(u16::MAX) || aces.len() > usize::from(u16::MAX) {
+        return Err(io::Error::other("ACL exceeds u16 size limit"));
+    }
+    let words = total.div_ceil(size_of::<u32>());
+    let mut buffer = vec![0u32; words];
+    let ptr = buffer.as_mut_ptr() as *mut ACL;
+    // SAFETY: buffer word-aligned and large enough for ACL header + ACEs.
+    unsafe {
+        std::ptr::write(
+            ptr,
+            ACL {
+                AclRevision: revision,
+                Sbz1: sbz1,
+                AclSize: total as u16,
+                AceCount: aces.len() as u16,
+                Sbz2: sbz2,
+            },
+        );
+        let mut offset = size_of::<ACL>();
+        let base = ptr as *mut u8;
+        for bytes in &aces {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len());
+            offset += bytes.len();
+        }
+        let err = SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            security_information,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            ptr,
+            std::ptr::null_mut(),
+        );
+        if err != 0 {
+            return Err(io::Error::other(format!("SetSecurityInfo error {err}")));
+        }
+    }
+    Ok(())
 }
 
 /// Return true when `path`'s existing DACL already grants
@@ -797,6 +1038,698 @@ fn merge_grant(path: &Path, sid: PSID, mask: u32, inheritance: u32) -> io::Resul
     let _guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     modify_path_dacl(path, sid, mask, inheritance, GRANT_ACCESS)
         .map_err(|message| io::Error::new(io::ErrorKind::Other, message))
+}
+
+fn merge_deny(path: &Path, sid: PSID, mask: u32, inheritance: u32) -> io::Result<()> {
+    let _guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    modify_path_dacl(path, sid, mask, inheritance, DENY_ACCESS)
+        .map_err(|message| io::Error::new(io::ErrorKind::Other, message))
+}
+
+const GIT_METADATA_DENY_MASK: u32 = 0x001f_01ff;
+const GENERIC_ALL_BIT: u32 = 0x1000_0000;
+const INHERITED_ACE_FLAG: u8 = 0x10;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const OBJECT_INHERIT_ACE_FLAG: u8 = 0x01;
+const CONTAINER_INHERIT_ACE_FLAG: u8 = 0x02;
+const INHERIT_ONLY_ACE_FLAG: u8 = 0x04;
+const NO_PROPAGATE_INHERIT_ACE_FLAG: u8 = 0x08;
+
+fn appcontainer_broad_package_sids() -> io::Result<(OwnedSid, OwnedSid)> {
+    let authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 15],
+    };
+    let all = OwnedSid::allocate(&authority, 2, [2, 1, 0, 0, 0, 0, 0, 0])
+        .map_err(|_| io::Error::other("AllocateAndInitializeSid(S-1-15-2-1) failed"))?;
+    let restricted = OwnedSid::allocate(&authority, 2, [2, 2, 0, 0, 0, 0, 0, 0])
+        .map_err(|_| io::Error::other("AllocateAndInitializeSid(S-1-15-2-2) failed"))?;
+    Ok((all, restricted))
+}
+
+/// AppContainer packages are evaluated allow-only by `SeAccessCheck`: a
+/// `DENY_ACCESS` ACE targeting an AppContainer package SID does not override a
+/// matching Allow ACE. To make `.git` inaccessible, break inheritance with a
+/// protected DACL that removes every Allow/Deny ACE for the ephemeral profile
+/// SID and the broad `ALL [RESTRICTED] APPLICATION PACKAGES` SIDs, while
+/// materializing the existing non-package ACEs as explicit inheritable ACEs.
+fn protect_git_pinned_dacl(handle: HANDLE, profile_sid: PSID, is_dir: bool) -> io::Result<()> {
+    let (all_packages, restricted_packages) = appcontainer_broad_package_sids()?;
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handle and output pointers; descriptor freed by guard.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old_dacl,
+            std::ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!(
+            "GetSecurityInfo(git metadata) error {err}"
+        )));
+    }
+    let _descriptor_guard = LocalAllocGuard(security_descriptor);
+    if old_dacl.is_null() {
+        return Err(io::Error::other(
+            "null_dacl_rejected: git metadata has a NULL DACL",
+        ));
+    }
+    // SAFETY: old_dacl valid.
+    let ace_count = unsafe { (*old_dacl).AceCount };
+    // SAFETY: old_dacl valid.
+    let revision = unsafe { (*old_dacl).AclRevision };
+    let mut aces: Vec<(u8, Vec<u8>)> = Vec::with_capacity(usize::from(ace_count) + 1);
+    for index in 0..u32::from(ace_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid ACL and index.
+        let ok = unsafe { GetAce(old_dacl, index, &mut ace_ptr) };
+        if ok == 0 || ace_ptr.is_null() {
+            return Err(io::Error::other(format!(
+                "GetAce(git metadata, {index}) failed"
+            )));
+        }
+        // SAFETY: ace_ptr points to a valid ACE header in the ACL buffer.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr as *const ACE_HEADER) };
+        let size = usize::from(header.AceSize);
+        if size < size_of::<ACE_HEADER>() {
+            return Err(io::Error::other(format!(
+                "git metadata ACL has invalid ACE size {size}"
+            )));
+        }
+        let mut skip = false;
+        if header.AceType == ACCESS_ALLOWED_ACE_TYPE || header.AceType == ACCESS_DENIED_ACE_TYPE {
+            if size < 8 {
+                return Err(io::Error::other(
+                    "git metadata ACL has truncated access ACE",
+                ));
+            }
+            let sid = unsafe { (ace_ptr as *const u8).add(8) } as PSID;
+            // SAFETY: ACE size validated; SID inline in ACE.
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            if sid_len == 0 || size < 8 + sid_len {
+                return Err(io::Error::other(
+                    "git metadata ACL has invalid ACE SID length",
+                ));
+            }
+            // SAFETY: valid SIDs for comparison.
+            let matches = unsafe {
+                EqualSid(sid, profile_sid) != 0
+                    || EqualSid(sid, all_packages.raw()) != 0
+                    || EqualSid(sid, restricted_packages.raw()) != 0
+            };
+            if matches {
+                skip = true;
+            }
+        }
+        if skip {
+            continue;
+        }
+        // SAFETY: ace_ptr has `size` readable bytes within the ACL buffer.
+        let mut bytes = unsafe { std::slice::from_raw_parts(ace_ptr as *const u8, size) }.to_vec();
+        // Materialize inherited ACEs as explicit so the protected DACL keeps
+        // normal user/SYSTEM/Administrators access while inheritance stays off.
+        bytes[1] &= !INHERITED_ACE_FLAG;
+        let is_deny = matches!(header.AceType, 1 | 6 | 10);
+        let score = u8::from(!is_deny);
+        aces.push((score, bytes));
+    }
+    // SAFETY: profile_sid valid.
+    let sid_len = unsafe { GetLengthSid(profile_sid) } as usize;
+    if sid_len == 0 {
+        return Err(io::Error::other("invalid profile SID length"));
+    }
+    let deny_size = 8 + sid_len;
+    let mut deny = vec![0u8; deny_size];
+    deny[0] = ACCESS_DENIED_ACE_TYPE;
+    deny[1] = if is_dir {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT as u8
+    } else {
+        0
+    };
+    deny[2..4].copy_from_slice(&(deny_size as u16).to_le_bytes());
+    deny[4..8].copy_from_slice(&GIT_METADATA_DENY_MASK.to_le_bytes());
+    // SAFETY: profile_sid has sid_len readable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(profile_sid as *const u8, deny.as_mut_ptr().add(8), sid_len);
+    }
+    aces.push((0, deny));
+    aces.sort_by_key(|(score, _)| *score);
+    let mut total = size_of::<ACL>();
+    for (_, bytes) in &aces {
+        total = total
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("git metadata ACL size overflow"))?;
+    }
+    if total > usize::from(u16::MAX) {
+        return Err(io::Error::other("git metadata ACL exceeds u16 size limit"));
+    }
+    let mut buffer = vec![0u32; total.div_ceil(size_of::<u32>())];
+    let ptr = buffer.as_mut_ptr() as *mut ACL;
+    // SAFETY: buffer word-aligned and large enough for ACL header + ACEs.
+    unsafe {
+        std::ptr::write(
+            ptr,
+            ACL {
+                AclRevision: revision,
+                Sbz1: 0,
+                AclSize: total as u16,
+                AceCount: aces.len() as u16,
+                Sbz2: 0,
+            },
+        );
+        let mut offset = size_of::<ACL>();
+        let base = ptr as *mut u8;
+        for (_, bytes) in &aces {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len());
+            offset += bytes.len();
+        }
+        let err = SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            ptr,
+            std::ptr::null_mut(),
+        );
+        if err != 0 {
+            return Err(io::Error::other(format!(
+                "SetSecurityInfo(protected git metadata) error {err}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn git_protection_key(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
+        return Ok(canonical);
+    }
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return Ok(canonical_parent.join(name));
+        }
+    }
+    Ok(absolute)
+}
+
+fn snapshot_git_dacl(handle: HANDLE) -> io::Result<GitProtectionSnapshot> {
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handle and output pointers; descriptor freed by guard.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!(
+            "GetSecurityInfo(git snapshot) error {err}"
+        )));
+    }
+    let _descriptor_guard = LocalAllocGuard(security_descriptor);
+    if security_descriptor.is_null() || dacl.is_null() {
+        return Err(io::Error::other(
+            "null_dacl_rejected: git metadata has a NULL DACL",
+        ));
+    }
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    // SAFETY: descriptor is valid; control/revision output pointers are valid.
+    let ok =
+        unsafe { GetSecurityDescriptorControl(security_descriptor, &mut control, &mut revision) };
+    if ok == 0 {
+        // SAFETY: query last error only.
+        let err = unsafe { GetLastError() };
+        return Err(io::Error::other(format!(
+            "GetSecurityDescriptorControl error {err}"
+        )));
+    }
+    // SAFETY: dacl is a valid ACL from GetSecurityInfo.
+    let size = usize::from(unsafe { (*dacl).AclSize });
+    if size < size_of::<ACL>() {
+        return Err(io::Error::other(
+            "git metadata ACL has invalid size for snapshot",
+        ));
+    }
+    let mut dacl_words = vec![0u32; size.div_ceil(size_of::<u32>())];
+    // SAFETY: dacl has `size` readable bytes; destination is word-aligned and
+    // large enough for `size` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(dacl as *const u8, dacl_words.as_mut_ptr() as *mut u8, size);
+    }
+    Ok(GitProtectionSnapshot {
+        dacl_words,
+        was_protected: (control & SE_DACL_PROTECTED) != 0,
+    })
+}
+
+fn restore_git_dacl_snapshot(handle: HANDLE, snapshot: &GitProtectionSnapshot) -> io::Result<()> {
+    let security_information = DACL_SECURITY_INFORMATION
+        | if snapshot.was_protected {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    // SAFETY: handle is valid; snapshot.dacl_words owns a word-aligned copy of
+    // the original ACL bytes for the duration of the call.
+    let err = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            security_information,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            snapshot.dacl_words.as_ptr() as *const ACL,
+            std::ptr::null_mut(),
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!(
+            "SetSecurityInfo(restore git metadata snapshot) error {err}"
+        )));
+    }
+    Ok(())
+}
+
+fn protect_pinned_git_path(path: &Path, profile_sid: PSID, is_dir: bool) -> io::Result<bool> {
+    let absolute = std::path::absolute(path)?;
+    let key = git_protection_key(&absolute)?;
+    let _guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut states = GIT_PROTECTION_STATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = states.get_mut(&key) {
+            let was_protected = state.snapshot.was_protected;
+            state.refs = state
+                .refs
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("git protection refcount overflow"))?;
+            return Ok(was_protected);
+        }
+    }
+    let handle = open_pinned_path_no_reparse(&absolute, READ_CONTROL | WRITE_DAC)?;
+    let snapshot = snapshot_git_dacl(handle.raw())?;
+    let was_protected = snapshot.was_protected;
+    protect_git_pinned_dacl(handle.raw(), profile_sid, is_dir)?;
+    let mut states = GIT_PROTECTION_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    states.insert(key, GitProtectionState { refs: 1, snapshot });
+    Ok(was_protected)
+}
+
+/// Release one claimant's hold on protected Git metadata. Caller must hold
+/// `ACL_MUTEX`. The original DACL/control bit is restored only when the last
+/// in-process claimant releases and no other live process's journal still
+/// claims the same protected path. Untouched paths are a no-op.
+fn release_git_protection(
+    path: &Path,
+    _profile_sid: PSID,
+    journal_dir: Option<&Path>,
+    own_journal: Option<&Path>,
+) -> io::Result<()> {
+    let key = git_protection_key(path)?;
+    let snapshot = {
+        let mut states = GIT_PROTECTION_STATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match states.get_mut(&key) {
+            Some(state) if state.refs > 1 => {
+                state.refs -= 1;
+                return Ok(());
+            }
+            Some(state) => Some(state.snapshot.clone()),
+            None => None,
+        }
+    };
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    if let Some(journal_dir) = journal_dir {
+        if journal_protects_key_live(journal_dir, own_journal, &key) {
+            let mut states = GIT_PROTECTION_STATES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            states.remove(&key);
+            return Ok(());
+        }
+    }
+    let result = if path.exists() {
+        let absolute = std::path::absolute(path)?;
+        match open_pinned_path_no_reparse(&absolute, READ_CONTROL | WRITE_DAC) {
+            Ok(handle) => restore_git_dacl_snapshot(handle.raw(), &snapshot),
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(())
+    };
+    if result.is_ok() {
+        let mut states = GIT_PROTECTION_STATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if states.get(&key).is_some_and(|state| state.refs <= 1) {
+            states.remove(&key);
+        }
+    }
+    result
+}
+
+/// Remove the temporary protected DACL and restore inheritance from the
+/// parent directory. `SetSecurityInfo(UNPROTECTED)` does not re-materialize
+/// parent ACEs on an existing object, so rebuild the inheritance explicitly:
+/// copy applicable parent ACEs with inherited flags, merge with any remaining
+/// non-package explicit ACEs, and clear the protected flag.
+fn restore_unprotected_git_dacl(path: &Path, profile_sid: PSID) -> io::Result<()> {
+    let absolute = std::path::absolute(path)?;
+    let handle = open_pinned_path_no_reparse(&absolute, READ_CONTROL | WRITE_DAC)?;
+    let is_dir = pinned_handle_is_directory(&handle)?;
+
+    let mut current_dacl: *mut ACL = std::ptr::null_mut();
+    let mut current_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid pinned handle and output pointers.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle.raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut current_dacl,
+            std::ptr::null_mut(),
+            &mut current_sd,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!(
+            "GetSecurityInfo(restore git metadata) error {err}"
+        )));
+    }
+    let _current_guard = LocalAllocGuard(current_sd);
+    if current_dacl.is_null() {
+        return Err(io::Error::other(
+            "null_dacl_rejected: git metadata has a NULL DACL",
+        ));
+    }
+
+    let mut current_aces: Vec<Vec<u8>> = Vec::new();
+    // SAFETY: current_dacl valid.
+    let current_count = unsafe { (*current_dacl).AceCount };
+    for index in 0..u32::from(current_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid ACL and index.
+        let ok = unsafe { GetAce(current_dacl, index, &mut ace_ptr) };
+        if ok == 0 || ace_ptr.is_null() {
+            return Err(io::Error::other(format!("GetAce(restore, {index}) failed")));
+        }
+        // SAFETY: valid ACE header in ACL buffer.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr as *const ACE_HEADER) };
+        let size = usize::from(header.AceSize);
+        if size < size_of::<ACE_HEADER>() {
+            return Err(io::Error::other("invalid ACE size in git metadata DACL"));
+        }
+        if matches!(header.AceType, 0 | 1) && size >= 8 {
+            let ace_sid = unsafe { (ace_ptr as *const u8).add(8) } as PSID;
+            // SAFETY: ACE size validated; inline SID valid.
+            let sid_len = unsafe { GetLengthSid(ace_sid) } as usize;
+            if sid_len == 0 || size < 8 + sid_len {
+                return Err(io::Error::other("invalid SID in git metadata DACL"));
+            }
+            // SAFETY: valid SIDs for comparison.
+            if unsafe { EqualSid(ace_sid, profile_sid) } != 0 {
+                continue;
+            }
+        }
+        // SAFETY: ACE has `size` readable bytes.
+        current_aces
+            .push(unsafe { std::slice::from_raw_parts(ace_ptr as *const u8, size) }.to_vec());
+    }
+
+    let parent = absolute.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("git metadata path has no parent: {}", absolute.display()),
+        )
+    })?;
+    let parent_handle = open_pinned_path_no_reparse(parent, READ_CONTROL)?;
+    let mut parent_dacl: *mut ACL = std::ptr::null_mut();
+    let mut parent_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid pinned parent handle and output pointers.
+    let err = unsafe {
+        GetSecurityInfo(
+            parent_handle.raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut parent_dacl,
+            std::ptr::null_mut(),
+            &mut parent_sd,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!(
+            "GetSecurityInfo(parent) error {err}"
+        )));
+    }
+    let _parent_guard = LocalAllocGuard(parent_sd);
+    if parent_dacl.is_null() {
+        return Err(io::Error::other("parent has a NULL DACL"));
+    }
+    let mut parent_derived: Vec<Vec<u8>> = Vec::new();
+    // SAFETY: parent_dacl valid.
+    let parent_count = unsafe { (*parent_dacl).AceCount };
+    for index in 0..u32::from(parent_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid ACL and index.
+        let ok = unsafe { GetAce(parent_dacl, index, &mut ace_ptr) };
+        if ok == 0 || ace_ptr.is_null() {
+            return Err(io::Error::other(format!("GetAce(parent, {index}) failed")));
+        }
+        // SAFETY: valid ACE header in ACL buffer.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr as *const ACE_HEADER) };
+        let size = usize::from(header.AceSize);
+        if size < size_of::<ACE_HEADER>() {
+            return Err(io::Error::other("invalid ACE size in parent DACL"));
+        }
+        let inheritable = if is_dir {
+            header.AceFlags & CONTAINER_INHERIT_ACE_FLAG != 0
+        } else {
+            header.AceFlags & OBJECT_INHERIT_ACE_FLAG != 0
+        };
+        if !inheritable {
+            continue;
+        }
+        // SAFETY: ACE has `size` readable bytes.
+        let mut bytes = unsafe { std::slice::from_raw_parts(ace_ptr as *const u8, size) }.to_vec();
+        let mut flags = header.AceFlags & !INHERITED_ACE_FLAG;
+        if flags & NO_PROPAGATE_INHERIT_ACE_FLAG != 0 || !is_dir {
+            flags &= !(OBJECT_INHERIT_ACE_FLAG
+                | CONTAINER_INHERIT_ACE_FLAG
+                | INHERIT_ONLY_ACE_FLAG
+                | NO_PROPAGATE_INHERIT_ACE_FLAG);
+        } else {
+            flags &= !NO_PROPAGATE_INHERIT_ACE_FLAG;
+        }
+        flags |= INHERITED_ACE_FLAG;
+        bytes[1] = flags;
+        parent_derived.push(bytes);
+    }
+
+    fn ace_identity(ace: &[u8]) -> Option<(u8, u8, u32, Vec<u8>)> {
+        if ace.len() < 8 + 8 || !matches!(ace[0], 0 | 1) {
+            return None;
+        }
+        let size = u16::from_le_bytes([ace[2], ace[3]]) as usize;
+        if size > ace.len() || size < 8 + 8 {
+            return None;
+        }
+        let mask = u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]);
+        let flags = ace[1] & !INHERITED_ACE_FLAG;
+        Some((ace[0], flags, mask, ace[8..size].to_vec()))
+    }
+    let parent_identities: Vec<_> = parent_derived
+        .iter()
+        .filter_map(|ace| ace_identity(ace))
+        .collect();
+    let mut combined: Vec<Vec<u8>> = current_aces
+        .into_iter()
+        .filter(|ace| {
+            ace_identity(ace).is_none_or(|identity| !parent_identities.contains(&identity))
+        })
+        .collect();
+    combined.extend(parent_derived);
+    write_sorted_dacl(
+        handle.raw(),
+        current_dacl,
+        combined,
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+    )
+}
+
+fn pinned_dacl_broad_package_grants_delete_child(handle: HANDLE) -> io::Result<bool> {
+    let (all_packages, restricted_packages) = appcontainer_broad_package_sids()?;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handle and output pointers.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!("GetSecurityInfo error {err}")));
+    }
+    let _descriptor_guard = LocalAllocGuard(security_descriptor);
+    if dacl.is_null() {
+        return Err(io::Error::other("NULL DACL grants broad access"));
+    }
+    // SAFETY: dacl valid.
+    let ace_count = unsafe { (*dacl).AceCount };
+    for index in 0..u32::from(ace_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid ACL and index.
+        let ok = unsafe { GetAce(dacl, index, &mut ace_ptr) };
+        if ok == 0 || ace_ptr.is_null() {
+            return Err(io::Error::other(format!("GetAce({index}) failed")));
+        }
+        // SAFETY: ace_ptr valid.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr as *const ACE_HEADER) };
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE || usize::from(header.AceSize) < 8 {
+            continue;
+        }
+        // SAFETY: access ACE has mask at offset 4 and inline SID at offset 8.
+        let mask = unsafe { std::ptr::read_unaligned((ace_ptr as *const u8).add(4) as *const u32) };
+        if mask & (FILE_DELETE_CHILD | GENERIC_ALL_BIT) == 0 {
+            continue;
+        }
+        let sid = unsafe { (ace_ptr as *const u8).add(8) } as PSID;
+        // SAFETY: valid inline SID and allocated SIDs.
+        let matches = unsafe {
+            EqualSid(sid, all_packages.raw()) != 0 || EqualSid(sid, restricted_packages.raw()) != 0
+        };
+        if matches {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn worktree_isolation_unverified(message: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!(
+        "os_sandbox_worktree_isolation_unverified: {message}"
+    ))
+}
+
+fn open_pinned_if_exists(path: &Path, final_access: u32) -> io::Result<Option<OwnedRawHandle>> {
+    match open_pinned_path_no_reparse(path, final_access) {
+        Ok(handle) => Ok(Some(handle)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn pinned_handle_is_directory(handle: &OwnedRawHandle) -> io::Result<bool> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // SAFETY: handle valid, info valid out pointer.
+    let ok = unsafe { GetFileInformationByHandle(handle.raw(), &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+}
+
+/// Inspect the DACL through an already-open pinned handle and report whether
+/// either `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) or
+/// `ALL RESTRICTED APPLICATION PACKAGES` (`S-1-15-2-2`) holds any allow ACE.
+/// This inspects the raw ACL so inherited ACEs are covered as well as explicit
+/// ones. Never opens or mutates the path again.
+fn pinned_dacl_allows_appcontainer_broad_packages(handle: HANDLE) -> io::Result<bool> {
+    let app_pkg_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 15],
+    };
+    let all_app_packages_sid = OwnedSid::allocate(&app_pkg_authority, 2, [2, 1, 0, 0, 0, 0, 0, 0])
+        .map_err(|_| io::Error::other("AllocateAndInitializeSid(S-1-15-2-1) failed"))?;
+    let restricted_app_packages_sid =
+        OwnedSid::allocate(&app_pkg_authority, 2, [2, 2, 0, 0, 0, 0, 0, 0])
+            .map_err(|_| io::Error::other("AllocateAndInitializeSid(S-1-15-2-2) failed"))?;
+
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: pinned handle with READ_CONTROL; outputs checked before dereference.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(io::Error::other(format!("GetSecurityInfo error {err}")));
+    }
+    if security_descriptor.is_null() {
+        return Err(io::Error::other("GetSecurityInfo returned NULL descriptor"));
+    }
+    let _descriptor_guard = LocalAllocGuard(security_descriptor);
+    if dacl.is_null() {
+        return Err(io::Error::other("NULL DACL grants broad access"));
+    }
+    // SAFETY: dacl is a valid ACL returned by GetSecurityInfo.
+    let ace_count = unsafe { (*dacl).AceCount };
+    for index in 0..u32::from(ace_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid ACL and index; returns pointer into the ACL buffer.
+        let ok = unsafe { GetAce(dacl, index, &mut ace_ptr) };
+        if ok == 0 || ace_ptr.is_null() {
+            return Err(io::Error::other(format!("GetAce({index}) failed")));
+        }
+        // SAFETY: GetAce guarantees a valid ACE header at ace_ptr.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr as *const ACE_HEADER) };
+        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        if usize::from(header.AceSize) < 8 + 8 {
+            continue;
+        }
+        // SAFETY: inline SID follows the ACE header + mask; AceSize validated.
+        let sid = unsafe { (ace_ptr as *const u8).add(8) } as PSID;
+        // SAFETY: inline SID is valid for the lifetime of the ACL buffer.
+        let matches_all = unsafe { EqualSid(sid, all_app_packages_sid.raw()) != 0 };
+        let matches_restricted = unsafe { EqualSid(sid, restricted_app_packages_sid.raw()) != 0 };
+        if matches_all || matches_restricted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,6 +2352,107 @@ fn unique_profile_name() -> String {
     )
 }
 
+fn append_journal_deny_entry(journal_path: &Path, path: &Path) -> io::Result<()> {
+    let body = fs::read_to_string(journal_path)?;
+    let escaped = escape_journal_value(&path.display().to_string());
+    let entry = format!("ace=d|{escaped}");
+    if body.lines().any(|line| line == entry) {
+        return Ok(());
+    }
+    let mut updated = body;
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&entry);
+    updated.push('\n');
+    fs::write(journal_path, updated)
+}
+
+/// Append `p|<orig_protected>|<path>` only after protection actually succeeded.
+/// Untouched paths must not persist in the journal: a later sweep would
+/// otherwise replay restoration against a pre-existing DACL.
+fn append_journal_protection_entry(
+    journal_path: &Path,
+    path: &Path,
+    orig_protected: bool,
+) -> io::Result<()> {
+    let body = fs::read_to_string(journal_path)?;
+    let escaped = escape_journal_value(&path.display().to_string());
+    let flag = u8::from(orig_protected);
+    let entry = format!("ace=p|{flag}|{escaped}");
+    if body.lines().any(|line| {
+        line == entry
+            || line == format!("ace=p|{escaped}")
+            || line.starts_with("ace=p|") && line.ends_with(&format!("|{escaped}"))
+    }) {
+        return Ok(());
+    }
+    let mut updated = body;
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&entry);
+    updated.push('\n');
+    fs::write(journal_path, updated)
+}
+
+/// Rewrite an existing journal after a failed teardown so only outstanding
+/// grants and successfully-protected paths that failed restoration remain.
+fn rewrite_journal_remaining(
+    journal_path: &Path,
+    failed_grants: &[PathBuf],
+    failed_protected: &[PathBuf],
+) -> io::Result<()> {
+    let body = fs::read_to_string(journal_path)?;
+    let (profile, pid, start_time, aces, temps) = parse_journal(&body);
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    let failed_grants: std::collections::HashSet<String> = failed_grants
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let failed_protected: std::collections::HashSet<String> = failed_protected
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let mut updated = String::new();
+    updated.push_str("version=2\n");
+    updated.push_str(&format!("profile={}\n", escape_journal_value(&profile)));
+    if let Some(pid) = pid {
+        updated.push_str(&format!("pid={pid}\n"));
+    }
+    if let Some(start_time) = start_time {
+        updated.push_str(&format!("start_time={start_time}\n"));
+    }
+    for ace in aces {
+        let keep = if ace.kind == 'p' {
+            failed_protected.contains(&ace.path)
+        } else {
+            failed_grants.contains(&ace.path)
+        };
+        if keep {
+            if ace.kind == 'p' {
+                updated.push_str(&format!(
+                    "ace=p|{}|{}\n",
+                    u8::from(ace.orig_protected.unwrap_or(true)),
+                    escape_journal_value(&ace.path)
+                ));
+            } else {
+                updated.push_str(&format!(
+                    "ace={}|{}\n",
+                    ace.kind,
+                    escape_journal_value(&ace.path)
+                ));
+            }
+        }
+    }
+    for dir in temps {
+        updated.push_str(&format!("temp={}\n", escape_journal_value(&dir)));
+    }
+    fs::write(journal_path, updated)
+}
+
 fn write_journal(
     journal_dir: &Path,
     profile_name: &str,
@@ -1458,6 +2492,11 @@ pub(crate) fn spawn_appcontainer(
     options: &SpawnOptions,
     spec: &ProcessSandboxSpec,
 ) -> io::Result<(RawProcess, SandboxTeardown)> {
+    if let Some(error) = &spec.git_protection_error {
+        return Err(worktree_isolation_unverified(format!(
+            "git metadata protection configuration is invalid: {error}"
+        )));
+    }
     // Preflight every path BEFORE creating a profile or granting any ACE.
     let mut prepared = prepare_command(command, options)?;
     let exe = prepared.exe.clone();
@@ -1480,6 +2519,129 @@ pub(crate) fn spawn_appcontainer(
         readonly_roots.push(absolute);
     }
     reject_reparse_via_handle(&exe)?;
+
+    // Preflight protected Git metadata before creating a profile or writing
+    // any journal/ACL entry. Protected roots are non-temp writable roots.
+    let mut protected_git_roots: Vec<(PathBuf, Option<(PathBuf, bool)>)> = Vec::new();
+    if spec.protect_git_metadata {
+        for root in &writable_roots {
+            let is_task_temp = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(TASK_TEMP_PREFIX));
+            if is_task_temp {
+                continue;
+            }
+            let root_handle = open_pinned_path_no_reparse(root, READ_CONTROL).map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "writable root {} ACL inspection failed: {error}",
+                    root.display()
+                ))
+            })?;
+            let root_broad_delete = pinned_dacl_broad_package_grants_delete_child(
+                root_handle.raw(),
+            )
+            .map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "writable root {} ACL inspection failed: {error}",
+                    root.display()
+                ))
+            })?;
+            if root_broad_delete {
+                return Err(worktree_isolation_unverified(format!(
+                    "writable root {} grants broad AppContainer package delete-child access",
+                    root.display()
+                )));
+            }
+            let git_path = root.join(".git");
+            match open_pinned_if_exists(&git_path, READ_CONTROL | WRITE_DAC) {
+                Ok(Some(handle)) => {
+                    let is_dir = pinned_handle_is_directory(&handle).map_err(|error| {
+                        worktree_isolation_unverified(format!(
+                            "git metadata {} type inspection failed: {error}",
+                            git_path.display()
+                        ))
+                    })?;
+                    protected_git_roots.push((root.clone(), Some((git_path, is_dir))));
+                }
+                Ok(None) => {
+                    protected_git_roots.push((root.clone(), None));
+                }
+                Err(error) => {
+                    return Err(worktree_isolation_unverified(format!(
+                        "git metadata {} is not pinnable/writable: {error}",
+                        git_path.display()
+                    )));
+                }
+            }
+        }
+    }
+    let journal_dir = spec
+        .journal_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("webcodex-sandbox-journal"));
+    let source_git_deny: Option<(PathBuf, bool)> = match &spec.source_git_dir {
+        Some(source) => {
+            let absolute = std::path::absolute(source).map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "source git path {} is not absolute: {error}",
+                    source.display()
+                ))
+            })?;
+            let handle = open_pinned_path_no_reparse(&absolute, READ_CONTROL).map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "source git metadata {} cannot be opened: {error}",
+                    absolute.display()
+                ))
+            })?;
+            let is_dir = pinned_handle_is_directory(&handle).map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "source git metadata {} type inspection failed: {error}",
+                    absolute.display()
+                ))
+            })?;
+            let protection_key = git_protection_key(&absolute).map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "source git metadata {} key resolution failed: {error}",
+                    absolute.display()
+                ))
+            })?;
+            let (broad_allow, already_protected) = {
+                let _guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+                let already_protected = GIT_PROTECTION_STATES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&protection_key)
+                    || journal_protects_key_live(&journal_dir, None, &protection_key);
+                let broad_allow = pinned_dacl_allows_appcontainer_broad_packages(handle.raw())
+                    .map_err(|error| {
+                        worktree_isolation_unverified(format!(
+                            "source git metadata {} ACL inspection failed: {error}",
+                            absolute.display()
+                        ))
+                    })?;
+                (broad_allow, already_protected)
+            };
+            if broad_allow || already_protected {
+                if !already_protected {
+                    // Fail closed before profile creation when the source .git
+                    // cannot take the protected DACL mutation.
+                    open_pinned_path_no_reparse(&absolute, READ_CONTROL | WRITE_DAC).map_err(
+                        |error| {
+                            worktree_isolation_unverified(format!(
+                                "source git metadata {} lacks WRITE_DAC: {error}",
+                                absolute.display()
+                            ))
+                        },
+                    )?;
+                }
+                Some((absolute, is_dir))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
 
     let profile_name = unique_profile_name();
     let name_w = wide(&profile_name);
@@ -1531,11 +2693,10 @@ pub(crate) fn spawn_appcontainer(
     for root in &writable_roots {
         journal_entries.push(('w', root.clone()));
     }
+    for (root, _) in &protected_git_roots {
+        journal_entries.push(('d', root.clone()));
+    }
 
-    let journal_dir = spec
-        .journal_dir
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("webcodex-sandbox-journal"));
     let journal = match write_journal(&journal_dir, &profile_name, &journal_entries, &temp_dirs) {
         Ok(path) => path,
         Err(error) => {
@@ -1551,12 +2712,14 @@ pub(crate) fn spawn_appcontainer(
     };
 
     let mut grants: Vec<PathBuf> = Vec::new();
+    let mut protected_paths: Vec<PathBuf> = Vec::new();
     let mut teardown = SandboxTeardown {
         level: ProcessSandboxEnforcementLevel::WindowsAppContainer,
         inner: Some(TeardownInner::AppContainer {
             name_w: name_w.clone(),
             sid,
             grants: Vec::new(),
+            protected: Vec::new(),
             journal: Some(journal.clone()),
             temp_dirs: temp_dirs.clone(),
         }),
@@ -1568,7 +2731,8 @@ pub(crate) fn spawn_appcontainer(
 
     let grant_result: io::Result<()> = (|| {
         let rx_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-        let rw_mask = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+        let rw_mask = (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE)
+            & !FILE_DELETE_CHILD;
         for root in &readonly_roots {
             let inheritance = if root.is_dir() {
                 SUB_CONTAINERS_AND_OBJECTS_INHERIT
@@ -1594,14 +2758,78 @@ pub(crate) fn spawn_appcontainer(
             };
             merge_grant(root, profile_sid, rw_mask, inheritance)?;
             grants.push(root.clone());
+            if let Some((_, git_info)) = protected_git_roots
+                .iter()
+                .find(|(protected_root, _)| protected_root == root)
+            {
+                // Block deleting/renaming direct children through the root
+                // directory itself, so `.git` cannot be unlinked or moved and
+                // then recreated even if its own DACL is replaced.
+                merge_deny(root, profile_sid, FILE_DELETE_CHILD, 0)?;
+                if let Some((git_path, git_is_dir)) = git_info {
+                    append_journal_deny_entry(&journal, git_path).map_err(|error| {
+                        worktree_isolation_unverified(format!(
+                            "git metadata {} journal update failed: {error}",
+                            git_path.display()
+                        ))
+                    })?;
+                    let orig_protected =
+                        protect_pinned_git_path(git_path, profile_sid, *git_is_dir).map_err(
+                            |error| {
+                                worktree_isolation_unverified(format!(
+                                    "git metadata {} protection failed: {error}",
+                                    git_path.display()
+                                ))
+                            },
+                        )?;
+                    protected_paths.push(git_path.clone());
+                    append_journal_protection_entry(&journal, git_path, orig_protected).map_err(
+                        |error| {
+                            worktree_isolation_unverified(format!(
+                                "git metadata {} journal update failed: {error}",
+                                git_path.display()
+                            ))
+                        },
+                    )?;
+                }
+            }
+        }
+        if let Some((source_git, source_is_dir)) = &source_git_deny {
+            append_journal_deny_entry(&journal, source_git).map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "source git metadata {} journal update failed: {error}",
+                    source_git.display()
+                ))
+            })?;
+            let orig_protected = protect_pinned_git_path(source_git, profile_sid, *source_is_dir)
+                .map_err(|error| {
+                worktree_isolation_unverified(format!(
+                    "source git metadata {} protection failed: {error}",
+                    source_git.display()
+                ))
+            })?;
+            protected_paths.push(source_git.clone());
+            append_journal_protection_entry(&journal, source_git, orig_protected).map_err(
+                |error| {
+                    worktree_isolation_unverified(format!(
+                        "source git metadata {} journal update failed: {error}",
+                        source_git.display()
+                    ))
+                },
+            )?;
         }
         Ok(())
     })();
+    grants.sort();
+    grants.dedup();
     if let Some(TeardownInner::AppContainer {
-        grants: recorded, ..
+        grants: recorded,
+        protected: recorded_protected,
+        ..
     }) = teardown.inner.as_mut()
     {
         *recorded = grants;
+        *recorded_protected = protected_paths;
     }
     if let Err(error) = grant_result {
         teardown.cleanup();
@@ -1909,13 +3137,20 @@ fn process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
     true
 }
 
+#[derive(Clone, Debug)]
+struct JournalAce {
+    kind: char,
+    path: String,
+    orig_protected: Option<bool>,
+}
+
 fn parse_journal(
     body: &str,
 ) -> (
     Option<String>,
     Option<u32>,
     Option<u64>,
-    Vec<(char, String)>,
+    Vec<JournalAce>,
     Vec<String>,
 ) {
     let mut profile = None;
@@ -1931,9 +3166,29 @@ fn parse_journal(
         } else if let Some(value) = line.strip_prefix("start_time=") {
             start_time = value.trim().parse::<u64>().ok();
         } else if let Some(value) = line.strip_prefix("ace=") {
-            if let Some((kind, path)) = value.split_once('|') {
+            if let Some((kind, rest)) = value.split_once('|') {
                 if let Some(kind) = kind.chars().next() {
-                    aces.push((kind, unescape_journal_value(path)));
+                    if kind == 'p' {
+                        let (orig_protected, path) = if let Some(path) = rest.strip_prefix("0|") {
+                            (Some(false), path)
+                        } else if let Some(path) = rest.strip_prefix("1|") {
+                            (Some(true), path)
+                        } else {
+                            // Legacy `p|<path>` is conservatively protected.
+                            (Some(true), rest)
+                        };
+                        aces.push(JournalAce {
+                            kind,
+                            path: unescape_journal_value(path),
+                            orig_protected,
+                        });
+                    } else {
+                        aces.push(JournalAce {
+                            kind,
+                            path: unescape_journal_value(rest),
+                            orig_protected: None,
+                        });
+                    }
                 }
             }
         } else if let Some(value) = line.strip_prefix("temp=") {
@@ -1943,7 +3198,63 @@ fn parse_journal(
     (profile, pid, start_time, aces, temps)
 }
 
-fn cleanup_orphaned_journal(path: &Path, body: &str) -> bool {
+fn journal_paths_equal(a: &Path, b: &Path) -> bool {
+    let a = std::path::absolute(a).unwrap_or_else(|_| a.to_path_buf());
+    let b = std::path::absolute(b).unwrap_or_else(|_| b.to_path_buf());
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn journal_protects_key_live(journal_dir: &Path, exclude: Option<&Path>, key: &Path) -> bool {
+    let entries = match fs::read_dir(journal_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        // Fail closed on unexpected journal directory read errors so teardown
+        // or orphan sweep never unprotects `.git` while liveness is uncertain.
+        Err(_) => return true,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("journal") {
+            continue;
+        }
+        if exclude.is_some_and(|excluded| journal_paths_equal(&path, excluded)) {
+            continue;
+        }
+        let body = match fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // Fail closed on unreadable live journal files.
+            Err(_) => return true,
+        };
+        let (_profile, pid, start_time, aces, _temps) = parse_journal(&body);
+        if !pid.is_some_and(|pid| process_alive(pid, start_time)) {
+            continue;
+        }
+        for ace in aces.iter().filter(|ace| ace.kind == 'p') {
+            if git_protection_key(Path::new(&ace.path)).is_ok_and(|candidate| candidate == key) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cleanup_orphaned_journal(
+    path: &Path,
+    body: &str,
+    live_protected: &std::collections::HashSet<PathBuf>,
+) -> bool {
     let (profile, _pid, _start_time, aces, temps) = parse_journal(body);
     let Some(profile) = profile else {
         let _ = fs::remove_file(path);
@@ -1961,14 +3272,57 @@ fn cleanup_orphaned_journal(path: &Path, body: &str) -> bool {
     let mut all_ok = sid.is_some();
     if let Some(sid) = &sid {
         let _guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        for (_kind, path_text) in &aces {
-            let acl_path = Path::new(path_text);
+        let mut seen_paths = std::collections::HashSet::new();
+        for ace in &aces {
+            if ace.kind == 'p' {
+                continue;
+            }
+            if !seen_paths.insert(ace.path.as_str()) {
+                continue;
+            }
+            let acl_path = Path::new(&ace.path);
             if !acl_path.exists() {
                 continue;
             }
             // open_pinned_path_no_reparse walks EVERY ancestor before any DACL
             // mutation; any reparse or error is a failure that keeps the journal.
             match revoke_path_acl(acl_path, sid.raw()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => all_ok = false,
+            }
+        }
+        let mut seen_protected = std::collections::HashSet::new();
+        for ace in &aces {
+            if ace.kind != 'p' || !seen_protected.insert(ace.path.as_str()) {
+                continue;
+            }
+            let acl_path = Path::new(&ace.path);
+            if !acl_path.exists() {
+                continue;
+            }
+            let key = match git_protection_key(acl_path) {
+                Ok(key) => key,
+                Err(_) => {
+                    all_ok = false;
+                    continue;
+                }
+            };
+            let state_present = GIT_PROTECTION_STATES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key);
+            if live_protected.contains(&key) || state_present {
+                // Active live sandbox or in-process protection owns this path;
+                // an orphan sweep must never unprotect or decrement it.
+                continue;
+            }
+            if ace.orig_protected.unwrap_or(true) {
+                // Pre-existing protected DACL (or conservative legacy record)
+                // must never be converted into an unprotected inherited DACL.
+                continue;
+            }
+            match restore_unprotected_git_dacl(acl_path, sid.raw()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => all_ok = false,
@@ -2010,7 +3364,8 @@ pub(crate) fn sweep_orphaned_sandboxes(journal_dir: &Path) -> io::Result<usize> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
-    let mut swept = 0usize;
+    let mut journals: Vec<(PathBuf, String, bool)> = Vec::new();
+    let mut live_protected: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("journal") {
@@ -2019,12 +3374,23 @@ pub(crate) fn sweep_orphaned_sandboxes(journal_dir: &Path) -> io::Result<usize> 
         let Ok(body) = fs::read_to_string(&path) else {
             continue;
         };
-        let (_profile, pid, start_time, _aces, _temps) = parse_journal(&body);
+        let (_profile, pid, start_time, aces, _temps) = parse_journal(&body);
         let creator_alive = pid.is_some_and(|pid| process_alive(pid, start_time));
+        if creator_alive {
+            for ace in aces.iter().filter(|ace| ace.kind == 'p') {
+                if let Ok(key) = git_protection_key(Path::new(&ace.path)) {
+                    live_protected.insert(key);
+                }
+            }
+        }
+        journals.push((path, body, creator_alive));
+    }
+    let mut swept = 0usize;
+    for (path, body, creator_alive) in journals {
         if creator_alive {
             continue;
         }
-        if cleanup_orphaned_journal(&path, &body) {
+        if cleanup_orphaned_journal(&path, &body, &live_protected) {
             swept += 1;
         }
     }

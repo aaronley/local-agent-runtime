@@ -469,6 +469,9 @@ pub enum RunnerProjectOperationKind {
     LifecycleDisable,
     LifecycleUnregister,
     UpdateAllowPatch,
+    RemoveManagedWorktree,
+    PruneManagedWorktrees,
+    IntegrateManagedWorktree,
 }
 
 impl RunnerProjectOperationKind {
@@ -483,6 +486,9 @@ impl RunnerProjectOperationKind {
             Self::LifecycleDisable => "project_lifecycle_disable",
             Self::LifecycleUnregister => "project_lifecycle_unregister",
             Self::UpdateAllowPatch => "project_update_allow_patch",
+            Self::RemoveManagedWorktree => "remove_managed_worktree",
+            Self::PruneManagedWorktrees => "prune_managed_worktrees",
+            Self::IntegrateManagedWorktree => "integrate_managed_worktree",
         }
     }
 
@@ -497,6 +503,9 @@ impl RunnerProjectOperationKind {
             "project_lifecycle_disable" => Self::LifecycleDisable,
             "project_lifecycle_unregister" => Self::LifecycleUnregister,
             "project_update_allow_patch" => Self::UpdateAllowPatch,
+            "remove_managed_worktree" => Self::RemoveManagedWorktree,
+            "prune_managed_worktrees" => Self::PruneManagedWorktrees,
+            "integrate_managed_worktree" => Self::IntegrateManagedWorktree,
             _ => return None,
         })
     }

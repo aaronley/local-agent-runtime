@@ -1,14 +1,291 @@
 use super::Database;
 use anyhow::Context;
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
+
+const PHASE3_AGENT_TASKS_M1_DDL: &str = "
+    CREATE TABLE wc_agent_tasks_m1 (
+        task_id TEXT PRIMARY KEY,
+        owner_principal_kind TEXT NOT NULL,
+        owner_principal_digest TEXT NOT NULL,
+        assignee_agent_id TEXT,
+        title TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        source_conversation_id TEXT,
+        source_message_id TEXT,
+        referenced_project_id TEXT,
+        state TEXT NOT NULL CHECK(state IN ('ready', 'active', 'succeeded', 'failed', 'cancelled')),
+        latest_attempt_id TEXT,
+        terminal_attempt_id TEXT,
+        created_at_unix_ms INTEGER NOT NULL,
+        updated_at_unix_ms INTEGER NOT NULL,
+        terminal_at_unix_ms INTEGER,
+        cancel_requested_at_unix_ms INTEGER,
+        CHECK(
+            (state IN ('ready', 'active') AND terminal_attempt_id IS NULL AND terminal_at_unix_ms IS NULL)
+            OR (state IN ('succeeded', 'failed') AND terminal_attempt_id IS NOT NULL AND terminal_at_unix_ms IS NOT NULL)
+            OR (state = 'cancelled' AND terminal_at_unix_ms IS NOT NULL)
+        ),
+        FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id),
+        FOREIGN KEY(source_conversation_id) REFERENCES wc_conversations(conversation_id),
+        FOREIGN KEY(source_message_id) REFERENCES wc_conversation_messages(message_id)
+    );";
+
+const PHASE3_AGENT_TASK_ATTEMPTS_M1_DDL: &str = "
+    CREATE TABLE wc_agent_task_attempts_m1 (
+        attempt_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1),
+        assignee_agent_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('active', 'expired', 'succeeded', 'failed', 'cancelled')),
+        lease_expires_at_unix_ms INTEGER NOT NULL,
+        attempt_fence TEXT NOT NULL UNIQUE,
+        attempt_controller_generation INTEGER NOT NULL CHECK(attempt_controller_generation >= 1),
+        created_at_unix_ms INTEGER NOT NULL,
+        started_at_unix_ms INTEGER NOT NULL,
+        terminal_at_unix_ms INTEGER,
+        terminal_result TEXT,
+        terminal_reason TEXT,
+        CHECK(
+            (state = 'active' AND terminal_at_unix_ms IS NULL)
+            OR (state != 'active' AND terminal_at_unix_ms IS NOT NULL)
+        ),
+        UNIQUE(task_id, attempt_number),
+        FOREIGN KEY(task_id) REFERENCES wc_agent_tasks(task_id),
+        FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id)
+    );";
+
+const PHASE3_AGENT_WAIT_MATCHES_M1_DDL: &str = "
+    CREATE TABLE wc_agent_wait_matches_m1 (
+        wait_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL CHECK(sequence >= 1 AND sequence <= 8),
+        kind TEXT NOT NULL CHECK(kind = 'agent_task_terminal'),
+        task_id TEXT NOT NULL,
+        task_attempt_id TEXT,
+        terminal_task_state TEXT NOT NULL CHECK(terminal_task_state IN ('succeeded', 'failed', 'cancelled')),
+        occurred_at_unix_ms INTEGER NOT NULL,
+        PRIMARY KEY(wait_id, sequence),
+        UNIQUE(wait_id, kind, task_id),
+        FOREIGN KEY(wait_id) REFERENCES wc_agent_waits(wait_id),
+        FOREIGN KEY(task_id) REFERENCES wc_agent_tasks(task_id),
+        FOREIGN KEY(task_attempt_id) REFERENCES wc_agent_task_attempts(attempt_id)
+    );";
+
+const PHASE3_AGENT_ATTENTION_EVENTS_M1_DDL: &str = "
+    CREATE TABLE wc_agent_attention_events_m1 (
+        event_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('agent_task_terminal', 'goal_workflow_stalled')),
+        owner_principal_kind TEXT NOT NULL,
+        owner_principal_digest TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL,
+        task_id TEXT,
+        task_attempt_id TEXT,
+        terminal_task_state TEXT,
+        workflow_session_id TEXT,
+        observed_window_key TEXT,
+        observation_principal_kind TEXT,
+        observation_principal_id TEXT,
+        last_meaningful_activity_at_ms INTEGER,
+        last_seen_at_ms INTEGER,
+        goal_revision INTEGER,
+        created_at_unix_ms INTEGER NOT NULL,
+        FOREIGN KEY(target_agent_id) REFERENCES wc_agent_identities(agent_id),
+        FOREIGN KEY(goal_id) REFERENCES wc_goals(goal_id),
+        FOREIGN KEY(task_id) REFERENCES wc_agent_tasks(task_id),
+        FOREIGN KEY(task_attempt_id) REFERENCES wc_agent_task_attempts(attempt_id),
+        CHECK (
+            (kind = 'agent_task_terminal'
+             AND task_id IS NOT NULL
+             AND terminal_task_state IS NOT NULL AND terminal_task_state IN ('succeeded', 'failed', 'cancelled')
+             AND workflow_session_id IS NULL AND observed_window_key IS NULL
+             AND observation_principal_kind IS NULL AND observation_principal_id IS NULL
+             AND last_meaningful_activity_at_ms IS NULL AND last_seen_at_ms IS NULL AND goal_revision IS NULL)
+            OR
+            (kind = 'goal_workflow_stalled'
+             AND task_id IS NULL AND task_attempt_id IS NULL AND terminal_task_state IS NULL
+             AND workflow_session_id IS NOT NULL AND observed_window_key IS NOT NULL
+             AND observation_principal_kind IS NOT NULL AND observation_principal_id IS NOT NULL
+             AND last_meaningful_activity_at_ms IS NOT NULL AND last_seen_at_ms IS NOT NULL
+             AND goal_revision IS NOT NULL AND goal_revision >= 1
+             AND last_meaningful_activity_at_ms < last_seen_at_ms
+             AND last_seen_at_ms <= created_at_unix_ms)
+        ),
+        UNIQUE(kind, goal_id, task_attempt_id),
+        UNIQUE(kind, goal_id, last_meaningful_activity_at_ms)
+    );";
+
+const PHASE3_TASKS_M1_COLUMNS: &[&str] = &[
+    "task_id",
+    "owner_principal_kind",
+    "owner_principal_digest",
+    "assignee_agent_id",
+    "title",
+    "instruction",
+    "source_conversation_id",
+    "source_message_id",
+    "referenced_project_id",
+    "state",
+    "latest_attempt_id",
+    "terminal_attempt_id",
+    "created_at_unix_ms",
+    "updated_at_unix_ms",
+    "terminal_at_unix_ms",
+    "cancel_requested_at_unix_ms",
+];
+
+const PHASE3_ATTEMPTS_M1_COLUMNS: &[&str] = &[
+    "attempt_id",
+    "task_id",
+    "attempt_number",
+    "assignee_agent_id",
+    "state",
+    "lease_expires_at_unix_ms",
+    "attempt_fence",
+    "attempt_controller_generation",
+    "created_at_unix_ms",
+    "started_at_unix_ms",
+    "terminal_at_unix_ms",
+    "terminal_result",
+    "terminal_reason",
+];
+
+const PHASE3_WAIT_MATCHES_M1_COLUMNS: &[&str] = &[
+    "wait_id",
+    "sequence",
+    "kind",
+    "task_id",
+    "task_attempt_id",
+    "terminal_task_state",
+    "occurred_at_unix_ms",
+];
+
+const PHASE3_ATTENTION_EVENTS_M1_COLUMNS: &[&str] = &[
+    "event_id",
+    "kind",
+    "owner_principal_kind",
+    "owner_principal_digest",
+    "target_agent_id",
+    "goal_id",
+    "task_id",
+    "task_attempt_id",
+    "terminal_task_state",
+    "workflow_session_id",
+    "observed_window_key",
+    "observation_principal_kind",
+    "observation_principal_id",
+    "last_meaningful_activity_at_ms",
+    "last_seen_at_ms",
+    "goal_revision",
+    "created_at_unix_ms",
+];
+
+const PHASE3_TASKS_INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS idx_wc_agent_tasks_owner_updated
+        ON wc_agent_tasks(owner_principal_digest, updated_at_unix_ms DESC, task_id);
+    CREATE INDEX IF NOT EXISTS idx_wc_agent_tasks_assignee
+        ON wc_agent_tasks(owner_principal_digest, assignee_agent_id, updated_at_unix_ms DESC);";
+
+const PHASE3_ATTEMPTS_INDEXES: &str = "
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_one_active
+        ON wc_agent_task_attempts(task_id) WHERE state = 'active';
+    CREATE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_task_number
+        ON wc_agent_task_attempts(task_id, attempt_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_wc_agent_task_attempts_assignee
+        ON wc_agent_task_attempts(assignee_agent_id, state, lease_expires_at_unix_ms);";
+
+const PHASE3_WAIT_MATCHES_INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS idx_wc_agent_wait_matches_wait
+        ON wc_agent_wait_matches(wait_id, sequence);";
+
+const PHASE3_ATTENTION_EVENTS_INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS idx_wc_agent_attention_events_owner_created
+        ON wc_agent_attention_events(owner_principal_digest, created_at_unix_ms, event_id);
+    CREATE INDEX IF NOT EXISTS idx_wc_agent_attention_events_target_created
+        ON wc_agent_attention_events(target_agent_id, created_at_unix_ms, event_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_agent_attention_events_terminal_goal_task_null_attempt
+        ON wc_agent_attention_events(goal_id, task_id)
+        WHERE kind = 'agent_task_terminal' AND task_attempt_id IS NULL;";
+
+struct Phase3MigrationTable {
+    name: &'static str,
+    temp: &'static str,
+    ddl: &'static str,
+    columns: &'static [&'static str],
+    indexes: &'static str,
+    requires_rebuild: fn(&str) -> bool,
+}
+
+fn normalized_sql(sql: &str) -> String {
+    sql.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn tasks_requires_phase3_rebuild(sql: &str) -> bool {
+    let sql = normalized_sql(sql);
+    !sql.contains("'cancelled'") || !sql.contains("cancel_requested_at_unix_ms")
+}
+
+fn attempts_requires_phase3_rebuild(sql: &str) -> bool {
+    !normalized_sql(sql).contains("'cancelled'")
+}
+
+fn wait_matches_requires_phase3_rebuild(sql: &str) -> bool {
+    let sql = normalized_sql(sql);
+    !sql.contains("'cancelled'") || sql.contains("task_attempt_id text not null")
+}
+
+fn attention_events_requires_phase3_rebuild(sql: &str) -> bool {
+    let sql = normalized_sql(sql);
+    !sql.contains("'cancelled'") || sql.contains("task_attempt_id is not null")
+}
+
+fn phase3_tables() -> [Phase3MigrationTable; 4] {
+    [
+        Phase3MigrationTable {
+            name: "wc_agent_tasks",
+            temp: "wc_agent_tasks_m1",
+            ddl: PHASE3_AGENT_TASKS_M1_DDL,
+            columns: PHASE3_TASKS_M1_COLUMNS,
+            indexes: PHASE3_TASKS_INDEXES,
+            requires_rebuild: tasks_requires_phase3_rebuild,
+        },
+        Phase3MigrationTable {
+            name: "wc_agent_task_attempts",
+            temp: "wc_agent_task_attempts_m1",
+            ddl: PHASE3_AGENT_TASK_ATTEMPTS_M1_DDL,
+            columns: PHASE3_ATTEMPTS_M1_COLUMNS,
+            indexes: PHASE3_ATTEMPTS_INDEXES,
+            requires_rebuild: attempts_requires_phase3_rebuild,
+        },
+        Phase3MigrationTable {
+            name: "wc_agent_wait_matches",
+            temp: "wc_agent_wait_matches_m1",
+            ddl: PHASE3_AGENT_WAIT_MATCHES_M1_DDL,
+            columns: PHASE3_WAIT_MATCHES_M1_COLUMNS,
+            indexes: PHASE3_WAIT_MATCHES_INDEXES,
+            requires_rebuild: wait_matches_requires_phase3_rebuild,
+        },
+        Phase3MigrationTable {
+            name: "wc_agent_attention_events",
+            temp: "wc_agent_attention_events_m1",
+            ddl: PHASE3_AGENT_ATTENTION_EVENTS_M1_DDL,
+            columns: PHASE3_ATTENTION_EVENTS_M1_COLUMNS,
+            indexes: PHASE3_ATTENTION_EVENTS_INDEXES,
+            requires_rebuild: attention_events_requires_phase3_rebuild,
+        },
+    ]
+}
 
 impl Database {
     pub fn open(db_path: &PathBuf) -> anyhow::Result<Self> {
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         // Reject unsupported persisted domains before WAL or schema writes.
         Self::validate_agent_wake_schema(&conn)?;
         validate_supported_domain_schemas(&conn)?;
+        Self::migrate_phase3_agent_task_cancellation(&mut conn)?;
         // Single-operator deployment: prefer durability + predictable locking
         // over multi-writer shared-cache gymnastics. WAL lets readers (CLI
         // inspect, sqlite3) coexist with the server without default BUSY.
@@ -18,6 +295,7 @@ impl Database {
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
+            PRAGMA recursive_triggers = ON;
             ",
         )?;
         let state_path = std::fs::canonicalize(db_path).context("resolve database state path")?;
@@ -39,6 +317,158 @@ impl Database {
         Ok(db)
     }
 
+    fn migrate_phase3_agent_task_cancellation(conn: &mut Connection) -> anyhow::Result<()> {
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        let tables = phase3_tables();
+        let mut existing: Vec<(&Phase3MigrationTable, String)> = Vec::new();
+        for table in &tables {
+            let sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table.name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(sql) = sql {
+                existing.push((table, sql));
+            }
+        }
+        let needs_rebuild = existing
+            .iter()
+            .any(|(table, sql)| (table.requires_rebuild)(sql));
+        let migrations_table: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wc_schema_migrations'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let phase3_version = if migrations_table.is_some() {
+            conn.query_row(
+                "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let version_ok = phase3_version.unwrap_or(0) >= 1;
+        if !needs_rebuild {
+            if version_ok {
+                return Ok(());
+            }
+            let record_result = (|| -> anyhow::Result<()> {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS wc_schema_migrations (
+                        domain TEXT PRIMARY KEY,
+                        version INTEGER NOT NULL,
+                        applied_at_unix_ms INTEGER NOT NULL
+                    );",
+                )?;
+                conn.execute(
+                    "INSERT INTO wc_schema_migrations(domain, version, applied_at_unix_ms)
+                     VALUES ('phase3', 1, ?1)
+                     ON CONFLICT(domain) DO UPDATE SET
+                         version = excluded.version,
+                         applied_at_unix_ms = excluded.applied_at_unix_ms",
+                    params![chrono::Utc::now().timestamp_millis()],
+                )?;
+                conn.execute_batch("COMMIT;")?;
+                Ok(())
+            })();
+            if record_result.is_err() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            record_result?;
+            return Ok(());
+        }
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let migration_result = (|| -> anyhow::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS wc_schema_migrations (
+                    domain TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    applied_at_unix_ms INTEGER NOT NULL
+                );",
+            )?;
+            for (table, _) in &existing {
+                let mut source_columns = std::collections::BTreeSet::new();
+                {
+                    let mut statement =
+                        conn.prepare(&format!("PRAGMA table_info({})", table.name))?;
+                    let mut rows = statement.query([])?;
+                    while let Some(row) = rows.next()? {
+                        source_columns.insert(row.get::<_, String>(1)?);
+                    }
+                }
+                let common_columns: Vec<&str> = table
+                    .columns
+                    .iter()
+                    .copied()
+                    .filter(|column| source_columns.contains(*column))
+                    .collect();
+                if common_columns.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "phase3 migration found no compatible columns for table {}",
+                        table.name
+                    ));
+                }
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {};", table.temp))?;
+                conn.execute_batch(table.ddl)?;
+                let columns = common_columns.join(", ");
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {} ({}) SELECT {} FROM {}",
+                        table.temp, columns, columns, table.name
+                    ),
+                    [],
+                )?;
+            }
+            for (table, _) in existing.iter().rev() {
+                conn.execute_batch(&format!("DROP TABLE {};", table.name))?;
+            }
+            for (table, _) in &existing {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {} RENAME TO {};",
+                    table.temp, table.name
+                ))?;
+            }
+            for (table, _) in &existing {
+                conn.execute_batch(table.indexes)?;
+            }
+            conn.execute(
+                "INSERT INTO wc_schema_migrations(domain, version, applied_at_unix_ms)
+                 VALUES ('phase3', 1, ?1)
+                 ON CONFLICT(domain) DO UPDATE SET
+                     version = excluded.version,
+                     applied_at_unix_ms = excluded.applied_at_unix_ms",
+                params![chrono::Utc::now().timestamp_millis()],
+            )?;
+            {
+                let mut statement = conn.prepare("PRAGMA foreign_key_check;")?;
+                let mut rows = statement.query([])?;
+                if let Some(row) = rows.next()? {
+                    let table: String = row.get(0)?;
+                    return Err(anyhow::anyhow!(
+                        "phase3 migration foreign_key_check failed for table {table}"
+                    ));
+                }
+            }
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        })();
+        if migration_result.is_err() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        let restore_result = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        migration_result?;
+        restore_result?;
+        Ok(())
+    }
     /// Delete expired / used / revoked auth material that can never be used
     /// again. Safe to call repeatedly; returns the total number of deleted rows.
     pub fn purge_stale_auth_rows(&self, now: i64) -> anyhow::Result<usize> {
@@ -150,6 +580,13 @@ impl Database {
 
     fn init_tables(&self) -> anyhow::Result<()> {
         let mut conn = self.lock_connection(crate::StoreDomain::Schema);
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS wc_schema_migrations (
+                domain TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                applied_at_unix_ms INTEGER NOT NULL
+            );",
+        )?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS wc_external_observations (

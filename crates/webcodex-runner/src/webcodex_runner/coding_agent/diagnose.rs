@@ -53,7 +53,9 @@ impl EphemeralAcpProbe {
         config: &AcpAgentConfig,
         environment: &[(String, std::ffi::OsString)],
         project_root: &str,
+        effective_policy: &RunnerPolicy,
     ) -> Result<Self, AcpFailure> {
+        let _policy_guard = ActivePolicyGuard::new(effective_policy.clone());
         let mut command = Command::new(&config.executable);
         command.args(&config.args).env_clear();
         webcodex_process::mark_command_environment_isolated(&mut command);
@@ -300,6 +302,8 @@ impl CodingAgentManager {
         &self,
         request: &CodingAgentDiagnoseRequest,
         provider: &ProviderEntry,
+        effective_policy: &RunnerPolicy,
+        resolved_lease: Option<&ResolvedLeaseSecret>,
     ) -> CodingAgentLiveAcpDiagnostic {
         // One live probe at a time per Runner keeps the ephemeral process
         // population bounded even under concurrent diagnostic requests.
@@ -324,7 +328,7 @@ impl CodingAgentManager {
             }
         };
         let deadline = Instant::now() + self.live_probe_budget();
-        let environment = match resolve_environment(&provider.config) {
+        let environment = match resolve_environment(&provider.config, resolved_lease) {
             Ok(environment) => environment,
             Err(_) => {
                 return probe_stop(
@@ -339,6 +343,7 @@ impl CodingAgentManager {
             &provider.config,
             &environment,
             &request.project_root,
+            effective_policy,
         ) {
             Ok(probe) => probe,
             Err(failure) => {

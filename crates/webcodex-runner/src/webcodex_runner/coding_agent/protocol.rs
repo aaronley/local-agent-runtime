@@ -136,6 +136,10 @@ impl OutboundWriteOutcome {
 #[derive(Debug)]
 pub(super) enum ReaderEvent {
     Message(Value),
+    RawMessage {
+        value: Value,
+        raw: Box<serde_json::value::RawValue>,
+    },
     Eof,
     Malformed,
     TooLarge,
@@ -171,7 +175,9 @@ impl AcpFailure {
             ReaderEvent::Malformed => Self::Malformed,
             ReaderEvent::TooLarge => Self::TooLarge,
             ReaderEvent::Io(kind) => Self::ReadIo(kind),
-            ReaderEvent::Message(_) => unreachable!("messages are handled before transport faults"),
+            ReaderEvent::Message(_) | ReaderEvent::RawMessage { .. } => {
+                unreachable!("messages are handled before transport faults")
+            }
         }
     }
 
@@ -302,7 +308,8 @@ pub(super) fn wait_response(
             return Err(AcpFailure::TimedOut);
         }
         match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
-            Ok(ReaderEvent::Message(message)) => {
+            Ok(ReaderEvent::Message(message))
+            | Ok(ReaderEvent::RawMessage { value: message, .. }) => {
                 if message.get("id").and_then(Value::as_u64) != Some(id) {
                     continue;
                 }
@@ -346,7 +353,88 @@ fn frame_message(value: &Value) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(serde::Deserialize)]
+struct RawCostAmountEnvelope<'a> {
+    #[serde(borrow, default)]
+    params: Option<RawCostAmountParams<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCostAmountParams<'a> {
+    #[serde(borrow, default)]
+    update: Option<RawCostAmountUpdate<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCostAmountUpdate<'a> {
+    #[serde(borrow, default)]
+    cost: Option<RawCostAmountCost<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCostAmountCost<'a> {
+    #[serde(borrow, default)]
+    amount: Option<&'a serde_json::value::RawValue>,
+}
+
+/// Extract the exact JSON number lexeme for ACP `/cost/amount` without ever
+/// routing it through `f64`. Only non-negative plain decimal literals are
+/// accepted; negative, exponent, quoted, non-finite, and malformed literals
+/// are rejected as absent telemetry rather than rounded.
+pub(super) fn exact_cost_amount_from_raw(raw_message: &str) -> Option<String> {
+    let envelope: RawCostAmountEnvelope<'_> = serde_json::from_str(raw_message).ok()?;
+    let raw = envelope.params?.update?.cost?.amount?;
+    let token = raw.get();
+    const MAX: usize = 64;
+    if token.is_empty() || token.len() > MAX {
+        return None;
+    }
+    let (integer, fraction) = match token.split_once('.') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (token, None),
+    };
+    if integer.is_empty()
+        || !integer.bytes().all(|byte| byte.is_ascii_digit())
+        || (integer.len() > 1 && integer.starts_with('0'))
+    {
+        return None;
+    }
+    if let Some(fraction) = fraction {
+        if fraction.is_empty()
+            || fraction.len() > MAX
+            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+    }
+    Some(token.to_string())
+}
+
+fn exact_cost_amount_from_value(update: &Value) -> Option<String> {
+    match update.pointer("/cost/amount") {
+        Some(Value::Number(number)) => {
+            number.as_u64().map(|value| value.to_string()).or_else(|| {
+                number
+                    .as_i64()
+                    .filter(|value| *value >= 0)
+                    .map(|value| value.to_string())
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn normalize_update(message: &Value) -> Option<CodingAgentEvent> {
+    normalize_update_inner(message, None)
+}
+
+pub(super) fn normalize_update_raw(message: &Value, raw_message: &str) -> Option<CodingAgentEvent> {
+    normalize_update_inner(message, Some(raw_message))
+}
+
+fn normalize_update_inner(message: &Value, raw_message: Option<&str>) -> Option<CodingAgentEvent> {
     let update = message.get("params")?.get("update")?;
     let kind = update.get("sessionUpdate")?.as_str()?;
     let text = update
@@ -384,10 +472,9 @@ pub(super) fn normalize_update(message: &Value) -> Option<CodingAgentEvent> {
             let usage = CodingAgentUsage {
                 used_tokens: update.get("used").and_then(Value::as_u64),
                 context_window_tokens: update.get("size").and_then(Value::as_u64),
-                cost_amount: update
-                    .pointer("/cost/amount")
-                    .and_then(Value::as_f64)
-                    .map(|amount| amount.to_string()),
+                cost_amount: raw_message
+                    .and_then(exact_cost_amount_from_raw)
+                    .or_else(|| exact_cost_amount_from_value(update)),
                 cost_currency: update
                     .pointer("/cost/currency")
                     .and_then(Value::as_str)
@@ -457,4 +544,69 @@ pub(super) fn bounded_text(value: &str) -> String {
     bounded.push_str(SUFFIX);
     debug_assert!(bounded.len() <= MAX);
     bounded
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    fn usage_message(amount: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"usage_update","used":53,"size":200,"cost":{{"amount":{amount},"currency":"USD"}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn usage_cost_preserves_exact_decimal_lexeme_without_f64() {
+        for (amount, expected) in [
+            ("0.000001", Some("0.000001")),
+            ("12.345678901234", Some("12.345678901234")),
+            ("0.045", Some("0.045")),
+            ("12", Some("12")),
+            ("0", Some("0")),
+        ] {
+            let raw = usage_message(amount);
+            assert_eq!(
+                exact_cost_amount_from_raw(&raw).as_deref(),
+                expected,
+                "{amount}"
+            );
+            let value = serde_json::from_str::<Value>(&raw).unwrap();
+            let event = normalize_update_raw(&value, &raw).unwrap();
+            assert_eq!(
+                event.usage.unwrap().cost_amount.as_deref(),
+                expected,
+                "{amount}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_cost_rejects_scientific_negative_nonfinite_and_malformed_literals() {
+        for amount in [
+            "1e-6",
+            "1E-6",
+            "-0.5",
+            "\"0.000001\"",
+            "true",
+            "null",
+            "[]",
+            "NaN",
+            "Infinity",
+        ] {
+            let raw = usage_message(amount);
+            assert_eq!(exact_cost_amount_from_raw(&raw), None, "{amount}");
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                let event = normalize_update_raw(&value, &raw).unwrap();
+                assert_eq!(event.usage.unwrap().cost_amount, None, "{amount}");
+            }
+        }
+        assert_eq!(exact_cost_amount_from_raw("not-json"), None);
+        // Missing nested paths and malformed non-numeric shapes stay absent.
+        assert_eq!(exact_cost_amount_from_raw(r#"{"params":{}}"#), None);
+        assert_eq!(
+            exact_cost_amount_from_raw(r#"{"params":{"update":{"cost":{"amount":01}}}}"#),
+            None
+        );
+    }
 }

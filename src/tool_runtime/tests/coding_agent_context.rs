@@ -205,6 +205,7 @@ async fn coding_agent_context_is_frozen_in_dispatched_intent_and_changed_retry_c
             provider_id: "review".into(),
             provider_instance_id: "review-instance".into(),
             name: "Review model".into(),
+            cumulative_token_usage_v1: false,
         }]),
     )
     .await;
@@ -302,6 +303,7 @@ async fn coding_agent_context_closed_selectors_survive_cache_capacity_without_di
             provider_id: "review".into(),
             provider_instance_id: "review-instance".into(),
             name: "Review model".into(),
+            cumulative_token_usage_v1: false,
         }]),
     )
     .await;

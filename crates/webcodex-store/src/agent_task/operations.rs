@@ -12,15 +12,17 @@ impl Database {
                 source_conversation_id TEXT,
                 source_message_id TEXT,
                 referenced_project_id TEXT,
-                state TEXT NOT NULL CHECK(state IN ('ready', 'active', 'succeeded', 'failed')),
+                state TEXT NOT NULL CHECK(state IN ('ready', 'active', 'succeeded', 'failed', 'cancelled')),
                 latest_attempt_id TEXT,
                 terminal_attempt_id TEXT,
                 created_at_unix_ms INTEGER NOT NULL,
                 updated_at_unix_ms INTEGER NOT NULL,
                 terminal_at_unix_ms INTEGER,
+                cancel_requested_at_unix_ms INTEGER,
                 CHECK(
                     (state IN ('ready', 'active') AND terminal_attempt_id IS NULL AND terminal_at_unix_ms IS NULL)
                     OR (state IN ('succeeded', 'failed') AND terminal_attempt_id IS NOT NULL AND terminal_at_unix_ms IS NOT NULL)
+                    OR (state = 'cancelled' AND terminal_at_unix_ms IS NOT NULL)
                 ),
                 FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id),
                 FOREIGN KEY(source_conversation_id) REFERENCES wc_conversations(conversation_id),
@@ -36,7 +38,7 @@ impl Database {
                 task_id TEXT NOT NULL,
                 attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1),
                 assignee_agent_id TEXT NOT NULL,
-                state TEXT NOT NULL CHECK(state IN ('active', 'expired', 'succeeded', 'failed')),
+                state TEXT NOT NULL CHECK(state IN ('active', 'expired', 'succeeded', 'failed', 'cancelled')),
                 lease_expires_at_unix_ms INTEGER NOT NULL,
                 attempt_fence TEXT NOT NULL UNIQUE,
                 attempt_controller_generation INTEGER NOT NULL CHECK(attempt_controller_generation >= 1),
@@ -497,7 +499,16 @@ impl Database {
         require_owned_agent(&transaction, principal, assignee_agent_id)?;
         materialize_expired_latest_attempt(&transaction, &mut task, now)?;
         if task.assignee_agent_id.as_deref() != Some(assignee_agent_id) {
-            if let Some(error) = blocking_execution_error(task.latest_coding_run.as_ref()) {
+            let latest_attempt_active = task
+                .latest_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.stored_state == AgentTaskAttemptState::Active);
+            let endpoint = if latest_attempt_active {
+                task.latest_endpoint_execution.as_ref()
+            } else {
+                None
+            };
+            if let Some(error) = blocking_execution_error(task.latest_coding_run.as_ref(), endpoint) {
                 return Err(error);
             }
         }
@@ -651,7 +662,16 @@ impl Database {
         }
         require_owned_agent(&transaction, principal, assignee_agent_id)?;
         materialize_expired_latest_attempt(&transaction, &mut task, now)?;
-        if let Some(error) = blocking_execution_error(task.latest_coding_run.as_ref()) {
+        let latest_attempt_active = task
+            .latest_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.stored_state == AgentTaskAttemptState::Active);
+        let endpoint = if latest_attempt_active {
+            task.latest_endpoint_execution.as_ref()
+        } else {
+            None
+        };
+        if let Some(error) = blocking_execution_error(task.latest_coding_run.as_ref(), endpoint) {
             return Err(error);
         }
         if task
@@ -1947,8 +1967,13 @@ impl Database {
         }
         let desired_task_state = match binding.last_observed_run_state.as_ref() {
             Some(CodingAgentRunState::Completed) => AgentTaskState::Succeeded,
-            Some(CodingAgentRunState::Failed | CodingAgentRunState::Cancelled) => {
-                AgentTaskState::Failed
+            Some(CodingAgentRunState::Failed) => AgentTaskState::Failed,
+            Some(CodingAgentRunState::Cancelled) => {
+                if task.cancel_requested_at_unix_ms.is_some() {
+                    AgentTaskState::Cancelled
+                } else {
+                    AgentTaskState::Failed
+                }
             }
             _ => {
                 return Err(CommunicationStoreError::new(
@@ -2000,6 +2025,7 @@ impl Database {
         let attempt_state = match desired_task_state {
             AgentTaskState::Succeeded => AgentTaskAttemptState::Succeeded,
             AgentTaskState::Failed => AgentTaskAttemptState::Failed,
+            AgentTaskState::Cancelled => AgentTaskAttemptState::Cancelled,
             AgentTaskState::Ready | AgentTaskState::Active => unreachable!(),
         };
         transaction
@@ -2047,8 +2073,8 @@ impl Database {
                 &transaction,
                 principal,
                 task_id,
-                attempt_id,
-                &attempt.assignee_agent_id,
+                Some(attempt_id),
+                Some(attempt.assignee_agent_id.as_str()),
                 desired_task_state,
                 now,
             )?;
@@ -2056,7 +2082,7 @@ impl Database {
             &transaction,
             principal,
             task_id,
-            attempt_id,
+            Some(attempt_id),
             desired_task_state,
             now,
         )?;
@@ -2081,6 +2107,399 @@ impl Database {
             attempt: attempt.record(now),
             binding,
             state_changed: true,
+            attention_event_count,
+            attention_target_agent_ids,
+            wait_target_agent_ids: wait_matches.schedule_agent_ids,
+        })
+    }
+
+    pub fn cancel_agent_task(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        idempotency_key: &str,
+        reason: Option<&str>,
+    ) -> Result<AgentTaskCancelMutation, CommunicationStoreError> {
+        self.cancel_agent_task_with_now(principal, task_id, idempotency_key, reason, None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cancel_agent_task_at(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        idempotency_key: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Result<AgentTaskCancelMutation, CommunicationStoreError> {
+        self.cancel_agent_task_with_now(principal, task_id, idempotency_key, reason, Some(now))
+    }
+
+    fn cancel_agent_task_with_now(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        idempotency_key: &str,
+        reason: Option<&str>,
+        now: Option<i64>,
+    ) -> Result<AgentTaskCancelMutation, CommunicationStoreError> {
+        validate_communication_principal(principal)?;
+        validate_id(task_id, AGENT_TASK_ID_PREFIX, "invalid_agent_task_id")?;
+        let idempotency_key = validate_idempotency_key(idempotency_key)?;
+        if let Some(reason) = reason {
+            if reason.len() > 1024 || reason.contains('\0') {
+                return Err(CommunicationStoreError::new(
+                    "invalid_agent_task_cancel_reason",
+                    "AgentTask cancellation reason must be at most 1024 bytes and contain no NUL",
+                ));
+            }
+        }
+        let request_hash = task_request_hash(&serde_json::json!({
+            "task_id": task_id,
+            "reason": reason,
+        }));
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let now = now.unwrap_or_else(now_unix_ms);
+        let mut task = load_owned_task(&transaction, principal, task_id, now)?;
+        if let Some(resource_id) = lookup_idempotent_resource(
+            &transaction,
+            principal,
+            OP_CANCEL_AGENT_TASK,
+            &idempotency_key,
+            &request_hash,
+        )? {
+            if resource_id != task_id {
+                return Err(CommunicationStoreError::new(
+                    "agent_task_idempotency_invariant",
+                    "Cancellation replay points to a different AgentTask",
+                ));
+            }
+            let cancel_requested_at = task
+                .cancel_requested_at_unix_ms
+                .or_else(|| (task.stored_state == AgentTaskState::Cancelled).then_some(task.terminal_at_unix_ms).flatten());
+            return Ok(AgentTaskCancelMutation {
+                task: task.detail(now),
+                replayed: true,
+                state_changed: false,
+                cancel_requested: task.cancel_requested_at_unix_ms.is_some()
+                    || task.stored_state == AgentTaskState::Cancelled,
+                cancel_requested_at_unix_ms: cancel_requested_at,
+                attention_event_count: 0,
+                attention_target_agent_ids: Vec::new(),
+                wait_target_agent_ids: Vec::new(),
+            });
+        }
+        if matches!(task.stored_state, AgentTaskState::Succeeded | AgentTaskState::Failed) {
+            return Err(CommunicationStoreError::new(
+                "agent_task_terminal",
+                "AgentTask is already terminal and cannot be cancelled",
+            ));
+        }
+        if task.stored_state == AgentTaskState::Cancelled {
+            record_idempotent_resource(
+                &transaction,
+                principal,
+                OP_CANCEL_AGENT_TASK,
+                &idempotency_key,
+                &request_hash,
+                task_id,
+                now,
+            )?;
+            transaction.commit().map_err(store_error)?;
+            return Ok(AgentTaskCancelMutation {
+                task: task.detail(now),
+                replayed: false,
+                state_changed: false,
+                cancel_requested: true,
+                cancel_requested_at_unix_ms: task.cancel_requested_at_unix_ms.or(task.terminal_at_unix_ms),
+                attention_event_count: 0,
+                attention_target_agent_ids: Vec::new(),
+                wait_target_agent_ids: Vec::new(),
+            });
+        }
+        materialize_expired_latest_attempt(&transaction, &mut task, now)?;
+        if task.stored_state == AgentTaskState::Active {
+            let already_requested = task.cancel_requested_at_unix_ms.is_some();
+            let updated = transaction
+                .execute(
+                    "UPDATE wc_agent_tasks
+                     SET cancel_requested_at_unix_ms = COALESCE(cancel_requested_at_unix_ms, ?2),
+                         updated_at_unix_ms = MAX(updated_at_unix_ms, ?2)
+                     WHERE task_id = ?1",
+                    params![task_id, now],
+                )
+                .map_err(store_error)?;
+            if updated != 1 {
+                return Err(CommunicationStoreError::new(
+                    "agent_task_storage_invariant",
+                    "AgentTask cancellation update affected an unexpected number of rows",
+                ));
+            }
+            if let Some(attempt) = task.latest_attempt.as_ref() {
+                retire_pre_dispatch_endpoint_execution_for_attempt(
+                    &transaction,
+                    &attempt.attempt_id,
+                    now,
+                )?;
+            }
+            record_idempotent_resource(
+                &transaction,
+                principal,
+                OP_CANCEL_AGENT_TASK,
+                &idempotency_key,
+                &request_hash,
+                task_id,
+                now,
+            )?;
+            let task = load_owned_task(&transaction, principal, task_id, now)?;
+            transaction.commit().map_err(store_error)?;
+            return Ok(AgentTaskCancelMutation {
+                task: task.detail(now),
+                replayed: false,
+                state_changed: !already_requested,
+                cancel_requested: true,
+                cancel_requested_at_unix_ms: task.cancel_requested_at_unix_ms,
+                attention_event_count: 0,
+                attention_target_agent_ids: Vec::new(),
+                wait_target_agent_ids: Vec::new(),
+            });
+        }
+        if let Some(attempt) = task.latest_attempt.as_ref() {
+            retire_pre_dispatch_endpoint_execution_for_attempt(&transaction, &attempt.attempt_id, now)?;
+        }
+        let updated = transaction
+            .execute(
+                "UPDATE wc_agent_tasks
+                 SET state = 'cancelled',
+                     terminal_attempt_id = NULL,
+                     terminal_at_unix_ms = ?2,
+                     cancel_requested_at_unix_ms = COALESCE(cancel_requested_at_unix_ms, ?2),
+                     updated_at_unix_ms = MAX(updated_at_unix_ms, ?2)
+                 WHERE task_id = ?1 AND state = 'ready'",
+                params![task_id, now],
+            )
+            .map_err(store_error)?;
+        if updated != 1 {
+            return Err(CommunicationStoreError::new(
+                "agent_task_storage_invariant",
+                "Ready AgentTask cancellation affected an unexpected number of rows",
+            ));
+        }
+        let fallback_assignee = task
+            .latest_attempt
+            .as_ref()
+            .map(|attempt| attempt.assignee_agent_id.as_str());
+        let (attention_event_count, attention_target_agent_ids) =
+            create_agent_task_terminal_attention_in_transaction(
+                &transaction,
+                principal,
+                task_id,
+                None,
+                fallback_assignee,
+                AgentTaskState::Cancelled,
+                now,
+            )?;
+        let wait_matches = record_agent_task_terminal_wait_matches_in_transaction(
+            &transaction,
+            principal,
+            task_id,
+            None,
+            AgentTaskState::Cancelled,
+            now,
+        )?;
+        record_idempotent_resource(
+            &transaction,
+            principal,
+            OP_CANCEL_AGENT_TASK,
+            &idempotency_key,
+            &request_hash,
+            task_id,
+            now,
+        )?;
+        let task = load_owned_task(&transaction, principal, task_id, now)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(AgentTaskCancelMutation {
+            task: task.detail(now),
+            replayed: false,
+            state_changed: true,
+            cancel_requested: true,
+            cancel_requested_at_unix_ms: task.cancel_requested_at_unix_ms.or(Some(now)),
+            attention_event_count,
+            attention_target_agent_ids,
+            wait_target_agent_ids: wait_matches.schedule_agent_ids,
+        })
+    }
+
+    pub fn latest_agent_task_coding_run_binding(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+    ) -> Result<Option<AgentTaskCodingRunBindingRecord>, CommunicationStoreError> {
+        validate_communication_principal(principal)?;
+        validate_id(task_id, AGENT_TASK_ID_PREFIX, "invalid_agent_task_id")?;
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(store_error)?;
+        let task = load_owned_task(&transaction, principal, task_id, now_unix_ms())?;
+        Ok(task.latest_coding_run)
+    }
+
+    pub fn finalize_cancelled_agent_task_attempt(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        attempt_id: &str,
+    ) -> Result<AgentTaskCancelMutation, CommunicationStoreError> {
+        validate_communication_principal(principal)?;
+        validate_id(task_id, AGENT_TASK_ID_PREFIX, "invalid_agent_task_id")?;
+        validate_id(
+            attempt_id,
+            AGENT_TASK_ATTEMPT_ID_PREFIX,
+            "invalid_agent_task_attempt_id",
+        )?;
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let now = now_unix_ms();
+        let task = load_owned_task(&transaction, principal, task_id, now)?;
+        if matches!(task.stored_state, AgentTaskState::Succeeded | AgentTaskState::Failed) {
+            return Err(CommunicationStoreError::new(
+                "agent_task_terminal",
+                "AgentTask is already terminal and cannot be cancelled",
+            ));
+        }
+        if task.stored_state == AgentTaskState::Cancelled
+            && task.latest_attempt.as_ref().is_some_and(|attempt| attempt.attempt_id == attempt_id)
+        {
+            transaction.commit().map_err(store_error)?;
+            return Ok(AgentTaskCancelMutation {
+                task: task.detail(now),
+                replayed: false,
+                state_changed: false,
+                cancel_requested: true,
+                cancel_requested_at_unix_ms: task.cancel_requested_at_unix_ms.or(task.terminal_at_unix_ms),
+                attention_event_count: 0,
+                attention_target_agent_ids: Vec::new(),
+                wait_target_agent_ids: Vec::new(),
+            });
+        }
+        if task.latest_attempt.as_ref().map(|attempt| attempt.attempt_id.as_str()) != Some(attempt_id) {
+            return Err(CommunicationStoreError::new(
+                "agent_task_attempt_stale",
+                "AgentTask cancellation confirmation does not match the latest attempt",
+            ));
+        }
+        let attempt = load_attempt_for_task(&transaction, task_id, attempt_id, now)?.ok_or_else(|| {
+            CommunicationStoreError::new(
+                "agent_task_attempt_not_found",
+                "AgentTask attempt for cancellation confirmation was not found",
+            )
+        })?;
+        if attempt.stored_state == AgentTaskAttemptState::Cancelled
+            && task.stored_state == AgentTaskState::Cancelled
+        {
+            transaction.commit().map_err(store_error)?;
+            return Ok(AgentTaskCancelMutation {
+                task: task.detail(now),
+                replayed: false,
+                state_changed: false,
+                cancel_requested: true,
+                cancel_requested_at_unix_ms: task.cancel_requested_at_unix_ms.or(task.terminal_at_unix_ms),
+                attention_event_count: 0,
+                attention_target_agent_ids: Vec::new(),
+                wait_target_agent_ids: Vec::new(),
+            });
+        }
+        if task.stored_state != AgentTaskState::Active {
+            return Err(CommunicationStoreError::new(
+                "agent_task_terminal",
+                "AgentTask is not active and cannot be finalized as cancelled",
+            ));
+        }
+        if task.cancel_requested_at_unix_ms.is_none() {
+            return Err(CommunicationStoreError::new(
+                "agent_task_storage_invariant",
+                "AgentTask cancellation confirmation requires a recorded cancel request",
+            ));
+        }
+        let updated_attempt = transaction
+            .execute(
+                "UPDATE wc_agent_task_attempts
+                 SET state = 'cancelled', terminal_at_unix_ms = ?3,
+                     terminal_result = 'cancelled', terminal_reason = 'cancelled_by_operator'
+                 WHERE attempt_id = ?1 AND task_id = ?2 AND state IN ('active', 'expired')",
+                params![attempt_id, task_id, now],
+            )
+            .map_err(store_error)?;
+        if updated_attempt != 1 {
+            return Err(CommunicationStoreError::new(
+                "agent_task_attempt_stale",
+                "AgentTask attempt changed before cancellation confirmation",
+            ));
+        }
+        let updated_task = transaction
+            .execute(
+                "UPDATE wc_agent_tasks
+                 SET state = 'cancelled', terminal_attempt_id = ?2, terminal_at_unix_ms = ?3,
+                     cancel_requested_at_unix_ms = COALESCE(cancel_requested_at_unix_ms, ?3),
+                     updated_at_unix_ms = MAX(updated_at_unix_ms, ?3)
+                 WHERE task_id = ?1 AND state = 'active'",
+                params![task_id, attempt_id, now],
+            )
+            .map_err(store_error)?;
+        if updated_task != 1 {
+            return Err(CommunicationStoreError::new(
+                "agent_task_terminal",
+                "AgentTask changed state before cancellation confirmation",
+            ));
+        }
+        let updated_run = transaction
+            .execute(
+                "UPDATE wc_agent_task_coding_runs
+                 SET dispatch_state = 'terminal', terminal_at_unix_ms = COALESCE(terminal_at_unix_ms, ?3),
+                     updated_at_unix_ms = MAX(updated_at_unix_ms, ?3)
+                 WHERE task_id = ?1 AND attempt_id = ?2 AND dispatch_state <> 'terminal'",
+                params![task_id, attempt_id, now],
+            )
+            .map_err(store_error)?;
+        if updated_run > 1 || (updated_run != 1 && task.latest_coding_run.is_some()) {
+            return Err(CommunicationStoreError::new(
+                "agent_task_storage_invariant",
+                "AgentTask coding run cancellation update affected an unexpected number of rows",
+            ));
+        }
+        retire_pre_dispatch_endpoint_execution_for_attempt(&transaction, attempt_id, now)?;
+        let (attention_event_count, attention_target_agent_ids) =
+            create_agent_task_terminal_attention_in_transaction(
+                &transaction,
+                principal,
+                task_id,
+                Some(attempt_id),
+                Some(attempt.assignee_agent_id.as_str()),
+                AgentTaskState::Cancelled,
+                now,
+            )?;
+        let wait_matches = record_agent_task_terminal_wait_matches_in_transaction(
+            &transaction,
+            principal,
+            task_id,
+            Some(attempt_id),
+            AgentTaskState::Cancelled,
+            now,
+        )?;
+        let task = load_owned_task(&transaction, principal, task_id, now)?;
+        transaction.commit().map_err(store_error)?;
+        Ok(AgentTaskCancelMutation {
+            task: task.detail(now),
+            replayed: false,
+            state_changed: true,
+            cancel_requested: true,
+            cancel_requested_at_unix_ms: task.cancel_requested_at_unix_ms.or(Some(now)),
             attention_event_count,
             attention_target_agent_ids,
             wait_target_agent_ids: wait_matches.schedule_agent_ids,

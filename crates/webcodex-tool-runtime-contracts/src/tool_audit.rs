@@ -1125,6 +1125,18 @@ impl ToolCallAuditProjection for ToolCall {
                     "completion_key": completion_key,
                 }),
             ),
+            Self::CancelAgentTask {
+                task_id,
+                idempotency_key,
+                reason,
+            } => typed_agent_task_request_audit(
+                AgentTaskRequestAudit::CancelTask,
+                &serde_json::json!({
+                    "task_id": task_id,
+                    "idempotency_key": idempotency_key,
+                    "reason": reason,
+                }),
+            ),
             Self::CreateAgentIdentity(input) => typed_communication_request_audit(
                 CommunicationRequestAudit::CreateIdentity,
                 &serde_json::json!({

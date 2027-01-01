@@ -262,6 +262,15 @@ impl ToolRuntime {
             if has_active_lease {
                 required.push("secret_leases_v1");
             }
+            if matches!(
+                tool_name,
+                "start_coding_agent" | "start_agent_task_coding_run"
+            ) && (gate_config.profile_name() == "guarded"
+                || policy.is_some()
+                || has_active_lease)
+            {
+                required.push("coding_agent_security_context_v1");
+            }
             required.sort_unstable();
             required.dedup();
             if !required.is_empty() {

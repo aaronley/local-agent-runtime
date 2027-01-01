@@ -4,7 +4,8 @@ use super::lsp::{handle_lsp_operation, LspSupervisor};
 use super::transport::ResultSubmission;
 use super::validation::handle_validation_request;
 use super::{
-    handle_browser_operation, handle_computer_operation, handle_prepare_managed_worktree_operation,
+    handle_browser_operation, handle_computer_operation,
+    handle_managed_worktree_lifecycle_operation, handle_prepare_managed_worktree_operation,
     handle_probe_project_identity, handle_project_lifecycle_operation, handle_project_operation,
     handle_resolve_or_register_project_operation, handle_runner_instruction_request,
     handle_runner_skill_request, run_ssh_shell_with_execution_state, CommandResult,
@@ -410,6 +411,7 @@ pub(crate) fn dispatch_request_with_outcome(
             request.job_id.as_deref(),
             request.job_context.as_ref(),
         );
+    let mut resolved_lease: Option<super::secret_leases::ResolvedLeaseSecret> = None;
     if let Some(ctx) = security_context.as_ref() {
         if let Err(error) = super::config::validate_sandbox_and_egress(policy) {
             let rejected = sink.submit_result_with_metadata(
@@ -443,17 +445,20 @@ pub(crate) fn dispatch_request_with_outcome(
                     }
                 }
             };
-            if let Err(code) = lease_check {
-                let rejected = sink.submit_result_with_metadata(
-                    request_id,
-                    invalid_command(format!("secret_lease_rejected: {code}")),
-                    config,
-                    runtime,
-                );
-                return rejected.map(|_| RunnerDispatchOutcome {
-                    handled: true,
-                    project_cache_invalidation_required: false,
-                });
+            match lease_check {
+                Ok(resolved) => resolved_lease = Some(resolved),
+                Err(code) => {
+                    let rejected = sink.submit_result_with_metadata(
+                        request_id,
+                        invalid_command(format!("secret_lease_rejected: {code}")),
+                        config,
+                        runtime,
+                    );
+                    return rejected.map(|_| RunnerDispatchOutcome {
+                        handled: true,
+                        project_cache_invalidation_required: false,
+                    });
+                }
             }
         }
     }
@@ -465,7 +470,12 @@ pub(crate) fn dispatch_request_with_outcome(
     let dispatch_result = match invocation.operation {
         RunnerOperation::CodingAgent(operation) => {
             let response = match runtime.coding_agents() {
-                Some(manager) => manager.handle(operation, project_registry_dir),
+                Some(manager) => manager.handle_with_security(
+                    operation,
+                    project_registry_dir,
+                    policy,
+                    resolved_lease.as_ref(),
+                ),
                 None => webcodex_core::coding_agent::CodingAgentResponse::error(
                     webcodex_core::coding_agent::CodingAgentDispatchState::NotStarted,
                     "coding_agent_unavailable",
@@ -796,6 +806,16 @@ pub(crate) fn dispatch_request_with_outcome(
                 | RunnerProjectOperationKind::LifecycleUnregister
                 | RunnerProjectOperationKind::UpdateAllowPatch => {
                     handle_project_lifecycle_operation(policy, project_registry_dir, &operation)
+                }
+                RunnerProjectOperationKind::RemoveManagedWorktree
+                | RunnerProjectOperationKind::PruneManagedWorktrees
+                | RunnerProjectOperationKind::IntegrateManagedWorktree => {
+                    handle_managed_worktree_lifecycle_operation(
+                        policy,
+                        project_registry_dir,
+                        &client_id,
+                        &operation,
+                    )
                 }
             };
             if result.exit_code == Some(0) && kind.disables_execution() {

@@ -570,6 +570,9 @@ impl CdpBackend {
                 readonly_roots: Vec::new(),
                 allow_network: true,
                 journal_dir: None,
+                protect_git_metadata: false,
+                source_git_dir: None,
+                git_protection_error: None,
             }),
         };
         let mut child =

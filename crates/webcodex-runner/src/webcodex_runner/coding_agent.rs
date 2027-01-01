@@ -1,8 +1,9 @@
 //! Runner Coding Agent admission and retained in-memory Run observations.
 //! Protocol, setup, process I/O, and durable transitions have private owners.
 
-use super::config::{AcpAgentConfig, AcpConfig};
+use super::config::{AcpAgentConfig, AcpConfig, ActivePolicyGuard, RunnerPolicy};
 use super::projects::load_runner_project_summaries_from_dir;
+use super::secret_leases::ResolvedLeaseSecret;
 use super::shell::canonicalize_existing;
 use super::shutdown::{ActivityTracker, BackgroundThreads};
 use agent_client_protocol_schema::v1::{
@@ -46,6 +47,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 const ACP_MESSAGE_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const ACP_SECRET_LEASE_ENV: &str = "WEBCODEX_SECRET_LEASE";
 const ACP_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const ACP_POLL: Duration = Duration::from_millis(25);
@@ -316,8 +318,10 @@ fn declared_env_source_presence(
 
 fn resolve_environment(
     provider: &AcpAgentConfig,
+    resolved_lease: Option<&ResolvedLeaseSecret>,
 ) -> Result<Vec<(String, std::ffi::OsString)>, String> {
-    let mut result = Vec::with_capacity(provider.env_from_env.len());
+    let mut result =
+        Vec::with_capacity(provider.env_from_env.len() + usize::from(resolved_lease.is_some()));
     for (destination, source) in &provider.env_from_env {
         if super::shell::is_sensitive_env_key(destination)
             || super::shell::is_sensitive_env_key(source)
@@ -328,12 +332,23 @@ fn resolve_environment(
                 "ACP environment mapping '{destination}' <- '{source}' is forbidden"
             ));
         }
+        if destination == ACP_SECRET_LEASE_ENV {
+            return Err(format!(
+                "ACP environment mapping destination '{ACP_SECRET_LEASE_ENV}' is Runner-owned"
+            ));
+        }
         let Some(value) = std::env::var_os(source) else {
             return Err(format!(
                 "required ACP environment source '{source}' is missing"
             ));
         };
         result.push((destination.clone(), value));
+    }
+    if let Some(lease) = resolved_lease {
+        result.push((
+            ACP_SECRET_LEASE_ENV.to_string(),
+            std::ffi::OsString::from(&*lease.value),
+        ));
     }
     Ok(result)
 }
@@ -469,6 +484,7 @@ impl CodingAgentManager {
                 provider_id: provider.config.id.clone(),
                 provider_instance_id: provider.instance_id.clone(),
                 name: provider.config.name.clone(),
+                cumulative_token_usage_v1: provider.config.cumulative_token_usage_v1,
             })
             .collect()
     }
@@ -541,10 +557,23 @@ impl CodingAgentManager {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn handle(
         self: &Arc<Self>,
         request: CodingAgentRequest,
         project_registry_dir: &Path,
+    ) -> CodingAgentResponse {
+        let policy = super::config::active_spawn_policy().unwrap_or_default();
+        self.handle_with_security(request, project_registry_dir, &policy, None)
+    }
+
+    pub(crate) fn handle_with_security(
+        self: &Arc<Self>,
+        request: CodingAgentRequest,
+        project_registry_dir: &Path,
+        effective_policy: &RunnerPolicy,
+        resolved_lease: Option<&ResolvedLeaseSecret>,
     ) -> CodingAgentResponse {
         if let Err(error) = validate_request(&request) {
             return response_error(
@@ -556,7 +585,12 @@ impl CodingAgentManager {
             );
         }
         match request {
-            CodingAgentRequest::Start(request) => self.start(request, project_registry_dir),
+            CodingAgentRequest::Start(request) => self.start(
+                request,
+                project_registry_dir,
+                effective_policy.clone(),
+                resolved_lease,
+            ),
             CodingAgentRequest::Diagnose(request) => {
                 // No ACP process is launched. Even this observation must use
                 // the exact provider generation and authorized Project root.
@@ -602,9 +636,9 @@ impl CodingAgentManager {
                         "reobserve",
                     );
                 }
-                let live_acp = request
-                    .include_live_acp
-                    .then(|| self.run_live_acp_probe(&request, provider));
+                let live_acp = request.include_live_acp.then(|| {
+                    self.run_live_acp_probe(&request, provider, effective_policy, resolved_lease)
+                });
                 CodingAgentResponse::success(CodingAgentResponsePayload::Diagnose {
                     provider_id: request.provider_id.clone(),
                     provider_instance_id: provider.instance_id.clone(),
@@ -668,6 +702,8 @@ impl CodingAgentManager {
         self: &Arc<Self>,
         request: webcodex_core::coding_agent::CodingAgentStartRequest,
         project_registry_dir: &Path,
+        effective_policy: RunnerPolicy,
+        resolved_lease: Option<&ResolvedLeaseSecret>,
     ) -> CodingAgentResponse {
         #[cfg(test)]
         {
@@ -767,7 +803,7 @@ impl CodingAgentManager {
                 "wait",
             );
         }
-        let environment = match resolve_environment(&provider.config) {
+        let environment = match resolve_environment(&provider.config, resolved_lease) {
             Ok(environment) => environment,
             Err(error) => {
                 return response_error(
@@ -863,8 +899,15 @@ impl CodingAgentManager {
             ))
             .spawn(move || {
                 let _worker_guard = worker_guard;
+                let _policy_guard = ActivePolicyGuard::new(effective_policy.clone());
                 if start_rx.recv().is_ok() {
-                    thread_manager.run_turn(request, provider, environment, thread_entry);
+                    thread_manager.run_turn(
+                        request,
+                        provider,
+                        environment,
+                        thread_entry,
+                        effective_policy,
+                    );
                 }
             });
         match spawn_result {

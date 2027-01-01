@@ -298,6 +298,7 @@ async fn managed_user_coding_agent_inventory_does_not_cross_owner() {
                         provider_id: "codex".to_string(),
                         provider_instance_id: format!("provider-{owner}"),
                         name: "Codex".to_string(),
+                        cumulative_token_usage_v1: false,
                     },
                 ]),
                 coding_agent_inventory: Some(

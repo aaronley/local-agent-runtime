@@ -24,6 +24,7 @@ async fn register_runner_with_run_inventory(
                 provider_id: "codex".into(),
                 provider_instance_id: "codex-instance".into(),
                 name: "Codex".into(),
+                cumulative_token_usage_v1: false,
             }]),
             coding_agent_inventory: Some(CodingAgentRunInventory {
                 runs: run.into_iter().collect(),
@@ -413,6 +414,7 @@ async fn workbench_rejects_missing_project_and_stale_chat_route_before_creating_
             provider_id: "codex".into(),
             provider_instance_id: "codex-instance".into(),
             name: "Codex".into(),
+            cumulative_token_usage_v1: false,
         }]),
     )
     .await;

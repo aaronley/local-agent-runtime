@@ -24,7 +24,7 @@ use super::{
 use crate::webcodex_runner::output::{err_cmd, ok_cmd, CommandResult};
 
 #[derive(Debug)]
-enum ProjectUnregisterError {
+pub(super) enum ProjectUnregisterError {
     BeforeRename,
     AfterRename,
 }
@@ -72,7 +72,10 @@ pub(super) fn write_existing_project_atomic(path: &Path, content: &str) -> Resul
     result
 }
 
-fn cleanup_unregister_tombstones(project_registry_dir: &Path, id: &str) -> Result<(), String> {
+pub(super) fn cleanup_unregister_tombstones(
+    project_registry_dir: &Path,
+    id: &str,
+) -> Result<(), String> {
     let prefix = format!(".{id}.");
     let suffix = ".toml.unregistering";
     let mut changed = false;
@@ -94,7 +97,7 @@ fn cleanup_unregister_tombstones(project_registry_dir: &Path, id: &str) -> Resul
     Ok(())
 }
 
-fn unregister_project_config(path: &Path) -> Result<(), ProjectUnregisterError> {
+pub(super) fn unregister_project_config(path: &Path) -> Result<(), ProjectUnregisterError> {
     let dir = path.parent().ok_or(ProjectUnregisterError::BeforeRename)?;
     let id = path
         .file_stem()

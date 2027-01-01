@@ -2698,7 +2698,7 @@ fn wake_envelope(
             event.event_id,
             event.goal_id,
             task_id,
-            task_attempt_id,
+            task_attempt_id.as_deref().unwrap_or(""),
             terminal_task_state.as_str(),
         ),
             AgentAttentionSource::GoalWorkflowStalled { workflow_session_id, .. } => format!(

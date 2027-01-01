@@ -1,15 +1,20 @@
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use webcodex_core::runner_operation::RunnerProjectOperation;
+use webcodex_core::runner_operation::{RunnerProjectOperation, RunnerProjectOperationKind};
 use webcodex_runner_config::paths::paths_equal;
 
 use super::super::config::RunnerPolicy;
 use super::super::shell::canonicalize_existing;
 use super::catalog::{
     effective_registration_source, parse_runner_project_toml, project_lineage, project_revision,
-    project_root_fingerprint, project_wire_kind, run_git_bounded,
+    project_root_fingerprint, project_wire_kind, run_git_bounded_with_env, BoundedGitOutput,
     AUTO_REGISTERED_REGISTRATION_SOURCE,
+};
+use super::lifecycle::{
+    cleanup_unregister_tombstones, unregister_project_config, ProjectUnregisterError,
 };
 use super::registration::{
     bounded_project_name, build_project_toml_with_registration_source, choose_auto_project_id,
@@ -24,6 +29,543 @@ use crate::webcodex_runner::output::{ok_cmd, CommandResult};
 
 const MANAGED_WORKTREE_GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const MANAGED_WORKTREE_NAMESPACE: &str = ".webcodex-worktrees";
+const MAX_GIT_POINTER_BYTES: usize = 8192;
+const MAX_CONFIG_WORKTREE_BYTES: usize = 1024 * 1024;
+
+fn metadata_is_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn open_regular_file_no_reparse(path: &Path) -> Result<std::fs::File, &'static str> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
+        const FLAGS: u32 = 0x0020_0000 | 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS)
+            .open(path)
+            .map_err(|_| "worktree_git_failed")?
+    };
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| "worktree_git_failed")?
+    };
+    #[cfg(not(any(windows, unix)))]
+    let file = std::fs::File::open(path).map_err(|_| "worktree_git_failed")?;
+    let metadata = file.metadata().map_err(|_| "worktree_git_failed")?;
+    if metadata_is_reparse(&metadata) || !metadata.file_type().is_file() {
+        return Err("worktree_git_failed");
+    }
+    Ok(file)
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let file = open_regular_file_no_reparse(path)?;
+    let metadata = file.metadata().map_err(|_| "worktree_git_failed")?;
+    if metadata.len() > max_bytes as u64 {
+        return Err("worktree_git_failed");
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "worktree_git_failed")?;
+    if bytes.len() > max_bytes {
+        return Err("worktree_git_failed");
+    }
+    Ok(bytes)
+}
+
+fn non_reparse_directory(path: &Path) -> Result<PathBuf, &'static str> {
+    let absolute = std::path::absolute(path).map_err(|_| "worktree_git_failed")?;
+    for candidate in absolute
+        .ancestors()
+        .filter(|candidate| !candidate.as_os_str().is_empty())
+    {
+        let metadata = std::fs::symlink_metadata(candidate).map_err(|_| "worktree_git_failed")?;
+        if metadata_is_reparse(&metadata) {
+            return Err("worktree_git_failed");
+        }
+    }
+    let metadata = std::fs::symlink_metadata(&absolute).map_err(|_| "worktree_git_failed")?;
+    if metadata_is_reparse(&metadata) || !metadata.file_type().is_dir() {
+        return Err("worktree_git_failed");
+    }
+    let canonical = canonicalize_existing(&absolute).map_err(|_| "worktree_git_failed")?;
+    Ok(canonical)
+}
+
+fn reject_suspicious_config_worktree(path: &Path) -> Result<(), &'static str> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("worktree_git_failed"),
+    };
+    if metadata_is_reparse(&metadata) || !metadata.file_type().is_file() {
+        return Err("worktree_git_failed");
+    }
+    let bytes = read_bounded_regular_file(path, MAX_CONFIG_WORKTREE_BYTES)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "worktree_git_failed")?;
+    let mut section = "";
+    for raw_line in text.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with('[') {
+            if !matches!(lower.as_str(), "[core]" | "[extensions]") {
+                return Err("unsafe_git_config");
+            }
+            section = match lower.as_str() {
+                "[core]" => "[core]",
+                _ => "[extensions]",
+            };
+            continue;
+        }
+        let Some((key, _value)) = lower.split_once('=') else {
+            return Err("unsafe_git_config");
+        };
+        let key = key.trim();
+        let allowed = if section == "[core]" {
+            matches!(
+                key,
+                "bare"
+                    | "repositoryformatversion"
+                    | "worktree"
+                    | "ignorecase"
+                    | "filemode"
+                    | "symlinks"
+                    | "autocrlf"
+                    | "precomposeunicode"
+                    | "safecrlf"
+            )
+        } else if section == "[extensions]" {
+            matches!(key, "worktreeconfig")
+        } else {
+            false
+        };
+        if !allowed {
+            return Err("unsafe_git_config");
+        }
+    }
+    Ok(())
+}
+
+fn reject_suspicious_source_config(path: &Path) -> Result<(), &'static str> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("worktree_git_failed"),
+    };
+    if metadata_is_reparse(&metadata) || !metadata.file_type().is_file() {
+        return Err("worktree_git_failed");
+    }
+    let bytes = read_bounded_regular_file(path, MAX_CONFIG_WORKTREE_BYTES)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "worktree_git_failed")?;
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with('[') {
+            let Some(end) = lower.find(']') else {
+                return Err("unsafe_git_config");
+            };
+            let header = &lower[1..end];
+            let base = header
+                .split(|ch: char| ch.is_whitespace() || ch == '.' || ch == '"')
+                .next()
+                .unwrap_or("");
+            if matches!(base, "include" | "includeif") {
+                return Err("unsafe_git_config");
+            }
+            section = base.to_string();
+            continue;
+        }
+        let key = lower
+            .split_once('=')
+            .map(|(key, _)| key)
+            .unwrap_or(lower.as_str())
+            .trim();
+        let forbidden = match section.as_str() {
+            "core" => matches!(
+                key,
+                "hookspath" | "fsmonitor" | "sshcommand" | "editor" | "pager"
+            ),
+            "diff" => key == "external" || key.ends_with(".external"),
+            "credential" => key == "helper" || key.ends_with(".helper"),
+            "filter" => matches!(key, "clean" | "smudge" | "process"),
+            "merge" => key == "driver" || key.ends_with(".driver"),
+            _ => {
+                matches!(
+                    key,
+                    "core.hookspath"
+                        | "core.fsmonitor"
+                        | "core.sshcommand"
+                        | "core.editor"
+                        | "core.pager"
+                        | "diff.external"
+                        | "credential.helper"
+                ) || key.ends_with(".clean")
+                    || key.ends_with(".smudge")
+                    || key.ends_with(".process")
+                    || key.ends_with(".driver")
+            }
+        };
+        if forbidden {
+            return Err("unsafe_git_config");
+        }
+    }
+    Ok(())
+}
+
+fn check_git_attributes_file(path: &Path) -> Result<(), &'static str> {
+    let bytes = read_bounded_regular_file(path, MAX_CONFIG_WORKTREE_BYTES)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "worktree_git_failed")?;
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let Some(_pattern) = tokens.next() else {
+            continue;
+        };
+        for token in tokens {
+            let lower = token.to_ascii_lowercase();
+            if lower == "filter"
+                || lower == "diff"
+                || lower == "merge"
+                || lower.starts_with("filter=")
+                || lower.starts_with("diff=")
+                || lower.starts_with("merge=")
+            {
+                return Err("unsafe_git_attributes");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_suspicious_git_attributes(worktree: &Path) -> Result<(), &'static str> {
+    const MAX_ATTRIBUTES_WALK_ENTRIES: usize = 200_000;
+    let mut stack = vec![worktree.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|_| "worktree_git_failed")?;
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_ATTRIBUTES_WALK_ENTRIES {
+                return Err("worktree_git_failed");
+            }
+            let entry = entry.map_err(|_| "worktree_git_failed")?;
+            let path = entry.path();
+            let file_name = entry.file_name();
+            if file_name == ".git" || file_name == "target" || file_name == "node_modules" {
+                continue;
+            }
+            let metadata = std::fs::symlink_metadata(&path).map_err(|_| "worktree_git_failed")?;
+            if metadata_is_reparse(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                stack.push(path);
+            } else if file_name == ".gitattributes" {
+                if !metadata.file_type().is_file() {
+                    return Err("worktree_git_failed");
+                }
+                check_git_attributes_file(&path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates the exact managed-worktree Git layout and returns the canonical
+/// worktree and pinned worktree gitdir paths. The caller must already hold the
+/// canonical source repository root.
+fn validate_hardened_worktree_git(
+    worktree: &Path,
+    source_root: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), &'static str> {
+    let canonical_worktree = non_reparse_directory(worktree)?;
+    let canonical_source = non_reparse_directory(source_root)?;
+    let source_git = non_reparse_directory(&canonical_source.join(".git"))?;
+    reject_suspicious_source_config(&source_git.join("config"))?;
+    let dot_git = canonical_worktree.join(".git");
+    let pointer = read_bounded_regular_file(&dot_git, MAX_GIT_POINTER_BYTES)?;
+    let pointer_text = std::str::from_utf8(&pointer).map_err(|_| "worktree_git_failed")?;
+    let trimmed = pointer_text.trim_end_matches(['\r', '\n']);
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+        return Err("worktree_git_failed");
+    }
+    let gitdir_ref = trimmed
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("worktree_git_failed")?;
+    if Path::new(gitdir_ref).components().count() == 0 {
+        return Err("worktree_git_failed");
+    }
+    let resolved_gitdir = if Path::new(gitdir_ref).is_absolute() {
+        PathBuf::from(gitdir_ref)
+    } else {
+        canonical_worktree.join(gitdir_ref)
+    };
+    let canonical_gitdir = non_reparse_directory(&resolved_gitdir)?;
+    let expected_parent = source_git.join("worktrees");
+    if canonical_gitdir.parent() != Some(expected_parent.as_path()) {
+        return Err("worktree_git_failed");
+    }
+    let Some(name) = canonical_gitdir.file_name() else {
+        return Err("worktree_git_failed");
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("worktree_git_failed");
+    }
+    let commondir_path = canonical_gitdir.join("commondir");
+    let commondir_bytes = read_bounded_regular_file(&commondir_path, MAX_GIT_POINTER_BYTES)?;
+    let commondir_text =
+        std::str::from_utf8(&commondir_bytes).map_err(|_| "worktree_git_failed")?;
+    if commondir_text.contains('\r') || commondir_text.contains('\0') {
+        return Err("worktree_git_failed");
+    }
+    let commondir_ref = commondir_text.trim();
+    if commondir_ref.is_empty() || commondir_ref.contains('\n') {
+        return Err("worktree_git_failed");
+    }
+    let commondir_candidate = if Path::new(commondir_ref).is_absolute() {
+        PathBuf::from(commondir_ref)
+    } else {
+        canonical_gitdir.join(commondir_ref)
+    };
+    let canonical_commondir = non_reparse_directory(&commondir_candidate)?;
+    if !paths_equal(&canonical_commondir, &source_git) {
+        return Err("worktree_git_failed");
+    }
+    reject_suspicious_config_worktree(&canonical_gitdir.join("config.worktree"))?;
+    Ok((canonical_worktree, source_git, canonical_gitdir))
+}
+
+/// Resolves the Git metadata directory for an ordinary repository or a linked
+/// managed worktree, validating non-reparse layout and commondir/pointer
+/// consistency before returning `(worktree, git_dir)`.
+fn resolve_git_metadata_for_path(path: &Path) -> Result<(PathBuf, PathBuf), &'static str> {
+    let canonical_worktree = non_reparse_directory(path)?;
+    let dot_git = canonical_worktree.join(".git");
+    let metadata = std::fs::symlink_metadata(&dot_git).map_err(|_| "worktree_git_failed")?;
+    if metadata_is_reparse(&metadata) {
+        return Err("worktree_git_failed");
+    }
+    if metadata.file_type().is_dir() {
+        let git_dir = non_reparse_directory(&dot_git)?;
+        if git_dir.parent() != Some(canonical_worktree.as_path()) {
+            return Err("worktree_git_failed");
+        }
+        return Ok((canonical_worktree, git_dir));
+    }
+    if !metadata.file_type().is_file() {
+        return Err("worktree_git_failed");
+    }
+    let pointer = read_bounded_regular_file(&dot_git, MAX_GIT_POINTER_BYTES)?;
+    let pointer_text = std::str::from_utf8(&pointer).map_err(|_| "worktree_git_failed")?;
+    let trimmed = pointer_text.trim_end_matches(['\r', '\n']);
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+        return Err("worktree_git_failed");
+    }
+    let gitdir_ref = trimmed
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("worktree_git_failed")?;
+    let resolved = if Path::new(gitdir_ref).is_absolute() {
+        PathBuf::from(gitdir_ref)
+    } else {
+        canonical_worktree.join(gitdir_ref)
+    };
+    let canonical_gitdir = non_reparse_directory(&resolved)?;
+    let commondir_bytes =
+        read_bounded_regular_file(&canonical_gitdir.join("commondir"), MAX_GIT_POINTER_BYTES)?;
+    let commondir_text =
+        std::str::from_utf8(&commondir_bytes).map_err(|_| "worktree_git_failed")?;
+    if commondir_text.contains('\r') || commondir_text.contains('\0') {
+        return Err("worktree_git_failed");
+    }
+    let commondir_ref = commondir_text.trim();
+    if commondir_ref.is_empty() || commondir_ref.contains('\n') {
+        return Err("worktree_git_failed");
+    }
+    let commondir_candidate = if Path::new(commondir_ref).is_absolute() {
+        PathBuf::from(commondir_ref)
+    } else {
+        canonical_gitdir.join(commondir_ref)
+    };
+    let source_git = non_reparse_directory(&commondir_candidate)?;
+    let Some(source_root) = source_git.parent() else {
+        return Err("worktree_git_failed");
+    };
+    let expected_parent = source_git.join("worktrees");
+    if canonical_gitdir.parent() != Some(expected_parent.as_path()) {
+        return Err("worktree_git_failed");
+    }
+    let source_root = non_reparse_directory(source_root)?;
+    let (_, _, validated_gitdir) =
+        validate_hardened_worktree_git(&canonical_worktree, &source_root)?;
+    if !paths_equal(&validated_gitdir, &canonical_gitdir) {
+        return Err("worktree_git_failed");
+    }
+    Ok((canonical_worktree, canonical_gitdir))
+}
+
+struct HardenedGitGuard {
+    dir: PathBuf,
+    attributes: PathBuf,
+}
+
+impl HardenedGitGuard {
+    fn create() -> Result<Self, &'static str> {
+        let dir = std::env::temp_dir().join(format!("webcodex-git-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).map_err(|_| "worktree_git_failed")?;
+        let attributes = dir.join("attributes");
+        if std::fs::write(&attributes, []).is_err() {
+            let _ = std::fs::remove_dir(&dir);
+            return Err("worktree_git_failed");
+        }
+        if let Ok(metadata) = std::fs::metadata(&attributes) {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(true);
+            let _ = std::fs::set_permissions(&attributes, permissions);
+        }
+        Ok(Self { dir, attributes })
+    }
+}
+
+impl Drop for HardenedGitGuard {
+    fn drop(&mut self) {
+        if let Ok(metadata) = std::fs::metadata(&self.attributes) {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(&self.attributes, permissions);
+        }
+        let _ = std::fs::remove_file(&self.attributes);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn run_hardened_git(
+    worktree: &Path,
+    git_dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    extra_env: &[(String, OsString)],
+) -> Result<BoundedGitOutput, &'static str> {
+    let guard = HardenedGitGuard::create()?;
+    let worktree_string = managed_worktree_git_cli_path(worktree);
+    let git_dir_string = managed_worktree_git_cli_path(git_dir);
+    let guard_dir_string = managed_worktree_git_cli_path(&guard.dir);
+    let guard_attr_string = managed_worktree_git_cli_path(&guard.attributes);
+    let hooks_path = format!("core.hooksPath={guard_dir_string}");
+    let attributes_file = format!("core.attributesFile={guard_attr_string}");
+    let mut full_args: Vec<String> = vec![
+        "--no-pager".to_string(),
+        "--git-dir".to_string(),
+        git_dir_string,
+        "--work-tree".to_string(),
+        worktree_string,
+        "-c".to_string(),
+        hooks_path,
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+        "-c".to_string(),
+        attributes_file,
+        "-c".to_string(),
+        "core.autocrlf=false".to_string(),
+        "-c".to_string(),
+        "diff.external=".to_string(),
+        "-c".to_string(),
+        "commit.gpgsign=false".to_string(),
+        "-c".to_string(),
+        "filter.lfs.clean=".to_string(),
+        "-c".to_string(),
+        "filter.lfs.smudge=".to_string(),
+        "-c".to_string(),
+        "filter.lfs.process=".to_string(),
+    ];
+    full_args.extend(args.iter().map(|value| (*value).to_string()));
+    let arg_refs: Vec<&str> = full_args.iter().map(String::as_str).collect();
+    let mut hardened_env: Vec<(String, OsString)> = Vec::with_capacity(extra_env.len() + 2);
+    hardened_env.push(("GIT_CONFIG_NOSYSTEM".to_string(), OsString::from("1")));
+    hardened_env.push((
+        "GIT_CONFIG_GLOBAL".to_string(),
+        OsString::from(&guard_attr_string),
+    ));
+    hardened_env.extend(extra_env.iter().cloned());
+    run_git_bounded_with_env(worktree, &arg_refs, timeout, None, &hardened_env)
+        .map_err(|_| "worktree_git_failed")
+}
+
+fn hardened_git_text(
+    worktree: &Path,
+    git_dir: &Path,
+    args: &[&str],
+) -> Result<String, &'static str> {
+    let output = run_hardened_git(worktree, git_dir, args, MANAGED_WORKTREE_GIT_TIMEOUT, &[])?;
+    if output.status.success() && !output.stdout_capped && !output.stderr_capped {
+        String::from_utf8(output.stdout)
+            .map(|value| value.trim().to_string())
+            .map_err(|_| "worktree_git_failed")
+    } else {
+        Err("worktree_git_failed")
+    }
+}
+
+fn safe_branch_name(value: &str) -> bool {
+    if value.is_empty() || value.len() > 255 || value == "HEAD" {
+        return false;
+    }
+    if value.starts_with('/')
+        || value.ends_with('/')
+        || value.starts_with('.')
+        || value.starts_with('-')
+        || value.ends_with('.')
+        || value.contains("..")
+        || value.contains("//")
+        || value.contains("@{")
+        || value.contains('\0')
+    {
+        return false;
+    }
+    if value.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    value.split('/').all(|component| {
+        !component.is_empty()
+            && !component.starts_with('.')
+            && !component.ends_with('.')
+            && !component.ends_with(".lock")
+    })
+}
 
 /// The slug is routing text, not recovery identity. Only a registered exact
 /// operation establishes whether an occupied path is ours or a collision.
@@ -88,20 +630,17 @@ fn managed_worktree_error(
 }
 
 fn managed_worktree_git_text(path: &Path, args: &[&str]) -> Result<String, &'static str> {
-    let output = run_git_bounded(path, args, MANAGED_WORKTREE_GIT_TIMEOUT, None)
-        .map_err(|_| "worktree_git_failed")?;
-    if !output.status.success() || output.stdout_capped || output.stderr_capped {
-        return Err("worktree_git_failed");
-    }
-    String::from_utf8(output.stdout)
-        .map(|value| value.trim().to_string())
-        .map_err(|_| "worktree_git_failed")
+    let (worktree, git_dir) = resolve_git_metadata_for_path(path)?;
+    hardened_git_text(&worktree, &git_dir, args)
 }
 
 fn exact_git_commit(source: &Path, base_ref: &str) -> Result<String, &'static str> {
+    let (worktree, git_dir) =
+        resolve_git_metadata_for_path(source).map_err(|_| "base_ref_resolution_failed")?;
     let commit_ref = format!("{base_ref}^{{commit}}");
-    let output = run_git_bounded(
-        source,
+    let output = run_hardened_git(
+        &worktree,
+        &git_dir,
         &[
             "rev-parse",
             "--verify",
@@ -109,7 +648,7 @@ fn exact_git_commit(source: &Path, base_ref: &str) -> Result<String, &'static st
             commit_ref.as_str(),
         ],
         MANAGED_WORKTREE_GIT_TIMEOUT,
-        None,
+        &[],
     )
     .map_err(|_| "base_ref_resolution_failed")?;
     if !output.status.success() || output.stdout_capped {
@@ -517,6 +1056,16 @@ fn resume_managed_worktree(
             Some(source_dirty),
         );
     }
+    if let Err(error) = validate_hardened_worktree_git(&worktree, source_root) {
+        return managed_worktree_error(
+            start,
+            error,
+            false,
+            project.managed_base_ref.as_deref(),
+            Some(base_sha),
+            Some(source_dirty),
+        );
+    }
     let head = match managed_worktree_git_text(&worktree, &["rev-parse", "HEAD"]) {
         Ok(head) => head,
         Err(error) => {
@@ -571,9 +1120,1273 @@ fn resume_managed_worktree(
     )
 }
 
+struct ValidatedManagedWorktree {
+    project: RunnerProjectFile,
+    worktree: PathBuf,
+    source: PathBuf,
+    source_git: PathBuf,
+    worktree_git_dir: PathBuf,
+    base_ref: String,
+    base_sha: String,
+}
+
+fn valid_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_managed_record(
+    policy: &RunnerPolicy,
+    project: RunnerProjectFile,
+    start: Instant,
+) -> Result<ValidatedManagedWorktree, CommandResult> {
+    let base_ref = project
+        .managed_base_ref
+        .clone()
+        .unwrap_or_else(|| "HEAD".to_string());
+    let base_sha = project.managed_base_sha.clone().unwrap_or_default();
+    if !project.managed_worktree
+        || project.disabled
+        || project
+            .managed_operation_id
+            .as_deref()
+            .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+        || project
+            .managed_source_project_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+        || project
+            .managed_source_root_fingerprint
+            .as_deref()
+            .is_none_or(|fp| !valid_project_root_fingerprint(fp))
+        || !valid_commit_sha(&base_sha)
+    {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            Some(&base_ref),
+            None,
+            None,
+        ));
+    }
+    let Some(stored_source) = project.managed_source.as_deref() else {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        ));
+    };
+    let source = canonicalize_existing(Path::new(stored_source)).map_err(|_| {
+        managed_worktree_error(
+            start,
+            "managed_worktree_source_missing",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        )
+    })?;
+    if validate_windows_project_root(&source).is_err()
+        || validate_project_path_policy(policy, &source).is_err()
+    {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_source_missing",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        ));
+    }
+    let current_source_fp = project_root_fingerprint(&source);
+    if project.managed_source_root_fingerprint.as_deref() != Some(current_source_fp.as_str()) {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_source_identity_changed",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        ));
+    }
+    let worktree = canonicalize_existing(Path::new(&project.path)).map_err(|_| {
+        managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        )
+    })?;
+    if validate_windows_project_root(&worktree).is_err()
+        || validate_project_path_policy(policy, &worktree).is_err()
+    {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        ));
+    }
+    let namespace = managed_worktree_namespace_candidate(policy, &source).map_err(|error| {
+        managed_worktree_error(start, error, false, Some(&base_ref), Some(&base_sha), None)
+    })?;
+    let namespace = if namespace.exists() {
+        canonicalize_existing(&namespace).map_err(|_| {
+            managed_worktree_error(
+                start,
+                "managed_worktree_unowned",
+                false,
+                Some(&base_ref),
+                Some(&base_sha),
+                None,
+            )
+        })?
+    } else {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        ));
+    };
+    if worktree.parent() != Some(namespace.as_path()) {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        ));
+    }
+    let (validated_worktree, validated_source_git, validated_gitdir) =
+        validate_hardened_worktree_git(&worktree, &source).map_err(|error| {
+            managed_worktree_error(start, error, false, Some(&base_ref), Some(&base_sha), None)
+        })?;
+    if !paths_equal(&validated_worktree, &worktree) {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            Some(&base_ref),
+            Some(&base_sha),
+            None,
+        ));
+    }
+    Ok(ValidatedManagedWorktree {
+        project,
+        worktree: validated_worktree,
+        source,
+        source_git: validated_source_git,
+        worktree_git_dir: validated_gitdir,
+        base_ref,
+        base_sha,
+    })
+}
+
+fn find_managed_project_for_payload(
+    projects: &[RunnerProjectFile],
+    project_id: Option<&str>,
+    requested_path: Option<&str>,
+    start: Instant,
+) -> Result<RunnerProjectFile, CommandResult> {
+    let project_id = match project_id {
+        None => None,
+        Some(value) if validate_project_op_id(value).is_ok() => Some(value),
+        Some(_) => {
+            return Err(managed_worktree_error(
+                start,
+                "invalid_request",
+                false,
+                None,
+                None,
+                None,
+            ))
+        }
+    };
+    let requested_path = match requested_path {
+        None => None,
+        Some(value)
+            if !value.is_empty() && !value.contains('\0') && Path::new(value).is_absolute() =>
+        {
+            Some(value)
+        }
+        Some(_) => {
+            return Err(managed_worktree_error(
+                start,
+                "invalid_project_path",
+                false,
+                None,
+                None,
+                None,
+            ))
+        }
+    };
+    if project_id.is_none() && requested_path.is_none() {
+        return Err(managed_worktree_error(
+            start,
+            "invalid_request",
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+    let path_matches: Vec<&RunnerProjectFile> = if let Some(path) = requested_path {
+        let canonical = canonicalize_existing(Path::new(path)).map_err(|_| {
+            managed_worktree_error(start, "managed_worktree_unowned", false, None, None, None)
+        })?;
+        projects
+            .iter()
+            .filter(|project| paths_equal(Path::new(&project.path), &canonical))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if requested_path.is_some() && path_matches.is_empty() {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_unowned",
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+    if project_id.is_some() && path_matches.len() > 1 {
+        return Err(managed_worktree_error(
+            start,
+            "ambiguous_project_path",
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+    let project = if let Some(id) = project_id {
+        let Some(project) = projects.iter().find(|project| project.id == id) else {
+            return Err(managed_worktree_error(
+                start,
+                "project_not_found",
+                false,
+                None,
+                None,
+                None,
+            ));
+        };
+        if !path_matches.is_empty() && !path_matches.iter().any(|matched| matched.id == project.id)
+        {
+            return Err(managed_worktree_error(
+                start,
+                "managed_worktree_unowned",
+                false,
+                None,
+                None,
+                None,
+            ));
+        }
+        project.clone()
+    } else {
+        path_matches[0].clone()
+    };
+    Ok(project)
+}
+
+fn remove_validated_managed_worktree(
+    start: Instant,
+    project_registry_dir: &Path,
+    client_id: &str,
+    validated: &ValidatedManagedWorktree,
+    force: bool,
+    source_dirty: bool,
+) -> Result<serde_json::Value, CommandResult> {
+    let worktree = &validated.worktree;
+    let worktree_string = managed_worktree_git_cli_path(worktree);
+    let status = hardened_git_text(
+        worktree,
+        &validated.worktree_git_dir,
+        &["status", "--porcelain"],
+    )
+    .map_err(|_| {
+        managed_worktree_error(
+            start,
+            "worktree_git_failed",
+            false,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(source_dirty),
+        )
+    })?;
+    if !status.is_empty() && !force {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_dirty",
+            false,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(source_dirty),
+        ));
+    }
+    let revision = project_revision(&validated.project);
+    let root_fingerprint = project_root_fingerprint(worktree);
+    let lineage = project_lineage(&validated.project);
+    let mut remove_args = vec!["worktree", "remove"];
+    if force {
+        remove_args.push("--force");
+    }
+    remove_args.push(worktree_string.as_str());
+    let remove_output = run_hardened_git(
+        &validated.source,
+        &validated.source_git,
+        &remove_args,
+        MANAGED_WORKTREE_GIT_TIMEOUT,
+        &[],
+    )
+    .map_err(|_| {
+        managed_worktree_error(
+            start,
+            "managed_worktree_removal_failed",
+            false,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(source_dirty),
+        )
+    })?;
+    if !remove_output.status.success() {
+        if !force && worktree.exists() {
+            return Err(managed_worktree_error(
+                start,
+                "managed_worktree_removal_failed",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                Some(source_dirty),
+            ));
+        }
+    }
+    if worktree.exists() {
+        if !force {
+            return Err(managed_worktree_error(
+                start,
+                "managed_worktree_removal_failed",
+                true,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                Some(source_dirty),
+            ));
+        }
+        std::fs::remove_dir_all(worktree).map_err(|_| {
+            managed_worktree_error(
+                start,
+                "managed_worktree_removal_failed",
+                true,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                Some(source_dirty),
+            )
+        })?;
+    }
+    let prune_output = run_hardened_git(
+        &validated.source,
+        &validated.source_git,
+        &["worktree", "prune"],
+        MANAGED_WORKTREE_GIT_TIMEOUT,
+        &[],
+    )
+    .map_err(|_| {
+        managed_worktree_error(
+            start,
+            "worktree_git_failed",
+            true,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(source_dirty),
+        )
+    })?;
+    if !prune_output.status.success() {
+        return Err(managed_worktree_error(
+            start,
+            "worktree_git_failed",
+            true,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(source_dirty),
+        ));
+    }
+    if source_mentions_worktree_path(&validated.source, worktree).unwrap_or(true) {
+        return Err(managed_worktree_error(
+            start,
+            "managed_worktree_removal_failed",
+            true,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(source_dirty),
+        ));
+    }
+    let config_path = project_registry_dir.join(format!("{}.toml", validated.project.id));
+    if config_path.exists() {
+        match unregister_project_config(&config_path) {
+            Ok(()) => {}
+            Err(ProjectUnregisterError::BeforeRename) => {
+                return Err(managed_worktree_error(
+                    start,
+                    "project_unregister_failed",
+                    true,
+                    Some(&validated.base_ref),
+                    Some(&validated.base_sha),
+                    Some(source_dirty),
+                ))
+            }
+            Err(ProjectUnregisterError::AfterRename) => {
+                return Err(managed_worktree_error(
+                    start,
+                    "operation_indeterminate",
+                    true,
+                    Some(&validated.base_ref),
+                    Some(&validated.base_sha),
+                    Some(source_dirty),
+                ))
+            }
+        }
+    }
+    let _ = cleanup_unregister_tombstones(project_registry_dir, &validated.project.id);
+    Ok(serde_json::json!({
+        "id": format!("agent:{}:{}", client_id, validated.project.id),
+        "agent_project_id": validated.project.id,
+        "client_id": client_id,
+        "name": validated.project.name,
+        "path": worktree.to_string_lossy(),
+        "kind": project_wire_kind(&validated.project),
+        "registration_source": effective_registration_source(&validated.project).as_str(),
+        "description": validated.project.description,
+        "allow_patch": validated.project.allow_patch,
+        "disabled": validated.project.disabled,
+        "revision": revision,
+        "root_fingerprint": root_fingerprint,
+        "registration_incarnation": validated.project.registration_incarnation,
+        "lineage": lineage,
+        "source": "managed_worktree",
+        "outcome": "managed_worktree_removed",
+        "registered": false,
+        "created_config": false,
+        "changed": true,
+        "recovered": false,
+        "managed": true,
+        "removed": true,
+        "base_ref": validated.base_ref,
+        "base_sha": validated.base_sha,
+        "source_dirty": source_dirty,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveManagedWorktreePayload {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    force_discard_cancelled: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneManagedWorktreesPayload {
+    #[serde(default)]
+    force_discard_cancelled: Option<bool>,
+    #[serde(default)]
+    force: Option<bool>,
+    #[serde(default)]
+    source_path: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntegrateManagedWorktreePayload {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    expected_base_sha: Option<String>,
+    #[serde(default)]
+    lease_state: Option<String>,
+    #[serde(default)]
+    expected_tree_snapshot_sha256: Option<serde_json::Value>,
+    #[serde(default)]
+    author_name: Option<String>,
+    #[serde(default)]
+    author_email: Option<String>,
+    #[serde(default)]
+    committer_name: Option<String>,
+    #[serde(default)]
+    committer_email: Option<String>,
+    #[serde(default)]
+    commit_message: Option<String>,
+}
+
+fn parse_lifecycle_payload<T: serde::de::DeserializeOwned>(
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Option<T> {
+    serde_json::from_value(serde_json::Value::Object(payload.clone())).ok()
+}
+
+fn handle_remove_managed_worktree_locked(
+    start: Instant,
+    policy: &RunnerPolicy,
+    project_registry_dir: &Path,
+    client_id: &str,
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> CommandResult {
+    let Some(payload) = parse_lifecycle_payload::<RemoveManagedWorktreePayload>(payload) else {
+        return managed_worktree_error(start, "invalid_request", false, None, None, None);
+    };
+    let force = payload.force_discard_cancelled.unwrap_or(false);
+    let projects = match load_project_files_for_path_resolution(project_registry_dir) {
+        Ok(projects) => projects,
+        Err(error) => return managed_worktree_error(start, error, false, None, None, None),
+    };
+    let project = match find_managed_project_for_payload(
+        &projects,
+        payload.project_id.as_deref(),
+        payload.path.as_deref(),
+        start,
+    ) {
+        Ok(project) => project,
+        Err(result) => return result,
+    };
+    let validated = match validate_managed_record(policy, project, start) {
+        Ok(validated) => validated,
+        Err(result) => return result,
+    };
+    match remove_validated_managed_worktree(
+        start,
+        project_registry_dir,
+        client_id,
+        &validated,
+        force,
+        false,
+    ) {
+        Ok(value) => ok_cmd(start, value),
+        Err(result) => result,
+    }
+}
+
+fn handle_prune_managed_worktrees_locked(
+    start: Instant,
+    policy: &RunnerPolicy,
+    project_registry_dir: &Path,
+    client_id: &str,
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> CommandResult {
+    let Some(payload) = parse_lifecycle_payload::<PruneManagedWorktreesPayload>(payload) else {
+        return managed_worktree_error(start, "invalid_request", false, None, None, None);
+    };
+    let force = payload
+        .force_discard_cancelled
+        .or(payload.force)
+        .unwrap_or(false);
+    let source_filter = match payload.source_path.or(payload.source).or(payload.path) {
+        None => None,
+        Some(value) => {
+            if value.is_empty() || value.contains('\0') || !Path::new(&value).is_absolute() {
+                return managed_worktree_error(
+                    start,
+                    "invalid_project_path",
+                    false,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            match canonicalize_existing(Path::new(&value)) {
+                Ok(path) => Some(path),
+                Err(_) => {
+                    return managed_worktree_error(
+                        start,
+                        "invalid_project_path",
+                        false,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+            }
+        }
+    };
+    let projects = match load_project_files_for_path_resolution(project_registry_dir) {
+        Ok(projects) => projects,
+        Err(error) => return managed_worktree_error(start, error, false, None, None, None),
+    };
+    let mut removed = Vec::new();
+    let mut pruned_sources: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for project in projects
+        .into_iter()
+        .filter(|project| project.managed_worktree)
+    {
+        if let Some(filter) = source_filter.as_deref() {
+            let matches_filter = project
+                .managed_source
+                .as_deref()
+                .and_then(|source| canonicalize_existing(Path::new(source)).ok())
+                .is_some_and(|source| paths_equal(&source, filter));
+            if !matches_filter {
+                continue;
+            }
+        }
+        let worktree_path = PathBuf::from(&project.path);
+        if std::fs::symlink_metadata(&worktree_path).is_err() {
+            let has_lineage = project
+                .managed_operation_id
+                .as_deref()
+                .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())
+                && project
+                    .managed_source
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                && project
+                    .managed_source_project_id
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                && project
+                    .managed_source_root_fingerprint
+                    .as_deref()
+                    .is_some_and(valid_project_root_fingerprint)
+                && project
+                    .managed_base_sha
+                    .as_deref()
+                    .is_some_and(valid_commit_sha);
+            if !has_lineage {
+                continue;
+            }
+            if let Some(source) = project
+                .managed_source
+                .as_deref()
+                .and_then(|value| canonicalize_existing(Path::new(value)).ok())
+            {
+                if let Ok(source_git) = non_reparse_directory(&source.join(".git")) {
+                    if !pruned_sources
+                        .iter()
+                        .any(|(existing, _)| paths_equal(existing, &source))
+                    {
+                        pruned_sources.push((source, source_git));
+                    }
+                }
+            }
+            let config_path = project_registry_dir.join(format!("{}.toml", project.id));
+            if config_path.exists() {
+                match unregister_project_config(&config_path) {
+                    Ok(()) => {}
+                    Err(ProjectUnregisterError::BeforeRename) => {
+                        return structured_project_error_cmd(
+                            start,
+                            "project_unregister_failed",
+                            true,
+                            serde_json::json!({}),
+                        );
+                    }
+                    Err(ProjectUnregisterError::AfterRename) => {
+                        return structured_project_error_cmd(
+                            start,
+                            "operation_indeterminate",
+                            true,
+                            serde_json::json!({}),
+                        );
+                    }
+                }
+                let _ = cleanup_unregister_tombstones(project_registry_dir, &project.id);
+            }
+            removed.push(serde_json::json!({
+                "agent_project_id": project.id,
+                "path": project.path,
+                "id": format!("agent:{client_id}:{}", project.id),
+                "name": project.name,
+            }));
+            continue;
+        }
+        let validated = match validate_managed_record(policy, project, start) {
+            Ok(validated) => validated,
+            Err(_) => continue,
+        };
+        if source_mentions_worktree_path(&validated.source, &validated.worktree).unwrap_or(true) {
+            continue;
+        }
+        if !pruned_sources
+            .iter()
+            .any(|(existing, _)| paths_equal(existing, &validated.source))
+        {
+            pruned_sources.push((validated.source.clone(), validated.source_git.clone()));
+        }
+        match remove_validated_managed_worktree(
+            start,
+            project_registry_dir,
+            client_id,
+            &validated,
+            force,
+            false,
+        ) {
+            Ok(value) => removed.push(serde_json::json!({
+                "agent_project_id": value.get("agent_project_id").cloned().unwrap_or(serde_json::Value::Null),
+                "path": value.get("path").cloned().unwrap_or(serde_json::Value::Null),
+            })),
+            Err(result) => return result,
+        }
+    }
+    for (source, source_git) in pruned_sources {
+        let _ = run_hardened_git(
+            &source,
+            &source_git,
+            &["worktree", "prune"],
+            MANAGED_WORKTREE_GIT_TIMEOUT,
+            &[],
+        );
+    }
+    let count = removed.len();
+    ok_cmd(
+        start,
+        serde_json::json!({
+            "outcome": "managed_worktrees_pruned",
+            "removed": removed,
+            "pruned_count": count,
+            "changed": count > 0,
+        }),
+    )
+}
+
+fn valid_git_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.contains('\0')
+        && !value.chars().any(|ch| ch.is_control())
+}
+
+fn handle_integrate_managed_worktree_locked(
+    start: Instant,
+    policy: &RunnerPolicy,
+    project_registry_dir: &Path,
+    client_id: &str,
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> CommandResult {
+    let Some(payload) = parse_lifecycle_payload::<IntegrateManagedWorktreePayload>(payload) else {
+        return managed_worktree_error(start, "invalid_request", false, None, None, None);
+    };
+    let Some(expected_base_sha) = payload
+        .expected_base_sha
+        .as_deref()
+        .filter(|value| valid_commit_sha(value))
+        .map(str::to_ascii_lowercase)
+    else {
+        return managed_worktree_error(start, "invalid_request", false, None, None, None);
+    };
+    if payload.lease_state.as_deref() != Some("integrating") {
+        return structured_project_error_cmd(
+            start,
+            "managed_worktree_lease_not_integrating",
+            false,
+            serde_json::json!({"expected_base_sha": expected_base_sha}),
+        );
+    }
+    match payload.expected_tree_snapshot_sha256 {
+        None => {}
+        Some(serde_json::Value::String(_)) => {
+            return managed_worktree_error(
+                start,
+                "unsupported_verification_snapshot",
+                false,
+                None,
+                None,
+                None,
+            )
+        }
+        Some(_) => {
+            return managed_worktree_error(start, "invalid_request", false, None, None, None)
+        }
+    }
+    let projects = match load_project_files_for_path_resolution(project_registry_dir) {
+        Ok(projects) => projects,
+        Err(error) => return managed_worktree_error(start, error, false, None, None, None),
+    };
+    let project = match find_managed_project_for_payload(
+        &projects,
+        payload.project_id.as_deref(),
+        payload.path.as_deref(),
+        start,
+    ) {
+        Ok(project) => project,
+        Err(result) => return result,
+    };
+    let validated = match validate_managed_record(policy, project, start) {
+        Ok(validated) => validated,
+        Err(result) => return result,
+    };
+    if let Err(error) = reject_suspicious_git_attributes(&validated.worktree) {
+        return managed_worktree_error(
+            start,
+            error,
+            false,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            None,
+        );
+    }
+    let author_name = match payload.author_name {
+        None => "WebCodex".to_string(),
+        Some(value) if valid_git_identity(&value) => value,
+        Some(_) => {
+            return managed_worktree_error(
+                start,
+                "invalid_request",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            )
+        }
+    };
+    let author_email = match payload.author_email {
+        None => "webcodex@localhost".to_string(),
+        Some(value) if valid_git_identity(&value) && value.contains('@') => value,
+        Some(_) => {
+            return managed_worktree_error(
+                start,
+                "invalid_request",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            )
+        }
+    };
+    let committer_name = match payload.committer_name {
+        None => author_name.clone(),
+        Some(value) if valid_git_identity(&value) => value,
+        Some(_) => {
+            return managed_worktree_error(
+                start,
+                "invalid_request",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            )
+        }
+    };
+    let committer_email = match payload.committer_email {
+        None => author_email.clone(),
+        Some(value) if valid_git_identity(&value) && value.contains('@') => value,
+        Some(_) => {
+            return managed_worktree_error(
+                start,
+                "invalid_request",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            )
+        }
+    };
+    let commit_message = match payload.commit_message {
+        None => "Integrate managed worktree".to_string(),
+        Some(value) if !value.trim().is_empty() && value.len() <= 4096 && !value.contains('\0') => {
+            value
+        }
+        Some(_) => {
+            return managed_worktree_error(
+                start,
+                "invalid_request",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            )
+        }
+    };
+    let current_source_head = match hardened_git_text(
+        &validated.source,
+        &validated.source_git,
+        &["rev-parse", "HEAD"],
+    ) {
+        Ok(head) => head,
+        Err(_) => {
+            return managed_worktree_error(
+                start,
+                "worktree_git_failed",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            )
+        }
+    };
+    if current_source_head != expected_base_sha {
+        return structured_project_error_cmd(
+            start,
+            "managed_worktree_base_drift",
+            false,
+            serde_json::json!({
+                "expected_base_sha": expected_base_sha,
+                "current_source_head": current_source_head,
+                "base_ref": validated.base_ref,
+                "base_sha": validated.base_sha,
+            }),
+        );
+    }
+    let source_dirty = match hardened_git_text(
+        &validated.source,
+        &validated.source_git,
+        &["status", "--porcelain"],
+    ) {
+        Ok(status) => !status.is_empty(),
+        Err(_) => {
+            return managed_worktree_error(
+                start,
+                "source_git_status_failed",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            )
+        }
+    };
+    if source_dirty {
+        return managed_worktree_error(
+            start,
+            "managed_worktree_source_dirty",
+            false,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(true),
+        );
+    }
+    let worktree_head = match hardened_git_text(
+        &validated.worktree,
+        &validated.worktree_git_dir,
+        &["rev-parse", "HEAD"],
+    ) {
+        Ok(head) => head,
+        Err(_) => {
+            return managed_worktree_error(
+                start,
+                "worktree_git_failed",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                Some(false),
+            )
+        }
+    };
+    let ancestor = run_hardened_git(
+        &validated.worktree,
+        &validated.worktree_git_dir,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &validated.base_sha,
+            &worktree_head,
+        ],
+        MANAGED_WORKTREE_GIT_TIMEOUT,
+        &[],
+    );
+    if !matches!(ancestor, Ok(output) if output.status.success()) {
+        return managed_worktree_error(
+            start,
+            "managed_worktree_recovery_conflict",
+            false,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(false),
+        );
+    }
+    let worktree_status = match hardened_git_text(
+        &validated.worktree,
+        &validated.worktree_git_dir,
+        &["status", "--porcelain"],
+    ) {
+        Ok(status) => status,
+        Err(_) => {
+            return managed_worktree_error(
+                start,
+                "worktree_git_failed",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                Some(false),
+            )
+        }
+    };
+    let commit_sha = if !worktree_status.is_empty() {
+        let add_output = run_hardened_git(
+            &validated.worktree,
+            &validated.worktree_git_dir,
+            &["add", "-A"],
+            MANAGED_WORKTREE_GIT_TIMEOUT,
+            &[],
+        );
+        if !matches!(add_output, Ok(output) if output.status.success()) {
+            return managed_worktree_error(
+                start,
+                "managed_worktree_commit_failed",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                Some(false),
+            );
+        }
+        let identity_env = vec![
+            ("GIT_AUTHOR_NAME".to_string(), OsString::from(&author_name)),
+            (
+                "GIT_AUTHOR_EMAIL".to_string(),
+                OsString::from(&author_email),
+            ),
+            (
+                "GIT_COMMITTER_NAME".to_string(),
+                OsString::from(&committer_name),
+            ),
+            (
+                "GIT_COMMITTER_EMAIL".to_string(),
+                OsString::from(&committer_email),
+            ),
+        ];
+        let commit_output = run_hardened_git(
+            &validated.worktree,
+            &validated.worktree_git_dir,
+            &["commit", "-m", &commit_message],
+            MANAGED_WORKTREE_GIT_TIMEOUT,
+            &identity_env,
+        );
+        if !matches!(commit_output, Ok(output) if output.status.success()) {
+            return managed_worktree_error(
+                start,
+                "managed_worktree_commit_failed",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                Some(false),
+            );
+        }
+        match hardened_git_text(
+            &validated.worktree,
+            &validated.worktree_git_dir,
+            &["rev-parse", "HEAD"],
+        ) {
+            Ok(sha) => sha,
+            Err(_) => {
+                return managed_worktree_error(
+                    start,
+                    "managed_worktree_commit_failed",
+                    false,
+                    Some(&validated.base_ref),
+                    Some(&validated.base_sha),
+                    Some(false),
+                )
+            }
+        }
+    } else {
+        worktree_head
+    };
+    if commit_sha == expected_base_sha {
+        return managed_worktree_error(
+            start,
+            "managed_worktree_no_changes",
+            false,
+            Some(&validated.base_ref),
+            Some(&validated.base_sha),
+            Some(false),
+        );
+    }
+    let merge_output = run_hardened_git(
+        &validated.source,
+        &validated.source_git,
+        &["merge", "--ff-only", &commit_sha],
+        MANAGED_WORKTREE_GIT_TIMEOUT,
+        &[],
+    );
+    if !matches!(merge_output, Ok(output) if output.status.success()) {
+        let current_source_head = hardened_git_text(
+            &validated.source,
+            &validated.source_git,
+            &["rev-parse", "HEAD"],
+        )
+        .ok();
+        if current_source_head.as_deref() != Some(expected_base_sha.as_str()) {
+            return structured_project_error_cmd(
+                start,
+                "managed_worktree_base_drift",
+                false,
+                serde_json::json!({
+                    "expected_base_sha": &expected_base_sha,
+                    "current_source_head": current_source_head,
+                    "base_ref": &validated.base_ref,
+                    "base_sha": &validated.base_sha,
+                }),
+            );
+        }
+        let status_before_abort = hardened_git_text(
+            &validated.source,
+            &validated.source_git,
+            &["status", "--porcelain"],
+        )
+        .ok();
+        if status_before_abort
+            .as_deref()
+            .is_some_and(|status| !status.is_empty())
+        {
+            let _ = run_hardened_git(
+                &validated.source,
+                &validated.source_git,
+                &["merge", "--abort"],
+                MANAGED_WORKTREE_GIT_TIMEOUT,
+                &[],
+            );
+        }
+        let source_head_after = hardened_git_text(
+            &validated.source,
+            &validated.source_git,
+            &["rev-parse", "HEAD"],
+        )
+        .ok();
+        let status_after = hardened_git_text(
+            &validated.source,
+            &validated.source_git,
+            &["status", "--porcelain"],
+        )
+        .ok();
+        let rollback_ok = source_head_after.as_deref() == Some(expected_base_sha.as_str())
+            && status_after.as_deref() == Some("");
+        if !rollback_ok {
+            return structured_project_error_cmd(
+                start,
+                "managed_worktree_merge_rollback_failed",
+                true,
+                serde_json::json!({
+                    "expected_base_sha": &expected_base_sha,
+                    "commit_sha": &commit_sha,
+                    "source_head": source_head_after,
+                }),
+            );
+        }
+        return structured_project_error_cmd(
+            start,
+            "managed_worktree_merge_conflict",
+            false,
+            serde_json::json!({
+                "expected_base_sha": &expected_base_sha,
+                "commit_sha": &commit_sha,
+            }),
+        );
+    }
+    let source_head = match hardened_git_text(
+        &validated.source,
+        &validated.source_git,
+        &["rev-parse", "HEAD"],
+    ) {
+        Ok(head) if head == commit_sha => head,
+        _ => {
+            return structured_project_error_cmd(
+                start,
+                "managed_worktree_integration_unverified",
+                true,
+                serde_json::json!({
+                    "expected_base_sha": expected_base_sha,
+                    "commit_sha": commit_sha,
+                }),
+            )
+        }
+    };
+    let mut removed = match remove_validated_managed_worktree(
+        start,
+        project_registry_dir,
+        client_id,
+        &validated,
+        false,
+        false,
+    ) {
+        Ok(value) => value,
+        Err(result) => return result,
+    };
+    if let Some(object) = removed.as_object_mut() {
+        object.insert(
+            "outcome".to_string(),
+            serde_json::Value::String("managed_worktree_integrated".to_string()),
+        );
+        object.insert(
+            "commit_sha".to_string(),
+            serde_json::Value::String(commit_sha.clone()),
+        );
+        object.insert(
+            "source_head".to_string(),
+            serde_json::Value::String(source_head),
+        );
+        object.insert("integrated".to_string(), serde_json::Value::Bool(true));
+    }
+    ok_cmd(start, removed)
+}
+
 /// Internal Server↔Runner operation that owns Git/ref/path semantics for managed
 /// worktrees. It is intentionally not model-visible; successful output is fed
 /// back through the ordinary registered runtime Project authority path.
+pub(crate) fn handle_managed_worktree_lifecycle_operation(
+    policy: &RunnerPolicy,
+    project_registry_dir: &Path,
+    client_id: &str,
+    operation: &RunnerProjectOperation,
+) -> CommandResult {
+    let start = Instant::now();
+    let _registry_guard = match project_registry_write_lock().lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return managed_worktree_error(start, "operation_failed", false, None, None, None)
+        }
+    };
+    let payload = match serde_json::from_str::<serde_json::Value>(&operation.payload)
+        .ok()
+        .and_then(|payload| payload.as_object().cloned())
+    {
+        Some(payload) => payload,
+        None => return managed_worktree_error(start, "invalid_request", false, None, None, None),
+    };
+    match operation.kind {
+        RunnerProjectOperationKind::RemoveManagedWorktree => handle_remove_managed_worktree_locked(
+            start,
+            policy,
+            project_registry_dir,
+            client_id,
+            &payload,
+        ),
+        RunnerProjectOperationKind::PruneManagedWorktrees => handle_prune_managed_worktrees_locked(
+            start,
+            policy,
+            project_registry_dir,
+            client_id,
+            &payload,
+        ),
+        RunnerProjectOperationKind::IntegrateManagedWorktree => {
+            handle_integrate_managed_worktree_locked(
+                start,
+                policy,
+                project_registry_dir,
+                client_id,
+                &payload,
+            )
+        }
+        _ => managed_worktree_error(start, "unsupported_runner_version", false, None, None, None),
+    }
+}
+
 pub(crate) fn handle_prepare_managed_worktree_operation(
     policy: &RunnerPolicy,
     project_registry_dir: &Path,
@@ -627,12 +2440,14 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
             return managed_worktree_error(start, "invalid_request", false, None, None, None)
         }
     };
-    let expected_field_counts = if granted_roots.is_some() {
-        [5usize, 7]
-    } else {
-        [4usize, 6]
-    };
-    if !expected_field_counts.contains(&payload.len()) {
+    let has_branch_name = payload.contains_key("branch_name");
+    let has_expected_source_identity = payload.contains_key("expected_source_project_id")
+        || payload.contains_key("expected_source_root_fingerprint");
+    let expected_len = 4
+        + usize::from(granted_roots.is_some())
+        + usize::from(has_branch_name)
+        + 2 * usize::from(has_expected_source_identity);
+    if payload.len() != expected_len {
         return managed_worktree_error(start, "invalid_request", false, None, None, None);
     }
     let Some(path) = payload
@@ -681,6 +2496,20 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
             None,
             None,
         );
+    };
+    let branch_name = match payload.get("branch_name") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) if safe_branch_name(value) => Some(value.clone()),
+        Some(_) => {
+            return managed_worktree_error(
+                start,
+                "invalid_branch_name",
+                false,
+                Some(&base_ref),
+                None,
+                None,
+            )
+        }
     };
     let expected_source_identity = match (
         payload.get("expected_source_project_id"),
@@ -769,6 +2598,11 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
             );
         }
     }
+    if let Ok(source_git) = non_reparse_directory(&source.join(".git")) {
+        if let Err(error) = reject_suspicious_source_config(&source_git.join("config")) {
+            return managed_worktree_error(start, error, false, Some(&base_ref), None, None);
+        }
+    }
     let source_root = match managed_worktree_git_text(&source, &["rev-parse", "--show-toplevel"])
         .ok()
         .and_then(|root| canonicalize_existing(Path::new(&root)).ok())
@@ -785,6 +2619,14 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
             )
         }
     };
+    if let Ok(source_git) = non_reparse_directory(&source_root.join(".git")) {
+        if let Err(error) = reject_suspicious_source_config(&source_git.join("config")) {
+            return managed_worktree_error(start, error, false, Some(&base_ref), None, None);
+        }
+    }
+    if let Err(error) = reject_suspicious_git_attributes(&source_root) {
+        return managed_worktree_error(start, error, false, Some(&base_ref), None, None);
+    }
     let source_dirty = match managed_worktree_git_text(&source_root, &["status", "--porcelain"]) {
         Ok(status) => !status.is_empty(),
         Err(_) => {
@@ -945,6 +2787,16 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
                 Some(source_dirty),
             );
         }
+        if let Err(error) = validate_hardened_worktree_git(&existing, &source_root) {
+            return managed_worktree_error(
+                start,
+                error,
+                true,
+                Some(&base_ref),
+                Some(&base_sha),
+                Some(source_dirty),
+            );
+        }
         existing
     } else {
         match source_mentions_worktree_path(&source_root, &destination) {
@@ -970,19 +2822,50 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
                 )
             }
         }
+        let source_git = match non_reparse_directory(&source_root.join(".git")) {
+            Ok(path) => path,
+            Err(error) => {
+                return managed_worktree_error(
+                    start,
+                    error,
+                    false,
+                    Some(&base_ref),
+                    Some(&base_sha),
+                    Some(source_dirty),
+                )
+            }
+        };
         let destination_string = managed_worktree_git_cli_path(&destination);
-        let add_result = run_git_bounded(
-            &source_root,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                destination_string.as_str(),
-                base_sha.as_str(),
-            ],
-            MANAGED_WORKTREE_GIT_TIMEOUT,
-            None,
-        );
+        let add_result = if let Some(branch_name) = branch_name.as_deref() {
+            run_hardened_git(
+                &source_root,
+                &source_git,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch_name,
+                    destination_string.as_str(),
+                    base_sha.as_str(),
+                ],
+                MANAGED_WORKTREE_GIT_TIMEOUT,
+                &[],
+            )
+        } else {
+            run_hardened_git(
+                &source_root,
+                &source_git,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    destination_string.as_str(),
+                    base_sha.as_str(),
+                ],
+                MANAGED_WORKTREE_GIT_TIMEOUT,
+                &[],
+            )
+        };
         match &add_result {
             Ok(output) if output.status.success() => created_worktree = true,
             Ok(_) if !destination.exists() => {
@@ -1078,6 +2961,16 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
             return managed_worktree_error(
                 start,
                 "managed_worktree_recovery_conflict",
+                true,
+                Some(&base_ref),
+                Some(&base_sha),
+                Some(source_dirty),
+            );
+        }
+        if let Err(error) = validate_hardened_worktree_git(&worktree, &source_root) {
+            return managed_worktree_error(
+                start,
+                error,
                 true,
                 Some(&base_ref),
                 Some(&base_sha),
@@ -1243,4 +3136,674 @@ pub(crate) fn handle_prepare_managed_worktree_operation(
         true,
         true,
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "wc-managed-worktree-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn worktree_layout(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let source = root.join("source");
+        let source_git = source.join(".git");
+        let gitdir = source_git.join("worktrees").join("w1");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        (source, worktree, gitdir)
+    }
+
+    #[test]
+    fn hardened_worktree_validation_accepts_exact_layout_and_rejects_tampering() {
+        let root = temp_root("validate");
+        let (_source, worktree, gitdir) = worktree_layout(&root);
+        let (canonical_worktree, source_git, canonical_gitdir) =
+            validate_hardened_worktree_git(&worktree, &root.join("source")).unwrap();
+        assert_eq!(
+            canonical_worktree,
+            std::fs::canonicalize(&worktree).unwrap()
+        );
+        assert_eq!(
+            source_git,
+            std::fs::canonicalize(root.join("source").join(".git")).unwrap()
+        );
+        assert_eq!(canonical_gitdir, std::fs::canonicalize(&gitdir).unwrap());
+
+        std::fs::write(gitdir.join("commondir"), "../..\r\n").unwrap();
+        assert!(validate_hardened_worktree_git(&worktree, &root.join("source")).is_err());
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+
+        std::fs::write(worktree.join(".git"), "gitdir: ../elsewhere\n").unwrap();
+        assert!(validate_hardened_worktree_git(&worktree, &root.join("source")).is_err());
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+
+        std::fs::write(
+            gitdir.join("config.worktree"),
+            "[core]\n\thooksPath = evil\n",
+        )
+        .unwrap();
+        assert_eq!(
+            validate_hardened_worktree_git(&worktree, &root.join("source")),
+            Err("unsafe_git_config")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn config_worktree_allowlist_rejects_unsafe_sections_and_keys() {
+        let root = temp_root("config");
+        let path = root.join("config.worktree");
+        std::fs::write(
+            &path,
+            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+        assert_eq!(reject_suspicious_config_worktree(&path), Ok(()));
+
+        for body in [
+            "[core]\n\thooksPath = .githooks\n",
+            "[include]\n\tpath = other\n",
+            "[core]\n\tsshCommand = evil\n",
+            "[extensions]\n\tobjectFormat = sha256\n",
+            "not a key value line\n",
+        ] {
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(
+                reject_suspicious_config_worktree(&path),
+                Err("unsafe_git_config"),
+                "body: {body}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reject_suspicious_config_worktree(&path), Ok(()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rules_tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_payload_branch_and_identity_rules_fail_closed() {
+        let mut payload = serde_json::Map::new();
+        payload.insert("project_id".into(), serde_json::json!("project"));
+        assert!(parse_lifecycle_payload::<RemoveManagedWorktreePayload>(&payload).is_some());
+        payload.insert("unexpected".into(), serde_json::json!(true));
+        assert!(parse_lifecycle_payload::<RemoveManagedWorktreePayload>(&payload).is_none());
+
+        for valid in ["feature/x", "release-1.2", "fix_bug"] {
+            assert!(safe_branch_name(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            " has-space",
+            "trailing-dot.",
+            "two..dots",
+            "line\nbreak",
+            "colon:ref",
+            "back\\slash",
+            "@{-1}",
+            "-leading-dash",
+            "end.lock",
+            "dot.",
+        ] {
+            assert!(!safe_branch_name(invalid), "{invalid}");
+        }
+        assert!(valid_commit_sha(&"a".repeat(40)));
+        assert!(valid_commit_sha(&"0123456789abcdef".repeat(4)));
+        assert!(!valid_commit_sha(&"a".repeat(39)));
+        assert!(!valid_commit_sha(&"g".repeat(40)));
+        assert!(valid_git_identity("Operator Name"));
+        assert!(!valid_git_identity(""));
+        assert!(!valid_git_identity("bad\nname"));
+        assert!(!valid_git_identity(&"x".repeat(257)));
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "wc-managed-hardening-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn suspicious_source_config_keys_and_attributes_fail_closed() {
+        let root = temp_root("config");
+        let config = root.join("config");
+        for body in [
+            "[include]\n\tpath = evil\n",
+            "[includeIf \"gitdir:/\"]\n\tpath = evil\n",
+            "[core]\n\thooksPath = .githooks\n",
+            "[core]\n\tfsmonitor = evil\n",
+            "[core]\n\tsshCommand = evil\n",
+            "[core]\n\teditor = evil\n",
+            "[core]\n\tpager = evil\n",
+            "[diff]\n\texternal = evil\n",
+            "[credential]\n\thelper = store\n",
+            "[filter \"lfs\"]\n\tclean = evil\n",
+            "[filter \"lfs\"]\n\tsmudge = evil\n",
+            "[merge \"custom\"]\n\tdriver = evil\n",
+        ] {
+            std::fs::write(&config, body).unwrap();
+            assert_eq!(
+                reject_suspicious_source_config(&config),
+                Err("unsafe_git_config"),
+                "body: {body}"
+            );
+        }
+        std::fs::write(
+            &config,
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n[remote \"origin\"]\n\turl = https://example.invalid/repo\n",
+        )
+        .unwrap();
+        assert_eq!(reject_suspicious_source_config(&config), Ok(()));
+        std::fs::remove_file(&config).unwrap();
+        assert_eq!(reject_suspicious_source_config(&config), Ok(()));
+
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let attributes = worktree.join(".gitattributes");
+        for body in [
+            "*.txt filter=evil\n",
+            "*.txt diff=custom\n",
+            "*.txt merge=custom\n",
+            "*.txt filter\n",
+        ] {
+            std::fs::write(&attributes, body).unwrap();
+            assert_eq!(
+                reject_suspicious_git_attributes(&worktree),
+                Err("unsafe_git_attributes"),
+                "body: {body}"
+            );
+        }
+        std::fs::write(&attributes, "*.txt text=auto\n*.png binary\n").unwrap();
+        assert_eq!(reject_suspicious_git_attributes(&worktree), Ok(()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_integration_tests {
+    use super::super::catalog::resolve_git_executable;
+    use super::*;
+    use webcodex_core::runner_operation::{RunnerProjectOperation, RunnerProjectOperationKind};
+
+    struct GitFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        source: PathBuf,
+        registry: PathBuf,
+        policy: RunnerPolicy,
+    }
+
+    fn test_git(cwd: &Path, args: &[&str]) -> String {
+        let executable = resolve_git_executable().expect("trusted git executable");
+        let mut command = std::process::Command::new(executable);
+        command.args(args).current_dir(cwd).env_clear();
+        for key in ["SystemRoot", "PATH", "TEMP", "TMP", "HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let output = command.output().expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn fixture() -> GitFixture {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        test_git(&source, &["init", "-b", "main"]);
+        test_git(&source, &["config", "user.email", "test@example.com"]);
+        test_git(&source, &["config", "user.name", "Test Operator"]);
+        std::fs::write(source.join("README.md"), "base\n").unwrap();
+        test_git(&source, &["add", "-A"]);
+        test_git(&source, &["commit", "-m", "initial"]);
+        let registry = root.join("registry");
+        std::fs::create_dir_all(&registry).unwrap();
+        let source_toml = build_project_toml_with_registration_source(
+            "source",
+            "Source",
+            source.to_str().unwrap(),
+            None,
+            &None,
+            true,
+        );
+        std::fs::write(registry.join("source.toml"), source_toml).unwrap();
+        let mut policy = RunnerPolicy::default();
+        policy.allowed_roots = vec![root.clone()];
+        policy.allow_cwd_anywhere = false;
+        GitFixture {
+            _temp: temp,
+            root,
+            source,
+            registry,
+            policy,
+        }
+    }
+
+    fn prepare_payload(
+        source: &Path,
+        operation_id: &str,
+        branch_name: Option<&str>,
+        extra: Option<(&str, &str)>,
+        grant: bool,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "path": source.to_str().unwrap(),
+            "base_ref": "HEAD",
+            "operation_id": operation_id,
+            "resume_project_id": serde_json::Value::Null,
+        });
+        if let Some(branch_name) = branch_name {
+            payload["branch_name"] = serde_json::json!(branch_name);
+        }
+        if let Some((project_id, fingerprint)) = extra {
+            payload["expected_source_project_id"] = serde_json::json!(project_id);
+            payload["expected_source_root_fingerprint"] = serde_json::json!(fingerprint);
+        }
+        if grant {
+            payload["project_root_scopes"] =
+                serde_json::json!([source.parent().unwrap().to_string_lossy()]);
+        }
+        payload
+    }
+
+    fn call_prepare(
+        fixture: &GitFixture,
+        payload: serde_json::Value,
+    ) -> (CommandResult, serde_json::Value) {
+        let result = handle_prepare_managed_worktree_operation(
+            &fixture.policy,
+            &fixture.registry,
+            "test-client",
+            &RunnerProjectOperation {
+                kind: RunnerProjectOperationKind::PrepareManagedWorktree,
+                payload: payload.to_string(),
+            },
+        );
+        let value = serde_json::from_str(result.stdout.as_deref().unwrap_or("null"))
+            .unwrap_or(serde_json::Value::Null);
+        (result, value)
+    }
+
+    fn prepare_ok(fixture: &GitFixture, operation_id: &str) -> serde_json::Value {
+        let (result, value) = call_prepare(
+            fixture,
+            prepare_payload(&fixture.source, operation_id, None, None, false),
+        );
+        assert_eq!(result.exit_code, Some(0), "{result:?} {value:?}");
+        value
+    }
+
+    fn call_lifecycle(
+        fixture: &GitFixture,
+        kind: RunnerProjectOperationKind,
+        payload: serde_json::Value,
+    ) -> (CommandResult, serde_json::Value) {
+        let result = handle_managed_worktree_lifecycle_operation(
+            &fixture.policy,
+            &fixture.registry,
+            "test-client",
+            &RunnerProjectOperation {
+                kind,
+                payload: payload.to_string(),
+            },
+        );
+        let value = serde_json::from_str(result.stdout.as_deref().unwrap_or("null"))
+            .unwrap_or(serde_json::Value::Null);
+        (result, value)
+    }
+
+    fn project_identity(output: &serde_json::Value) -> (String, String) {
+        (
+            output["agent_project_id"].as_str().unwrap().to_string(),
+            output["path"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn prepare_accepts_branch_and_old_four_five_six_seven_field_payloads() {
+        let fixture = fixture();
+        let fingerprint = project_root_fingerprint(&fixture.source);
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let (result, output) = call_prepare(
+            &fixture,
+            prepare_payload(
+                &fixture.source,
+                &operation_id,
+                Some("feature/branch-name"),
+                None,
+                false,
+            ),
+        );
+        assert_eq!(result.exit_code, Some(0), "{result:?} {output:?}");
+        assert_eq!(output["outcome"], "managed_worktree_created");
+        assert_eq!(output["base_ref"], "HEAD");
+        let worktree = output["path"].as_str().unwrap();
+        let branch = test_git(Path::new(worktree), &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(branch, "feature/branch-name");
+
+        for (extra, grant) in [
+            (None, false),
+            (Some(("source", fingerprint.as_str())), false),
+            (None, true),
+            (Some(("source", fingerprint.as_str())), true),
+        ] {
+            let operation_id = uuid::Uuid::new_v4().to_string();
+            let (result, output) = call_prepare(
+                &fixture,
+                prepare_payload(&fixture.source, &operation_id, None, extra, grant),
+            );
+            assert_eq!(result.exit_code, Some(0), "{result:?} {output:?}");
+        }
+        assert!(fixture.root.join(".webcodex-worktrees").is_dir());
+    }
+
+    #[test]
+    fn integrate_advances_source_head_tree_and_rejects_drift_and_suspicious_inputs() {
+        let fixture = fixture();
+        let base_sha = test_git(&fixture.source, &["rev-parse", "HEAD"]);
+
+        // Lease state not integrating is rejected before any Git mutation.
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        std::fs::write(Path::new(&worktree).join("feature.txt"), "integrated\n").unwrap();
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "active",
+            }),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("managed_worktree_lease_not_integrating")
+        );
+        assert_eq!(test_git(&fixture.source, &["rev-parse", "HEAD"]), base_sha);
+
+        // Expected verification snapshot is unsupported in Wave 0 and fails closed.
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+                "expected_tree_snapshot_sha256": "a".repeat(64),
+            }),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("unsupported_verification_snapshot")
+        );
+
+        // Suspicious worktree .gitattributes fails closed.
+        std::fs::write(
+            Path::new(&worktree).join(".gitattributes"),
+            "*.txt filter=evil\n",
+        )
+        .unwrap();
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+            }),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("unsafe_git_attributes")
+        );
+        std::fs::remove_file(Path::new(&worktree).join(".gitattributes")).unwrap();
+
+        // Successful integration advances source HEAD and working tree.
+        let (result, output) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+                "commit_message": "Integrate feature",
+                "author_name": "Test Author",
+                "author_email": "author@example.com",
+            }),
+        );
+        assert_eq!(result.exit_code, Some(0), "{result:?} {output:?}");
+        let commit_sha = output["commit_sha"].as_str().unwrap();
+        assert_eq!(
+            test_git(&fixture.source, &["rev-parse", "HEAD"]),
+            commit_sha
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.source.join("feature.txt")).unwrap(),
+            "integrated\n"
+        );
+        assert!(!Path::new(&worktree).exists());
+
+        // Concurrent source commit returns base drift and preserves that commit.
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        let expected_base = prepared["base_sha"].as_str().unwrap().to_string();
+        std::fs::write(Path::new(&worktree).join("drifting.txt"), "from worktree\n").unwrap();
+        std::fs::write(fixture.source.join("concurrent.txt"), "concurrent\n").unwrap();
+        test_git(&fixture.source, &["add", "concurrent.txt"]);
+        test_git(
+            &fixture.source,
+            &["commit", "-m", "concurrent source commit"],
+        );
+        let concurrent_head = test_git(&fixture.source, &["rev-parse", "HEAD"]);
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": expected_base,
+                "lease_state": "integrating",
+            }),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("managed_worktree_base_drift")
+        );
+        assert_eq!(
+            test_git(&fixture.source, &["rev-parse", "HEAD"]),
+            concurrent_head
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.source.join("concurrent.txt")).unwrap(),
+            "concurrent\n"
+        );
+        assert!(Path::new(&worktree).exists());
+    }
+
+    #[test]
+    fn remove_and_prune_enforce_dirty_force_live_orphan_and_identity_contracts() {
+        let fixture = fixture();
+        // Clean removal succeeds.
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        let (result, output) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::RemoveManagedWorktree,
+            serde_json::json!({"project_id": project_id, "path": worktree}),
+        );
+        assert_eq!(result.exit_code, Some(0), "{result:?} {output:?}");
+        assert_eq!(output["removed"], true);
+        assert!(!Path::new(&worktree).exists());
+
+        // Dirty removal requires force.
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        std::fs::write(Path::new(&worktree).join("dirty.txt"), "dirty\n").unwrap();
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::RemoveManagedWorktree,
+            serde_json::json!({"project_id": project_id, "path": worktree}),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("managed_worktree_dirty")
+        );
+        assert!(Path::new(&worktree).exists());
+        let (result, output) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::RemoveManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "force_discard_cancelled": true,
+            }),
+        );
+        assert_eq!(result.exit_code, Some(0), "{result:?} {output:?}");
+        assert!(!Path::new(&worktree).exists());
+
+        // Prune preserves live active worktree and removes missing-on-disk orphan with aligned IDs.
+        let live = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (_live_id, live_path) = project_identity(&live);
+        let orphan = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (orphan_id, orphan_path) = project_identity(&orphan);
+        std::fs::remove_dir_all(&orphan_path).unwrap();
+        let (result, output) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::PruneManagedWorktrees,
+            serde_json::json!({"source_path": fixture.source.to_string_lossy()}),
+        );
+        assert_eq!(result.exit_code, Some(0), "{result:?} {output:?}");
+        let removed = output["removed"].as_array().unwrap();
+        assert_eq!(removed.len(), 1, "{output:?}");
+        assert_eq!(removed[0]["agent_project_id"], orphan_id);
+        assert_eq!(removed[0]["id"], format!("agent:test-client:{orphan_id}"));
+        assert!(!fixture.registry.join(format!("{orphan_id}.toml")).exists());
+        assert!(Path::new(&live_path).exists());
+        assert!(fixture
+            .registry
+            .join(format!(
+                "{}.toml",
+                live["agent_project_id"].as_str().unwrap()
+            ))
+            .exists());
+    }
+
+    #[test]
+    fn suspicious_source_config_and_worktree_config_fail_closed() {
+        let fixture = fixture();
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        let base_sha = prepared["base_sha"].as_str().unwrap().to_string();
+        let gitdir = Path::new(&worktree).parent().unwrap().join(".unused");
+        let _ = gitdir;
+        let source_config = fixture.source.join(".git").join("config");
+        let original = std::fs::read_to_string(&source_config).unwrap();
+        std::fs::write(
+            &source_config,
+            format!("{original}\n[core]\n\thooksPath = evil\n"),
+        )
+        .unwrap();
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+            }),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("unsafe_git_config")
+        );
+        std::fs::write(&source_config, original).unwrap();
+
+        let worktree_gitdir = fixture.source.join(".git").join("worktrees");
+        for entry in std::fs::read_dir(&worktree_gitdir).unwrap().flatten() {
+            let config_worktree = entry.path().join("config.worktree");
+            if entry.path().is_dir() {
+                std::fs::write(&config_worktree, "[core]\n\tfsmonitor = evil\n").unwrap();
+                let (result, error) = call_lifecycle(
+                    &fixture,
+                    RunnerProjectOperationKind::RemoveManagedWorktree,
+                    serde_json::json!({"project_id": project_id, "path": worktree}),
+                );
+                assert_ne!(result.exit_code, Some(0));
+                assert_eq!(
+                    error["error_code"]
+                        .as_str()
+                        .or_else(|| error["error_kind"].as_str()),
+                    Some("unsafe_git_config")
+                );
+                let _ = std::fs::remove_file(&config_worktree);
+                break;
+            }
+        }
+    }
 }

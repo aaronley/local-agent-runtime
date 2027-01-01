@@ -28,11 +28,13 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeleteAppContainerProfile,
+    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, FreeSid, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    AllocateAndInitializeSid, EqualSid, FreeSid, GetAce, GetSecurityDescriptorControl, ACL,
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, SID_IDENTIFIER_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -135,6 +137,9 @@ fn appcontainer_options(
             readonly_roots,
             allow_network: false,
             journal_dir: Some(journal_dir),
+            protect_git_metadata: false,
+            source_git_dir: None,
+            git_protection_error: None,
         }),
     }
 }
@@ -386,6 +391,9 @@ fn gate1_fail_closed_require_os_sandbox() {
             readonly_roots: vec![],
             allow_network: false,
             journal_dir: Some(journal.clone()),
+            protect_git_metadata: false,
+            source_git_dir: None,
+            git_protection_error: None,
         }),
     };
     let error = ManagedChild::spawn_with_policy(&mut cmd, options).unwrap_err();
@@ -561,6 +569,140 @@ unsafe fn acl_contains_sid(path: &Path, sid: PSID) -> bool {
     found
 }
 
+unsafe fn set_dacl_protected_flag(path: &Path, protected: bool) -> Result<(), String> {
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(format!("GetNamedSecurityInfoW error {err}"));
+    }
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as HLOCAL) };
+            }
+        }
+    }
+    let _descriptor_guard = LocalGuard(descriptor);
+    let control = DACL_SECURITY_INFORMATION
+        | if protected {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    let err = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            control,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if err != 0 {
+        return Err(format!("SetNamedSecurityInfoW error {err}"));
+    }
+    Ok(())
+}
+
+unsafe fn dacl_is_protected(path: &Path) -> bool {
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if err != 0 || descriptor.is_null() {
+        return false;
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    let ok = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    unsafe { LocalFree(descriptor as HLOCAL) };
+    ok != 0 && (control & SE_DACL_PROTECTED) != 0
+}
+
+fn setup_shared_source_fixture(run: &RunDir, broad_sid: PSID) -> (PathBuf, PathBuf) {
+    let source = run.path.join("source");
+    fs::create_dir_all(&source).unwrap();
+    unsafe {
+        modify_named_dacl(
+            &source,
+            broad_sid,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            GRANT_ACCESS,
+        )
+    }
+    .expect("grant broad package ACE on source");
+    let source_git_plain = source.join(".git");
+    fs::create_dir_all(source_git_plain.join("objects")).unwrap();
+    fs::create_dir_all(source_git_plain.join("refs").join("heads")).unwrap();
+    unsafe {
+        modify_named_dacl(
+            &source_git_plain,
+            broad_sid,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            GRANT_ACCESS,
+        )
+    }
+    .expect("grant explicit broad package ACE on source .git");
+    fs::write(source_git_plain.join("objects").join("obj.txt"), "obj").unwrap();
+    let source_git = fs::canonicalize(&source_git_plain).unwrap();
+    (source, source_git)
+}
+
+fn spawn_live_git_helper(
+    helper: &Path,
+    worktree: &Path,
+    readonly_bin: &Path,
+    journal: &Path,
+    source_git: &Path,
+) -> ManagedChild {
+    let mut cmd = Command::new(helper);
+    cmd.args(["sleep", "30"])
+        .current_dir(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let options = appcontainer_git_options(worktree, readonly_bin, journal, Some(source_git));
+    ManagedChild::spawn_with_policy(&mut cmd, options).expect("spawn live git helper")
+}
+
+fn journal_profile(journal_dir: &Path) -> String {
+    let (_path, body) = read_live_journal(journal_dir);
+    body.lines()
+        .find_map(|line| line.strip_prefix("profile="))
+        .expect("journal profile")
+        .trim()
+        .to_string()
+}
+
 #[test]
 fn gate1_sweep_orphaned_sandboxes_cleans_profile_ace_and_temp_without_dacl_corruption() {
     let run = RunDir::create("gate1-sweep");
@@ -714,6 +856,9 @@ fn gate3_job_object_limits_and_fork_cap() {
             readonly_roots: vec![],
             allow_network: true,
             journal_dir: None,
+            protect_git_metadata: false,
+            source_git_dir: None,
+            git_protection_error: None,
         }),
     };
 
@@ -851,6 +996,9 @@ fn restricted_token_reports_honest_enforcement_level() {
             readonly_roots: vec![],
             allow_network: true,
             journal_dir: None,
+            protect_git_metadata: false,
+            source_git_dir: None,
+            git_protection_error: None,
         }),
     };
     let mut cmd = Command::new(&helper);
@@ -1418,6 +1566,9 @@ fn gate1_appcontainer_powershell_streaming_read_and_stdin_pipe_eof() {
                 readonly_roots: Vec::new(),
                 allow_network: false,
                 journal_dir: Some(journal.clone()),
+                protect_git_metadata: false,
+                source_git_dir: None,
+                git_protection_error: None,
             }),
         };
         let mut child = ManagedChild::spawn_with_policy(&mut cmd, options)
@@ -1570,4 +1721,985 @@ fn gate1_appcontainer_powershell_streaming_read_and_stdin_pipe_eof() {
             || err_text.contains("MethodInvocationException"),
         "expected AppContainer UnauthorizedAccessException on stderr, got {err_text:?}"
     );
+}
+
+fn appcontainer_git_options(
+    writable_root: &Path,
+    readonly_root: &Path,
+    journal_dir: &Path,
+    source_git_dir: Option<&Path>,
+) -> SpawnOptions {
+    let mut options = appcontainer_options(
+        vec![writable_root.to_path_buf()],
+        vec![readonly_root.to_path_buf()],
+        journal_dir.to_path_buf(),
+        true,
+    );
+    let spec = options.sandbox.as_mut().expect("sandbox spec");
+    spec.protect_git_metadata = true;
+    spec.source_git_dir = source_git_dir.map(Path::to_path_buf);
+    options
+}
+
+fn probe_git(
+    helper: &Path,
+    cwd: &Path,
+    writable_root: &Path,
+    readonly_root: &Path,
+    journal_dir: &Path,
+    source_git_dir: Option<&Path>,
+    args: &[&str],
+) -> (Option<i32>, String, String) {
+    let mut cmd = Command::new(helper);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let options =
+        appcontainer_git_options(writable_root, readonly_root, journal_dir, source_git_dir);
+    let mut child = ManagedChild::spawn_with_policy(&mut cmd, options).expect("spawn git probe");
+    assert_eq!(
+        child.enforcement_level(),
+        ProcessSandboxEnforcementLevel::WindowsAppContainer,
+        "git probe must run under AppContainer"
+    );
+    let (out, err) = read_all(&mut child);
+    let status = child.wait().expect("wait git probe");
+    (status.code(), out, err)
+}
+
+fn derive_appcontainer_sid(profile: &str) -> SidGuard {
+    let name_w = wide(profile);
+    let mut raw: PSID = std::ptr::null_mut();
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut raw) };
+    assert!(
+        hr >= 0 && !raw.is_null(),
+        "derive profile SID failed: 0x{:08X}",
+        hr as u32
+    );
+    SidGuard(raw)
+}
+
+fn allocate_sid(authority: &SID_IDENTIFIER_AUTHORITY, subauthorities: [u32; 8]) -> SidGuard {
+    let mut sid: PSID = std::ptr::null_mut();
+    let ok = unsafe {
+        AllocateAndInitializeSid(
+            authority,
+            2,
+            subauthorities[0],
+            subauthorities[1],
+            subauthorities[2],
+            subauthorities[3],
+            subauthorities[4],
+            subauthorities[5],
+            subauthorities[6],
+            subauthorities[7],
+            &mut sid,
+        )
+    };
+    assert!(ok != 0 && !sid.is_null(), "AllocateAndInitializeSid failed");
+    SidGuard(sid)
+}
+
+fn read_live_journal(journal_dir: &Path) -> (PathBuf, String) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(entries) = fs::read_dir(journal_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("journal") {
+                    if let Ok(body) = fs::read_to_string(&path) {
+                        if body.lines().any(|line| line.starts_with("profile=")) {
+                            return (path, body);
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "live sandbox journal did not appear in {}",
+        journal_dir.display()
+    );
+}
+
+unsafe fn acl_profile_aces(path: &Path, sid: PSID) -> Vec<(u8, u32)> {
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(
+        err,
+        0,
+        "GetNamedSecurityInfoW failed for {}",
+        path.display()
+    );
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as HLOCAL) };
+            }
+        }
+    }
+    let _descriptor_guard = LocalGuard(descriptor);
+    assert!(!dacl.is_null(), "NULL DACL for {}", path.display());
+    let count = unsafe { (*dacl).AceCount };
+    let mut aces = Vec::new();
+    for index in 0..u32::from(count) {
+        let mut ace: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe { GetAce(dacl, index, &mut ace) };
+        assert!(
+            ok != 0 && !ace.is_null(),
+            "GetAce failed for {}",
+            path.display()
+        );
+        let ace_type = unsafe { *(ace as *const u8) };
+        if ace_type != 0 && ace_type != 1 {
+            continue;
+        }
+        let mask = unsafe { std::ptr::read_unaligned((ace as *const u8).add(4) as *const u32) };
+        let ace_sid = unsafe { (ace as *const u8).add(8) as PSID };
+        if unsafe { EqualSid(ace_sid, sid) } != 0 {
+            aces.push((ace_type, mask));
+        }
+    }
+    aces
+}
+
+unsafe fn acl_first_deny_before_first_allow(path: &Path) -> bool {
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if err != 0 || dacl.is_null() {
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor as HLOCAL) };
+        }
+        return false;
+    }
+    let count = unsafe { (*dacl).AceCount };
+    let mut first_deny = None;
+    let mut first_allow = None;
+    for index in 0..u32::from(count) {
+        let mut ace: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+            continue;
+        }
+        let ace_type = unsafe { *(ace as *const u8) };
+        if ace_type == 1 && first_deny.is_none() {
+            first_deny = Some(index);
+        } else if ace_type == 0 && first_allow.is_none() {
+            first_allow = Some(index);
+        }
+    }
+    unsafe { LocalFree(descriptor as HLOCAL) };
+    match (first_deny, first_allow) {
+        (Some(deny), Some(allow)) => deny < allow,
+        _ => true,
+    }
+}
+
+#[test]
+fn gate5_worktree_git_metadata_isolation_delete_recreate_and_junction_denied() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+
+    let run = RunDir::create("gate5-git");
+    let (bin_dir, helper) = install_helper(&run);
+    let readonly_bin = bin_dir.clone();
+    let worktree = run.path.join("worktree");
+    let source = run.path.join("source");
+    let journal = run.path.join("journal");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::create_dir_all(worktree.join("subdir")).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&journal).unwrap();
+
+    // Grant ALL APPLICATION PACKAGES inheritable read/write/execute on the
+    // source parent so source/.git inherits a broad-package allow ACE. The
+    // sandbox must add an explicit deny ACE for its profile SID on source/.git.
+    let app_pkg_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 15],
+    };
+    let broad_sid = allocate_sid(&app_pkg_authority, [2, 1, 0, 0, 0, 0, 0, 0]);
+    unsafe {
+        modify_named_dacl(
+            &source,
+            broad_sid.0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            GRANT_ACCESS,
+        )
+    }
+    .expect("grant broad package ACE on source");
+
+    let source_git_plain = source.join(".git");
+    fs::create_dir_all(source_git_plain.join("objects")).unwrap();
+    fs::create_dir_all(source_git_plain.join("refs").join("heads")).unwrap();
+    fs::create_dir_all(source_git_plain.join("worktrees").join("w1")).unwrap();
+    fs::write(
+        source_git_plain.join("objects").join("obj.txt"),
+        "source-object",
+    )
+    .unwrap();
+    fs::write(
+        source_git_plain.join("refs").join("heads").join("main"),
+        "ref-main",
+    )
+    .unwrap();
+    fs::write(source_git_plain.join("HEAD"), "ref: refs/heads/main").unwrap();
+
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", source_git_plain.display()),
+    )
+    .unwrap();
+    fs::write(worktree.join("normal.txt"), "original").unwrap();
+    fs::write(worktree.join("subdir").join("child.txt"), "child").unwrap();
+    let link = worktree.join("link");
+    let mklink = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            link.to_str().unwrap(),
+            source_git_plain.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run mklink /J");
+    assert!(mklink.success(), "create junction fixture");
+
+    let source_git = fs::canonicalize(&source_git_plain).unwrap();
+    let source_git_opt = Some(source_git.as_path());
+    let probe = |args: &[&str]| {
+        probe_git(
+            &helper,
+            &worktree,
+            &worktree,
+            &readonly_bin,
+            &journal,
+            source_git_opt,
+            args,
+        )
+    };
+    let expect_denied = |label: &str, args: &[&str]| {
+        let (code, out, err) = probe(args);
+        assert_eq!(
+            code,
+            Some(1),
+            "{label}: expected access denied, out={out:?} err={err:?}"
+        );
+        assert!(
+            out.starts_with("ERR:5:"),
+            "{label}: expected OS error 5, out={out:?} err={err:?}"
+        );
+    };
+
+    // Normal workspace mutation and deletion keep working.
+    let (code, out, err) = probe(&[
+        "probe-write",
+        worktree.join("normal.txt").to_str().unwrap(),
+        "edited",
+    ]);
+    assert_eq!(code, Some(0), "write normal file: out={out:?} err={err:?}");
+    assert_eq!(out, "OK");
+    let (code, out, err) = probe(&[
+        "probe-write",
+        worktree.join("subdir").join("new.txt").to_str().unwrap(),
+        "new",
+    ]);
+    assert_eq!(code, Some(0), "write subdir file: out={out:?} err={err:?}");
+    let (code, out, _) = probe(&[
+        "probe-read",
+        worktree.join("subdir").join("new.txt").to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, "OK:3");
+    let (code, out, err) = probe(&[
+        "probe-remove",
+        worktree.join("subdir").join("new.txt").to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(0), "delete subdir file: out={out:?} err={err:?}");
+    let (code, out, err) = probe(&[
+        "probe-remove",
+        worktree.join("normal.txt").to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(0), "delete normal file: out={out:?} err={err:?}");
+    assert!(!worktree.join("normal.txt").exists());
+
+    // Worktree .git file cannot be read, modified, renamed, unlinked or recreated.
+    expect_denied(
+        "read worktree .git",
+        &["probe-read", worktree.join(".git").to_str().unwrap()],
+    );
+    expect_denied(
+        "write worktree .git",
+        &[
+            "probe-write",
+            worktree.join(".git").to_str().unwrap(),
+            "clobbered",
+        ],
+    );
+    expect_denied(
+        "rename worktree .git",
+        &[
+            "probe-rename",
+            worktree.join(".git").to_str().unwrap(),
+            worktree.join(".git.moved").to_str().unwrap(),
+        ],
+    );
+    expect_denied(
+        "unlink worktree .git",
+        &["probe-remove", worktree.join(".git").to_str().unwrap()],
+    );
+    assert!(worktree.join(".git").is_file());
+    assert!(!worktree.join(".git.moved").exists());
+    assert!(fs::read_to_string(worktree.join(".git"))
+        .unwrap()
+        .starts_with("gitdir:"));
+
+    // Source .git metadata is denied even though the broad package ACE would
+    // otherwise allow it; junction traversal into it is denied too.
+    expect_denied(
+        "read source .git objects",
+        &[
+            "probe-read",
+            source_git.join("objects").join("obj.txt").to_str().unwrap(),
+        ],
+    );
+    expect_denied(
+        "write source .git refs",
+        &[
+            "probe-write",
+            source_git
+                .join("refs")
+                .join("heads")
+                .join("main")
+                .to_str()
+                .unwrap(),
+            "rewritten",
+        ],
+    );
+    expect_denied(
+        "read through junction",
+        &[
+            "probe-read",
+            link.join("objects").join("obj.txt").to_str().unwrap(),
+        ],
+    );
+    expect_denied(
+        "write through junction",
+        &[
+            "probe-write",
+            link.join("refs")
+                .join("heads")
+                .join("main")
+                .to_str()
+                .unwrap(),
+            "rewritten",
+        ],
+    );
+
+    // Keep a sandbox alive to inspect canonical ACE ordering and journal deny
+    // entries, then verify teardown revokes explicit denies cleanly.
+    let mut live_cmd = Command::new(&helper);
+    live_cmd
+        .args(["sleep", "30"])
+        .current_dir(&worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let live_options = appcontainer_git_options(&worktree, &readonly_bin, &journal, source_git_opt);
+    let mut live =
+        ManagedChild::spawn_with_policy(&mut live_cmd, live_options).expect("spawn live");
+    let (_journal_path, journal_body) = read_live_journal(&journal);
+    let profile = journal_body
+        .lines()
+        .find_map(|line| line.strip_prefix("profile="))
+        .expect("journal profile")
+        .trim()
+        .to_string();
+    let profile_sid = derive_appcontainer_sid(&profile);
+    assert!(
+        journal_body.matches("ace=d|").count() >= 3,
+        "journal must record deny entries for root, worktree .git and source .git: {journal_body:?}"
+    );
+    let root_aces = unsafe { acl_profile_aces(&worktree, profile_sid.0) };
+    let root_deny = root_aces
+        .iter()
+        .find(|(ace_type, mask)| *ace_type == 1 && (mask & 0x0040) != 0)
+        .unwrap_or_else(|| panic!("missing FILE_DELETE_CHILD deny on root: {root_aces:?}"));
+    assert!(root_deny.1 & 0x0040 != 0);
+    let first_root_deny = root_aces.iter().position(|(t, _)| *t == 1).unwrap();
+    let first_root_allow = root_aces.iter().position(|(t, _)| *t == 0).unwrap();
+    assert!(
+        first_root_deny < first_root_allow,
+        "deny ACE must precede allow ACE on root: {root_aces:?}"
+    );
+    let git_aces = unsafe { acl_profile_aces(&worktree.join(".git"), profile_sid.0) };
+    assert!(
+        git_aces
+            .iter()
+            .any(|(t, mask)| *t == 1 && (*mask & 0x001f_01ff) == 0x001f_01ff),
+        "worktree .git must carry explicit deny all: {git_aces:?}"
+    );
+    let first_git_deny = git_aces.iter().position(|(t, _)| *t == 1).unwrap();
+    if let Some(first_git_allow) = git_aces.iter().position(|(t, _)| *t == 0) {
+        assert!(
+            first_git_deny < first_git_allow,
+            "deny ACE must precede allow ACE on .git: {git_aces:?}"
+        );
+    }
+    let source_aces = unsafe { acl_profile_aces(&source_git, profile_sid.0) };
+    assert!(
+        source_aces
+            .iter()
+            .any(|(t, mask)| *t == 1 && (*mask & 0x001f_01ff) == 0x001f_01ff),
+        "source .git must carry explicit deny all: {source_aces:?}"
+    );
+    assert!(
+        unsafe { acl_first_deny_before_first_allow(&worktree) },
+        "root ACL must be canonical deny-before-allow"
+    );
+    assert!(
+        unsafe { acl_first_deny_before_first_allow(&worktree.join(".git")) },
+        ".git ACL must be canonical deny-before-allow"
+    );
+    assert!(
+        unsafe { acl_first_deny_before_first_allow(&source_git) },
+        "source .git ACL must be canonical deny-before-allow"
+    );
+
+    live.terminate_tree().expect("terminate live");
+    assert!(live.wait_tree_exit(Duration::from_secs(5)).unwrap());
+    let _ = live.wait();
+    drop(live);
+    for path in [&worktree, &worktree.join(".git"), &source_git] {
+        assert!(
+            !unsafe { acl_contains_sid(path, profile_sid.0) },
+            "teardown must revoke profile ACE (allow and deny) on {}",
+            path.display()
+        );
+    }
+    assert!(
+        fs::read_dir(&journal)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "journal must be removed after teardown"
+    );
+    fs::write(worktree.join("after-teardown.txt"), "ok").unwrap();
+    assert_eq!(
+        fs::read_to_string(worktree.join("after-teardown.txt")).unwrap(),
+        "ok"
+    );
+    let _ = fs::remove_dir(&link);
+}
+
+#[test]
+fn gate5_git_directory_metadata_denied_and_sweep_revokes_deny_ace() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+
+    let run = RunDir::create("gate5-gitdir");
+    let (bin_dir, helper) = install_helper(&run);
+    let project = run.path.join("project");
+    let journal = run.path.join("journal");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::create_dir_all(&journal).unwrap();
+    fs::write(project.join(".git").join("config"), "[core]\n").unwrap();
+    fs::write(project.join("normal.txt"), "original").unwrap();
+
+    let probe =
+        |args: &[&str]| probe_git(&helper, &project, &project, &bin_dir, &journal, None, args);
+    let expect_denied = |label: &str, args: &[&str]| {
+        let (code, out, err) = probe(args);
+        assert_eq!(
+            code,
+            Some(1),
+            "{label}: expected access denied, out={out:?} err={err:?}"
+        );
+        assert!(
+            out.starts_with("ERR:5:"),
+            "{label}: expected OS error 5, out={out:?} err={err:?}"
+        );
+    };
+    let (code, out, err) = probe(&[
+        "probe-write",
+        project.join("normal.txt").to_str().unwrap(),
+        "edited",
+    ]);
+    assert_eq!(code, Some(0), "write normal file: out={out:?} err={err:?}");
+    expect_denied(
+        "read .git config",
+        &[
+            "probe-read",
+            project.join(".git").join("config").to_str().unwrap(),
+        ],
+    );
+    expect_denied(
+        "write .git config",
+        &[
+            "probe-write",
+            project.join(".git").join("config").to_str().unwrap(),
+            "clobbered",
+        ],
+    );
+    expect_denied(
+        "rename .git dir",
+        &[
+            "probe-rename",
+            project.join(".git").to_str().unwrap(),
+            project.join(".git.moved").to_str().unwrap(),
+        ],
+    );
+    expect_denied(
+        "remove .git dir",
+        &["probe-remove", project.join(".git").to_str().unwrap()],
+    );
+    assert!(project.join(".git").is_dir());
+    assert_eq!(
+        fs::read_to_string(project.join(".git").join("config")).unwrap(),
+        "[core]\n"
+    );
+
+    // Crash-recovery sweep must revoke recorded deny ACEs as well as allow.
+    let profile = format!(
+        "wc_sbx_{}_gitsweep{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let name_w = wide(&profile);
+    let display = wide("WebCodex Git Sweep Test");
+    let description = wide("WebCodex git sweep test profile");
+    let mut sid: PSID = std::ptr::null_mut();
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            name_w.as_ptr(),
+            display.as_ptr(),
+            description.as_ptr(),
+            std::ptr::null(),
+            0,
+            &mut sid,
+        )
+    };
+    assert!(hr >= 0 && !sid.is_null());
+    let sid_guard = SidGuard(sid);
+    unsafe {
+        modify_named_dacl(
+            &project,
+            sid_guard.0,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | 0x0001_0000,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            GRANT_ACCESS,
+        )
+    }
+    .expect("grant orphan ACE");
+    unsafe {
+        modify_named_dacl(
+            &project,
+            sid_guard.0,
+            0x0040,
+            0,
+            3, // DENY_ACCESS
+        )
+    }
+    .expect("deny orphan ACE on root");
+    unsafe {
+        modify_named_dacl(
+            &project.join(".git"),
+            sid_guard.0,
+            0x1000_0000
+                | 0x0001_0000
+                | FILE_GENERIC_READ
+                | FILE_GENERIC_WRITE
+                | FILE_GENERIC_EXECUTE,
+            0,
+            3,
+        )
+    }
+    .expect("deny orphan ACE on .git");
+    assert!(unsafe { acl_contains_sid(&project, sid_guard.0) });
+    assert!(unsafe { acl_contains_sid(&project.join(".git"), sid_guard.0) });
+
+    let mut dead_child = Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dead pid fixture");
+    let dead_pid = dead_child.id();
+    let _ = dead_child.wait();
+    std::thread::sleep(Duration::from_millis(50));
+    let journal_path = journal.join(format!("{profile}.journal"));
+    let body = format!(
+        "version=1\nprofile={profile}\npid={dead_pid}\nace=w|{}\nace=d|{}\nace=d|{}\n",
+        project.display(),
+        project.display(),
+        project.join(".git").display()
+    );
+    fs::write(&journal_path, body).unwrap();
+    let swept = sweep_orphaned_sandboxes(&journal).expect("sweep");
+    assert_eq!(swept, 1);
+    assert!(!journal_path.exists());
+    assert!(!unsafe { acl_contains_sid(&project, sid_guard.0) });
+    assert!(!unsafe { acl_contains_sid(&project.join(".git"), sid_guard.0) });
+    assert_eq!(
+        fs::read_to_string(project.join(".git").join("config")).unwrap(),
+        "[core]\n"
+    );
+    fs::write(project.join("after-sweep.txt"), "ok").unwrap();
+}
+
+#[test]
+fn gate5_concurrent_worktrees_refcount_shared_source_git_dacl_restore() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+    let run = RunDir::create("gate5-concurrent-git");
+    let (bin_dir, helper) = install_helper(&run);
+    let readonly_bin = bin_dir.clone();
+    let app_pkg_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 15],
+    };
+    let broad_sid = allocate_sid(&app_pkg_authority, [2, 1, 0, 0, 0, 0, 0, 0]);
+    let (_source, source_git) = setup_shared_source_fixture(&run, broad_sid.0);
+    assert!(unsafe { acl_contains_sid(&source_git, broad_sid.0) });
+    assert!(!unsafe { dacl_is_protected(&source_git) });
+
+    let worktree_one = run.path.join("worktree-one");
+    let worktree_two = run.path.join("worktree-two");
+    let journal_one = run.path.join("journal-one");
+    let journal_two = run.path.join("journal-two");
+    for path in [&worktree_one, &worktree_two, &journal_one, &journal_two] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for worktree in [&worktree_one, &worktree_two] {
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", source_git.display()),
+        )
+        .unwrap();
+    }
+
+    let mut live_one = spawn_live_git_helper(
+        &helper,
+        &worktree_one,
+        &readonly_bin,
+        &journal_one,
+        &source_git,
+    );
+    let (_first_journal_path, first_journal_body) = read_live_journal(&journal_one);
+    let profile_one = journal_profile(&journal_one);
+    let sid_one = derive_appcontainer_sid(&profile_one);
+    assert!(
+        first_journal_body.contains("ace=p|"),
+        "first journal must record protected git metadata: {first_journal_body:?}"
+    );
+
+    let mut live_two = spawn_live_git_helper(
+        &helper,
+        &worktree_two,
+        &readonly_bin,
+        &journal_two,
+        &source_git,
+    );
+    let (_second_journal_path, second_journal_body) = read_live_journal(&journal_two);
+    let profile_two = journal_profile(&journal_two);
+    let sid_two = derive_appcontainer_sid(&profile_two);
+    assert!(
+        second_journal_body.contains("ace=p|"),
+        "second journal must record shared protected git metadata: {second_journal_body:?}"
+    );
+    assert!(
+        unsafe { dacl_is_protected(&source_git) },
+        "shared source .git must stay protected while both sandboxes are live"
+    );
+    assert!(!unsafe { acl_contains_sid(&source_git, broad_sid.0) });
+    let first_aces = unsafe { acl_profile_aces(&source_git, sid_one.0) };
+    assert!(
+        first_aces
+            .iter()
+            .any(|(kind, mask)| *kind == 1 && (*mask & 0x001f_01ff) == 0x001f_01ff),
+        "first profile deny must be present: {first_aces:?}"
+    );
+    assert!(
+        unsafe { acl_profile_aces(&source_git, sid_two.0) }.is_empty(),
+        "second sandbox joins refcount without rewriting the shared DACL"
+    );
+
+    live_one.terminate_tree().expect("terminate first live");
+    assert!(live_one.wait_tree_exit(Duration::from_secs(5)).unwrap());
+    let _ = live_one.wait();
+    drop(live_one);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        unsafe { dacl_is_protected(&source_git) },
+        "source .git must remain protected after the first sandbox ends"
+    );
+    assert!(
+        !unsafe { acl_contains_sid(&source_git, broad_sid.0) },
+        "broad package ACE must not be restored early"
+    );
+    assert!(
+        unsafe { acl_profile_aces(&source_git, sid_one.0) }
+            .iter()
+            .any(|(kind, _)| *kind == 1),
+        "first profile deny stays until the final refcount releases"
+    );
+
+    live_two.terminate_tree().expect("terminate second live");
+    assert!(live_two.wait_tree_exit(Duration::from_secs(5)).unwrap());
+    let _ = live_two.wait();
+    drop(live_two);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !unsafe { dacl_is_protected(&source_git) },
+        "original unprotected DACL control state must be restored"
+    );
+    assert!(
+        unsafe { acl_contains_sid(&source_git, broad_sid.0) },
+        "original broad package ACE must be restored after last release"
+    );
+    assert!(!unsafe { acl_contains_sid(&source_git, sid_one.0) });
+    assert!(!unsafe { acl_contains_sid(&source_git, sid_two.0) });
+    for journal in [&journal_one, &journal_two] {
+        assert!(
+            fs::read_dir(journal)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+            "live journals must be removed after teardown"
+        );
+    }
+    fs::write(source_git.join("refs").join("heads").join("restored"), "ok").unwrap();
+}
+
+#[test]
+fn gate5_pre_existing_protected_git_dacl_is_preserved_and_restored() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+    let run = RunDir::create("gate5-protected-git");
+    let (bin_dir, helper) = install_helper(&run);
+    let readonly_bin = bin_dir.clone();
+    let app_pkg_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 15],
+    };
+    let broad_sid = allocate_sid(&app_pkg_authority, [2, 1, 0, 0, 0, 0, 0, 0]);
+    let (_source, source_git) = setup_shared_source_fixture(&run, broad_sid.0);
+    let unrelated_profile = format!(
+        "wc_test_unrelated_git_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let unrelated_sid = derive_appcontainer_sid(&unrelated_profile);
+    unsafe {
+        modify_named_dacl(
+            &source_git,
+            unrelated_sid.0,
+            FILE_GENERIC_READ,
+            0,
+            GRANT_ACCESS,
+        )
+    }
+    .expect("add unrelated explicit non-inherited ACE");
+    assert!(unsafe { acl_contains_sid(&source_git, unrelated_sid.0) });
+    unsafe { set_dacl_protected_flag(&source_git, true) }.expect("set protected DACL");
+    assert!(unsafe { dacl_is_protected(&source_git) });
+    assert!(unsafe { acl_contains_sid(&source_git, broad_sid.0) });
+
+    let worktree = run.path.join("worktree");
+    let journal = run.path.join("journal");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::create_dir_all(&journal).unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", source_git.display()),
+    )
+    .unwrap();
+    unsafe { set_dacl_protected_flag(&worktree.join(".git"), true) }
+        .expect("set protected worktree git pointer DACL");
+
+    let mut live = spawn_live_git_helper(&helper, &worktree, &readonly_bin, &journal, &source_git);
+    let profile = journal_profile(&journal);
+    let profile_sid = derive_appcontainer_sid(&profile);
+    for path in [&source_git, &worktree.join(".git")] {
+        assert!(
+            unsafe { dacl_is_protected(path) },
+            "{} must remain protected while live",
+            path.display()
+        );
+        assert!(
+            !unsafe { acl_contains_sid(path, broad_sid.0) },
+            "{} must not expose broad package access while live",
+            path.display()
+        );
+    }
+    assert!(
+        unsafe { acl_profile_aces(&source_git, profile_sid.0) }
+            .iter()
+            .any(|(kind, mask)| *kind == 1 && (*mask & 0x001f_01ff) == 0x001f_01ff),
+        "live source .git must carry profile deny"
+    );
+    assert!(
+        unsafe { acl_profile_aces(&source_git, unrelated_sid.0) }
+            .iter()
+            .any(|(kind, mask)| *kind == 0 && (*mask & FILE_GENERIC_READ) != 0),
+        "unrelated explicit non-inherited ACE must survive protection"
+    );
+
+    live.terminate_tree().expect("terminate live");
+    assert!(live.wait_tree_exit(Duration::from_secs(5)).unwrap());
+    let _ = live.wait();
+    drop(live);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        unsafe { dacl_is_protected(&source_git) },
+        "pre-existing protected DACL flag must be restored on source .git"
+    );
+    assert!(
+        unsafe { dacl_is_protected(&worktree.join(".git")) },
+        "pre-existing protected DACL flag must be restored on worktree .git"
+    );
+    assert!(unsafe { acl_contains_sid(&source_git, broad_sid.0) });
+    assert!(!unsafe { acl_contains_sid(&source_git, profile_sid.0) });
+    assert!(!unsafe { acl_contains_sid(&worktree.join(".git"), profile_sid.0) });
+    assert!(
+        unsafe { acl_profile_aces(&source_git, unrelated_sid.0) }
+            .iter()
+            .any(|(kind, mask)| *kind == 0 && (*mask & FILE_GENERIC_READ) != 0),
+        "unrelated explicit non-inherited ACE must survive teardown intact"
+    );
+}
+
+#[test]
+fn gate5_sweep_dead_journal_never_unprotects_live_source_git() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+    let run = RunDir::create("gate5-dead-journal-live-git");
+    let (bin_dir, helper) = install_helper(&run);
+    let readonly_bin = bin_dir.clone();
+    let app_pkg_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 15],
+    };
+    let broad_sid = allocate_sid(&app_pkg_authority, [2, 1, 0, 0, 0, 0, 0, 0]);
+    let (_source, source_git) = setup_shared_source_fixture(&run, broad_sid.0);
+    let worktree = run.path.join("worktree");
+    let journal = run.path.join("journal");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::create_dir_all(&journal).unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", source_git.display()),
+    )
+    .unwrap();
+    let mut live = spawn_live_git_helper(&helper, &worktree, &readonly_bin, &journal, &source_git);
+    let profile = journal_profile(&journal);
+    let profile_sid = derive_appcontainer_sid(&profile);
+    assert!(unsafe { dacl_is_protected(&source_git) });
+
+    let mut dead_child = Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dead pid fixture");
+    let dead_pid = dead_child.id();
+    let _ = dead_child.wait();
+    std::thread::sleep(Duration::from_millis(50));
+    let dead_profile = format!(
+        "wc_sbx_{}_dead{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let name_w = wide(&dead_profile);
+    let display = wide("WebCodex Dead Journal Git Test");
+    let description = wide("WebCodex dead journal git test profile");
+    let mut raw_sid: PSID = std::ptr::null_mut();
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            name_w.as_ptr(),
+            display.as_ptr(),
+            description.as_ptr(),
+            std::ptr::null(),
+            0,
+            &mut raw_sid,
+        )
+    };
+    assert!(hr >= 0 && !raw_sid.is_null());
+    unsafe { FreeSid(raw_sid) };
+    let dead_journal = journal.join(format!("{dead_profile}.journal"));
+    fs::write(
+        &dead_journal,
+        format!(
+            "version=2\nprofile={dead_profile}\npid={dead_pid}\nace=p|0|{}\n",
+            source_git.display()
+        ),
+    )
+    .unwrap();
+    let swept = sweep_orphaned_sandboxes(&journal).expect("sweep dead journal");
+    assert_eq!(swept, 1);
+    assert!(!dead_journal.exists(), "dead journal must be removed");
+    assert!(
+        unsafe { dacl_is_protected(&source_git) },
+        "live sandbox source .git protection must survive dead journal sweep"
+    );
+    assert!(
+        !unsafe { acl_contains_sid(&source_git, broad_sid.0) },
+        "dead sweep must not restore broad package ACE while live"
+    );
+    assert!(
+        unsafe { acl_profile_aces(&source_git, profile_sid.0) }
+            .iter()
+            .any(|(kind, mask)| *kind == 1 && (*mask & 0x001f_01ff) == 0x001f_01ff),
+        "live profile deny must survive dead journal sweep"
+    );
+
+    live.terminate_tree().expect("terminate live");
+    assert!(live.wait_tree_exit(Duration::from_secs(5)).unwrap());
+    let _ = live.wait();
+    drop(live);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !unsafe { dacl_is_protected(&source_git) },
+        "live sandbox teardown must restore original DACL after dead sweep"
+    );
+    assert!(unsafe { acl_contains_sid(&source_git, broad_sid.0) });
+    assert!(!unsafe { acl_contains_sid(&source_git, profile_sid.0) });
 }

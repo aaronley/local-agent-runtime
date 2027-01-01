@@ -275,7 +275,8 @@ impl AuthorizedDispatch<'_, '_> {
             | ToolCall::StartAgentTaskCodingRun { .. }
             | ToolCall::ReconcileAgentTaskCodingRun { .. }
             | ToolCall::HeartbeatAgentTaskAttempt { .. }
-            | ToolCall::CompleteAgentTaskAttempt { .. }) => {
+            | ToolCall::CompleteAgentTaskAttempt { .. }
+            | ToolCall::CancelAgentTask { .. }) => {
                 runtime.dispatch_agent_work_authorized(call, auth).await
             }
 

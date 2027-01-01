@@ -38,6 +38,8 @@ const DESTRUCTIVE_TOOLS: &[&str] = &[
     "delete_project_files",
     "restore_git_paths",
     "discard_untracked",
+    "start_coding_agent",
+    "start_agent_task_coding_run",
 ];
 
 const SECURITY_MUTATION_TOOLS: &[&str] = &[

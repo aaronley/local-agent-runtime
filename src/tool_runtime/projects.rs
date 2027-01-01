@@ -23,7 +23,10 @@ mod maintenance;
 use super::{runner_project_runtime_id, ToolRuntime};
 use crate::auth::{AuthContext, SCOPE_PROJECT_READ};
 use crate::runner_http::{RunnerFeature, RunnerSemanticView};
-use crate::runner_protocol::{RunnerProjectSummary, RUNNER_CAPABILITY_PROJECT_PATH_REGISTRATION};
+use crate::runner_protocol::{
+    RunnerProjectSummary, RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1,
+    RUNNER_CAPABILITY_PROJECT_PATH_REGISTRATION,
+};
 use maintenance::registered_git_summary;
 
 /// Maximum time the runtime waits for a Runner project-op response. Project
@@ -381,6 +384,7 @@ fn resolve_or_register_op_payload(
 /// this shape is a contract: source identity and grant roots are only ever
 /// added together with their validated values, and the optional grant rides
 /// along unchanged through the indeterminate-retry re-submission.
+#[allow(dead_code)]
 fn managed_worktree_op_payload(
     source_path: String,
     base_ref: Option<String>,
@@ -388,6 +392,26 @@ fn managed_worktree_op_payload(
     resume_project_id: Option<String>,
     expected_source_identity: Option<(String, String)>,
     granted_roots: Option<Vec<String>>,
+) -> serde_json::Value {
+    managed_worktree_op_payload_with_branch(
+        source_path,
+        base_ref,
+        operation_id,
+        resume_project_id,
+        expected_source_identity,
+        granted_roots,
+        None,
+    )
+}
+
+fn managed_worktree_op_payload_with_branch(
+    source_path: String,
+    base_ref: Option<String>,
+    operation_id: String,
+    resume_project_id: Option<String>,
+    expected_source_identity: Option<(String, String)>,
+    granted_roots: Option<Vec<String>>,
+    branch_name: Option<String>,
 ) -> serde_json::Value {
     let mut payload = json!({
         "path": source_path,
@@ -399,10 +423,43 @@ fn managed_worktree_op_payload(
         payload["expected_source_project_id"] = json!(project_id);
         payload["expected_source_root_fingerprint"] = json!(root_fingerprint);
     }
+    if let Some(branch_name) = branch_name {
+        payload["branch_name"] = json!(branch_name);
+    }
     if let Some(granted_roots) = granted_roots {
         payload["project_root_scopes"] = json!(granted_roots);
     }
     payload
+}
+
+fn valid_managed_worktree_branch_name(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch.len() > 255
+        || branch == "HEAD"
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.starts_with('.')
+        || branch.starts_with('-')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+        || branch.contains('\0')
+        || branch.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        || branch.split('/').any(|component| {
+            component.is_empty()
+                || component.starts_with('.')
+                || component.ends_with('.')
+                || component.ends_with(".lock")
+        })
+    {
+        return false;
+    }
+    true
 }
 
 /// Re-verify the Runner's committed canonical path against the grant. The
@@ -949,6 +1006,7 @@ impl ToolRuntime {
     /// Ask the exact Runner to prepare or re-observe one managed detached
     /// worktree and register it as an ordinary runtime Project. `operation_id`
     /// is transport/idempotency identity only and grants no Project authority.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_managed_worktree(
         &self,
         client_id: String,
@@ -960,6 +1018,46 @@ impl ToolRuntime {
         expected_source_root_fingerprint: Option<String>,
         auth: Option<&AuthContext>,
     ) -> ToolResult {
+        self.prepare_managed_worktree_with_branch(
+            client_id,
+            path,
+            base_ref,
+            operation_id,
+            resume_project_id,
+            expected_source_project_id,
+            expected_source_root_fingerprint,
+            None,
+            auth,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_managed_worktree_with_branch(
+        &self,
+        client_id: String,
+        path: String,
+        base_ref: Option<String>,
+        operation_id: String,
+        resume_project_id: Option<String>,
+        expected_source_project_id: Option<String>,
+        expected_source_root_fingerprint: Option<String>,
+        branch_name: Option<String>,
+        auth: Option<&AuthContext>,
+    ) -> ToolResult {
+        if let Some(branch) = branch_name.as_deref() {
+            if !valid_managed_worktree_branch_name(branch) {
+                return ToolResult::err_with_output(
+                    "invalid_branch_name",
+                    json!({
+                        "error_kind": "invalid_branch_name",
+                        "failure_kind": "invalid_arguments",
+                        "field": "branch_name",
+                        "state_changed": false,
+                    }),
+                );
+            }
+        }
         if let Err(error) = validate_project_op_path(&path) {
             return ToolResult::err_with_output(
                 error,
@@ -1033,6 +1131,30 @@ impl ToolRuntime {
                 )
                 .with_recovery(RecoveryKind::NoAction);
             }
+            if branch_name.is_some() && !client.supports(RunnerFeature::ManagedWorktreeLifecycleV1)
+            {
+                return ToolResult::err_with_output(
+                    "agent_capability_unavailable: Runner does not support managed worktree lifecycle",
+                    json!({
+                        "error_kind": "agent_capability_unavailable",
+                        "failure_kind": "capability_unavailable",
+                        "capability": RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1,
+                        "state_changed": false,
+                    }),
+                )
+                .with_recovery(RecoveryKind::NoAction);
+            }
+        } else if branch_name.is_some() {
+            return ToolResult::err_with_output(
+                "agent_capability_unavailable: Runner does not support managed worktree lifecycle",
+                json!({
+                    "error_kind": "agent_capability_unavailable",
+                    "failure_kind": "capability_unavailable",
+                    "capability": RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1,
+                    "state_changed": false,
+                }),
+            )
+            .with_recovery(RecoveryKind::NoAction);
         }
         let fresh_managed_bootstrap = resume_project_id.is_none();
         // Caller-supplied identity anchors replay/retarget and wins; the
@@ -1077,13 +1199,14 @@ impl ToolRuntime {
             )
             .with_recovery(RecoveryKind::Reobserve);
         }
-        let payload = managed_worktree_op_payload(
+        let payload = managed_worktree_op_payload_with_branch(
             source_path,
             base_ref,
             operation_id,
             resume_project_id,
             expected_source_identity,
             granted_roots,
+            branch_name,
         );
         let first = self
             .submit_project_op(
@@ -1337,6 +1460,312 @@ impl ToolRuntime {
             result["project_ref"] = json!(project_ref);
         }
         ToolResult::ok(result)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn submit_managed_worktree_lifecycle_op(
+        &self,
+        kind: &str,
+        client_id: String,
+        payload: Value,
+        auth: Option<&AuthContext>,
+    ) -> ToolResult {
+        let access = crate::runner_http::runner_access_from_auth(auth);
+        let Some(client_view) = self
+            .runner_registry
+            .get_runner_view_for_auth(&client_id, access.as_ref())
+            .await
+        else {
+            return ToolResult::err(format!(
+                "unknown Runner '{}'. Call list_runners to discover registered client_ids.",
+                client_id
+            ));
+        };
+        let expected_runner_instance_id = client_view.runner_instance_id.clone();
+        if let Err(error) = self
+            .runner_registry
+            .assert_runner_access(access.as_ref(), &client_id)
+            .await
+        {
+            return ToolResult::err(error);
+        }
+        let Some(client) = self
+            .runner_registry
+            .get_runner_semantic_view_for_auth(&client_id, access.as_ref())
+            .await
+        else {
+            return ToolResult::err_with_output(
+                "agent_capability_unavailable: Runner does not support managed worktree lifecycle",
+                json!({
+                    "error_kind": "agent_capability_unavailable",
+                    "failure_kind": "capability_unavailable",
+                    "capability": RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1,
+                    "state_changed": false,
+                }),
+            )
+            .with_recovery(RecoveryKind::NoAction);
+        };
+        if !client.supports(RunnerFeature::ManagedWorktreeLifecycleV1) {
+            return ToolResult::err_with_output(
+                "agent_capability_unavailable: Runner does not support managed worktree lifecycle",
+                json!({
+                    "error_kind": "agent_capability_unavailable",
+                    "failure_kind": "capability_unavailable",
+                    "capability": RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1,
+                    "state_changed": false,
+                }),
+            )
+            .with_recovery(RecoveryKind::NoAction);
+        }
+        let payload_str = match serde_json::to_string(&payload) {
+            Ok(value) => value,
+            Err(error) => {
+                return ToolResult::err(format!(
+                    "failed to serialize project op payload: {}",
+                    error
+                ))
+            }
+        };
+        let (request_id, rx) = match self
+            .runner_registry
+            .enqueue_project_op(
+                client_id.clone(),
+                kind,
+                payload_str,
+                "tool_runtime".to_string(),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) if error.contains("capability_unavailable") => {
+                return ToolResult::err_with_output(
+                    "agent_capability_unavailable: Runner does not support managed worktree lifecycle",
+                    json!({
+                        "error_kind": "agent_capability_unavailable",
+                        "failure_kind": "capability_unavailable",
+                        "capability": RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1,
+                        "state_changed": false,
+                    }),
+                )
+                .with_recovery(RecoveryKind::NoAction)
+            }
+            Err(_) => {
+                return ToolResult::err_with_output(
+                    "agent_unavailable",
+                    json!({"error_code": "agent_unavailable"}),
+                )
+            }
+        };
+        let response =
+            match tokio::time::timeout(Duration::from_secs(PROJECT_OP_WAIT_SECS), rx).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(_)) | Err(_) => {
+                    if self
+                        .runner_registry
+                        .cancel_request_dispatch_state(&request_id)
+                        .await
+                        == Some(false)
+                    {
+                        return ToolResult::err_with_output(
+                            "project_operation_not_started",
+                            json!({
+                                "error_code": "project_operation_not_started",
+                                "execution_state": "not_started",
+                                "state_changed": false,
+                            }),
+                        );
+                    }
+                    return ToolResult::err_with_output(
+                        "operation_indeterminate",
+                        json!({
+                            "error_code": "operation_indeterminate",
+                            "execution_state": "outcome_unknown",
+                            "state_changed": null,
+                        }),
+                    )
+                    .with_recovery(RecoveryKind::Reobserve);
+                }
+            };
+        if let Some(error) = response.error.as_ref() {
+            return ToolResult::err(error.clone());
+        }
+        let stdout = response.stdout.as_deref().unwrap_or("");
+        if stdout.is_empty() {
+            return ToolResult::err("Runner returned empty project op result");
+        }
+        let result: Value = match serde_json::from_str::<Value>(stdout) {
+            Ok(value) => value,
+            Err(error) => {
+                return ToolResult::err(format!(
+                    "failed to parse Runner project op response: {} (stdout: {})",
+                    error,
+                    truncate_for_error(stdout)
+                ))
+            }
+        };
+        if response.exit_code != Some(0) {
+            let code = result
+                .get("error_code")
+                .and_then(Value::as_str)
+                .unwrap_or("operation_failed")
+                .to_string();
+            return ToolResult::err_with_output(code, result);
+        }
+        let mut removed_project_ids = Vec::new();
+        if kind == "remove_managed_worktree" || kind == "integrate_managed_worktree" {
+            if result.get("removed").and_then(Value::as_bool) != Some(false) {
+                if let Some(project_id) = result
+                    .get("agent_project_id")
+                    .or_else(|| payload.get("project_id"))
+                    .and_then(Value::as_str)
+                {
+                    removed_project_ids.push(project_id.to_string());
+                }
+            }
+        } else if kind == "prune_managed_worktrees" {
+            if let Some(removed) = result.get("removed").and_then(Value::as_array) {
+                for item in removed {
+                    if let Some(project_id) = item
+                        .as_str()
+                        .or_else(|| item.get("agent_project_id").and_then(Value::as_str))
+                        .or_else(|| item.get("id").and_then(Value::as_str))
+                    {
+                        removed_project_ids.push(project_id.to_string());
+                    }
+                }
+            }
+        }
+        for project_id in removed_project_ids {
+            if let Err(error) = self
+                .runner_registry
+                .remove_runner_project_for_instance(
+                    &client_id,
+                    &expected_runner_instance_id,
+                    &project_id,
+                )
+                .await
+            {
+                return ToolResult::err_with_output(
+                    "project_projection_reconcile_required",
+                    json!({
+                        "error_code": "project_projection_reconcile_required",
+                        "failure_kind": "reconcile_required",
+                        "reason_code": if error.contains("stale or replaced") {
+                            "runner_instance_changed_before_projection"
+                        } else {
+                            "server_project_projection_failed"
+                        },
+                        "state_changed": result.get("changed").and_then(Value::as_bool).unwrap_or(true),
+                        "client_id": client_id,
+                        "runner_instance_id": expected_runner_instance_id,
+                        "agent_project_id": project_id,
+                        "authoritative_outcome": result.get("outcome").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+            }
+        }
+        ToolResult::ok(result)
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) async fn remove_managed_worktree(
+        &self,
+        client_id: String,
+        project_id: Option<String>,
+        path: Option<String>,
+        force_discard_cancelled: bool,
+        auth: Option<&AuthContext>,
+    ) -> ToolResult {
+        let mut payload = json!({
+            "force_discard_cancelled": force_discard_cancelled,
+        });
+        if let Some(project_id) = project_id {
+            payload["project_id"] = json!(project_id);
+        }
+        if let Some(path) = path {
+            payload["path"] = json!(path);
+        }
+        self.submit_managed_worktree_lifecycle_op(
+            "remove_managed_worktree",
+            client_id,
+            payload,
+            auth,
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn prune_managed_worktrees(
+        &self,
+        client_id: String,
+        source_path: Option<String>,
+        force_discard_cancelled: bool,
+        auth: Option<&AuthContext>,
+    ) -> ToolResult {
+        let mut payload = json!({
+            "force_discard_cancelled": force_discard_cancelled,
+        });
+        if let Some(source_path) = source_path {
+            payload["source_path"] = json!(source_path);
+        }
+        self.submit_managed_worktree_lifecycle_op(
+            "prune_managed_worktrees",
+            client_id,
+            payload,
+            auth,
+        )
+        .await
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) async fn integrate_managed_worktree(
+        &self,
+        client_id: String,
+        project_id: Option<String>,
+        path: Option<String>,
+        expected_base_sha: String,
+        lease_state: Option<String>,
+        commit_message: Option<String>,
+        author_name: Option<String>,
+        author_email: Option<String>,
+        committer_name: Option<String>,
+        committer_email: Option<String>,
+        auth: Option<&AuthContext>,
+    ) -> ToolResult {
+        let mut payload = json!({
+            "expected_base_sha": expected_base_sha,
+        });
+        if let Some(project_id) = project_id {
+            payload["project_id"] = json!(project_id);
+        }
+        if let Some(path) = path {
+            payload["path"] = json!(path);
+        }
+        if let Some(lease_state) = lease_state {
+            payload["lease_state"] = json!(lease_state);
+        }
+        if let Some(commit_message) = commit_message {
+            payload["commit_message"] = json!(commit_message);
+        }
+        if let Some(author_name) = author_name {
+            payload["author_name"] = json!(author_name);
+        }
+        if let Some(author_email) = author_email {
+            payload["author_email"] = json!(author_email);
+        }
+        if let Some(committer_name) = committer_name {
+            payload["committer_name"] = json!(committer_name);
+        }
+        if let Some(committer_email) = committer_email {
+            payload["committer_email"] = json!(committer_email);
+        }
+        self.submit_managed_worktree_lifecycle_op(
+            "integrate_managed_worktree",
+            client_id,
+            payload,
+            auth,
+        )
+        .await
     }
 }
 
@@ -2140,5 +2569,115 @@ mod tests {
         assert!(unscoped.success);
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn managed_worktree_branch_validation_rejects_leading_dash_and_old_runner_payload_alignment() {
+        assert!(valid_managed_worktree_branch_name("feature/ok"));
+        assert!(!valid_managed_worktree_branch_name("-leading-dash"));
+        assert!(!valid_managed_worktree_branch_name("--option=value"));
+        let payload = managed_worktree_op_payload_with_branch(
+            "E:/source".to_string(),
+            None,
+            "00000000-0000-4000-8000-000000000000".to_string(),
+            None,
+            None,
+            None,
+            Some("feature/ok".to_string()),
+        );
+        assert_eq!(payload["branch_name"], "feature/ok");
+        assert_eq!(payload.as_object().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn old_runner_capabilities_fail_closed_for_branch_and_lifecycle_operations() {
+        let runtime = ToolRuntime::new_for_tests();
+        runtime
+            .runner_registry
+            .register(crate::test_support::runner_registration(
+                "old-runner",
+                "old-runner-instance",
+                crate::runner_protocol::RunnerCapabilities {
+                    managed_worktree: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        let auth = crate::auth::AuthContext {
+            kind: crate::auth::AuthKind::Bootstrap,
+            user_id: None,
+            username: None,
+            api_key_id: None,
+            role: Some("admin".to_string()),
+            scopes: vec!["admin".to_string()],
+            is_bootstrap: true,
+            token_kind: None,
+            allowed_client_id: None,
+            shared_key_hash: None,
+            project_grant_id: None,
+            project_root_scopes: Vec::new(),
+        };
+        let source = std::env::temp_dir()
+            .join("webcodex-old-runner-source")
+            .to_string_lossy()
+            .to_string();
+        let invalid_branch = runtime
+            .prepare_managed_worktree_with_branch(
+                "old-runner".to_string(),
+                source.clone(),
+                None,
+                "00000000-0000-4000-8000-000000000000".to_string(),
+                None,
+                None,
+                None,
+                Some("-leading-dash".to_string()),
+                Some(&auth),
+            )
+            .await;
+        assert!(!invalid_branch.success);
+        assert_eq!(invalid_branch.output["error_kind"], "invalid_branch_name");
+        let branched = runtime
+            .prepare_managed_worktree_with_branch(
+                "old-runner".to_string(),
+                source,
+                None,
+                "00000000-0000-4000-8000-000000000000".to_string(),
+                None,
+                None,
+                None,
+                Some("feature/ok".to_string()),
+                Some(&auth),
+            )
+            .await;
+        assert!(!branched.success);
+        assert_eq!(
+            branched.output["error_kind"],
+            "agent_capability_unavailable"
+        );
+        assert_eq!(
+            branched.output["capability"],
+            RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1
+        );
+        for kind in [
+            "remove_managed_worktree",
+            "prune_managed_worktrees",
+            "integrate_managed_worktree",
+        ] {
+            let denied = runtime
+                .submit_managed_worktree_lifecycle_op(
+                    kind,
+                    "old-runner".to_string(),
+                    json!({}),
+                    Some(&auth),
+                )
+                .await;
+            assert!(!denied.success, "{kind}");
+            assert_eq!(denied.output["error_kind"], "agent_capability_unavailable");
+            assert_eq!(
+                denied.output["capability"],
+                RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1
+            );
+        }
     }
 }

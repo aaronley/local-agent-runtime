@@ -5247,3 +5247,579 @@ fn endpoint_continuation_consumed_wake_stays_consumed_after_task_completion_but_
         Some(AgentTaskExecutionStatus::Terminal)
     );
 }
+
+#[test]
+fn ready_task_cancel_is_atomic_and_idempotent_with_null_attempt_attention_and_wait() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("agent-task-ready-cancel.db")).unwrap();
+    let owner = principal('6');
+    let other_owner = principal('7');
+    let assignee = agent(&db, &owner, "cancel-ready-assignee");
+    let controller = agent(&db, &owner, "cancel-ready-controller");
+    let waiter = agent(&db, &owner, "cancel-ready-waiter");
+    let waiter_endpoint = attach_wake_endpoint(
+        &db,
+        &owner,
+        &waiter,
+        "ChatGPT",
+        Some("cancel-ready-waiter-view"),
+        "cancel-ready-waiter-endpoint",
+    );
+    let task_id = create_assigned_task(&db, &owner, &assignee, "cancel-ready-task");
+    let goal_id = db
+        .create_goal_at(
+            &owner,
+            NewGoal {
+                completion_conditions: Vec::new(),
+                steps: Vec::new(),
+                title: "Cancel ready Goal".to_string(),
+                objective: "Observe atomic ready cancellation attention.".to_string(),
+                controller_agent_id: Some(controller.clone()),
+                idempotency_key: "cancel-ready-goal".to_string(),
+            },
+            T0,
+        )
+        .unwrap()
+        .goal
+        .summary
+        .goal_id;
+    db.associate_goal_reference_at(
+        &owner,
+        &goal_id,
+        GoalCorrelationKind::AgentTask,
+        &task_id,
+        "cancel-ready-goal-link",
+        T0 + 1,
+    )
+    .unwrap();
+    let wait = db
+        .create_agent_wait(
+            &owner,
+            NewAgentWait {
+                target_agent_id: waiter.clone(),
+                goal_id: None,
+                endpoint_id: waiter_endpoint.endpoint_id.clone(),
+                expected_controller_generation: waiter_endpoint.controller_generation,
+                mode: AgentWaitMode::Any,
+                events: vec![AgentWaitEventSelector {
+                    kind: AGENT_WAIT_EVENT_KIND_AGENT_TASK_TERMINAL.to_string(),
+                    task_id: task_id.clone(),
+                }],
+                idempotency_key: "cancel-ready-wait".to_string(),
+            },
+        )
+        .unwrap()
+        .agent_wait;
+    assert_eq!(wait.state, AgentWaitState::Waiting);
+
+    assert_eq!(
+        db.cancel_agent_task_at(
+            &owner,
+            &task_id,
+            "cancel-too-long",
+            Some(&"r".repeat(1025)),
+            T0 + 2
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_agent_task_cancel_reason"
+    );
+    assert_eq!(
+        db.cancel_agent_task_at(&owner, &task_id, "cancel-nul", Some("bad\0reason"), T0 + 2)
+            .unwrap_err()
+            .code(),
+        "invalid_agent_task_cancel_reason"
+    );
+    let deleted_task_id = create_assigned_task(&db, &owner, &assignee, "cancel-ready-deleted");
+    db.conn_for_tests()
+        .execute(
+            "DELETE FROM wc_agent_tasks WHERE task_id = ?1",
+            [deleted_task_id.as_str()],
+        )
+        .unwrap();
+    let hidden_existing = db
+        .cancel_agent_task_at(&other_owner, &task_id, "cancel-foreign", Some("no"), T0 + 2)
+        .unwrap_err();
+    let hidden_missing = db
+        .cancel_agent_task_at(
+            &other_owner,
+            &deleted_task_id,
+            "cancel-missing",
+            Some("no"),
+            T0 + 2,
+        )
+        .unwrap_err();
+    assert_eq!(hidden_existing.code(), hidden_missing.code());
+    assert_eq!(hidden_existing.code(), "agent_task_not_found");
+
+    let cancelled = db
+        .cancel_agent_task_at(
+            &owner,
+            &task_id,
+            "cancel-ready",
+            Some("operator requested"),
+            T0 + 3,
+        )
+        .unwrap();
+    assert!(cancelled.state_changed);
+    assert!(cancelled.cancel_requested);
+    assert!(!cancelled.replayed);
+    assert_eq!(cancelled.task.summary.state, AgentTaskState::Cancelled);
+    assert_eq!(
+        cancelled.task.summary.cancel_requested_at_unix_ms,
+        Some(T0 + 3)
+    );
+    assert_eq!(cancelled.task.summary.terminal_at_unix_ms, Some(T0 + 3));
+    assert_eq!(cancelled.attention_event_count, 1);
+    assert_eq!(
+        cancelled.attention_target_agent_ids,
+        vec![controller.clone()]
+    );
+    assert_eq!(cancelled.wait_target_agent_ids, vec![waiter.clone()]);
+
+    {
+        let conn = db.conn_for_tests();
+        let attention: (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT task_id, task_attempt_id, terminal_task_state
+                 FROM wc_agent_attention_events
+                 WHERE goal_id = ?1 AND kind = 'agent_task_terminal'",
+                [goal_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(attention.0, task_id);
+        assert_eq!(attention.1, None);
+        assert_eq!(attention.2, "cancelled");
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM wc_agent_wakes
+                 WHERE trigger_kind = 'attention_event' AND state = 'pending'
+                   AND source_event_id IN (SELECT event_id FROM wc_agent_attention_events WHERE goal_id = ?1)",
+                [goal_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM wc_agent_wakes
+                 WHERE trigger_kind = 'agent_wait_events' AND state = 'pending' AND source_wait_id = ?1",
+                [wait.wait_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let triggered = db.read_agent_wait(&owner, &wait.wait_id).unwrap();
+    assert_eq!(triggered.state, AgentWaitState::Triggered);
+    assert_eq!(triggered.match_count, 1);
+    assert_eq!(triggered.matches[0].task_attempt_id, None);
+    assert_eq!(
+        triggered.matches[0].terminal_task_state,
+        AgentTaskState::Cancelled
+    );
+
+    let replay = db
+        .cancel_agent_task_at(
+            &owner,
+            &task_id,
+            "cancel-ready",
+            Some("operator requested"),
+            T0 + 4,
+        )
+        .unwrap();
+    assert!(replay.replayed);
+    assert!(!replay.state_changed);
+    assert!(replay.cancel_requested);
+    assert_eq!(replay.attention_event_count, 0);
+    let repeated = db
+        .cancel_agent_task_at(
+            &owner,
+            &task_id,
+            "cancel-ready-again",
+            Some("again"),
+            T0 + 5,
+        )
+        .unwrap();
+    assert!(!repeated.replayed);
+    assert!(!repeated.state_changed);
+    assert!(repeated.cancel_requested);
+    assert_eq!(repeated.attention_event_count, 0);
+    assert_eq!(
+        db.cancel_agent_task_at(
+            &owner,
+            &task_id,
+            "cancel-ready",
+            Some("different reason"),
+            T0 + 6
+        )
+        .unwrap_err()
+        .code(),
+        "communication_idempotency_conflict"
+    );
+    let late_wait = db
+        .create_agent_wait(
+            &owner,
+            NewAgentWait {
+                target_agent_id: waiter.clone(),
+                goal_id: None,
+                endpoint_id: waiter_endpoint.endpoint_id.clone(),
+                expected_controller_generation: waiter_endpoint.controller_generation,
+                mode: AgentWaitMode::Any,
+                events: vec![AgentWaitEventSelector {
+                    kind: AGENT_WAIT_EVENT_KIND_AGENT_TASK_TERMINAL.to_string(),
+                    task_id: task_id.clone(),
+                }],
+                idempotency_key: "cancel-ready-late-wait".to_string(),
+            },
+        )
+        .unwrap()
+        .agent_wait;
+    assert_eq!(late_wait.state, AgentWaitState::Triggered);
+    assert_eq!(late_wait.match_count, 1);
+    assert_eq!(late_wait.matches[0].task_attempt_id, None);
+    assert_eq!(
+        late_wait.matches[0].terminal_task_state,
+        AgentTaskState::Cancelled
+    );
+    {
+        let conn = db.conn_for_tests();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM wc_agent_attention_events WHERE goal_id = ?1",
+                [goal_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn active_task_cancel_request_is_repeatable_and_finalize_requires_cancel_and_latest_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::open(&temp.path().join("agent-task-active-cancel.db")).unwrap();
+    let owner = principal('8');
+    let assignee = agent(&db, &owner, "cancel-active-assignee");
+    let controller = agent(&db, &owner, "cancel-active-controller");
+    let task_id = create_assigned_task(&db, &owner, &assignee, "cancel-active-task");
+    let other_task = create_assigned_task(&db, &owner, &assignee, "cancel-active-other-task");
+    let goal_id = db
+        .create_goal_at(
+            &owner,
+            NewGoal {
+                completion_conditions: Vec::new(),
+                steps: Vec::new(),
+                title: "Cancel active Goal".to_string(),
+                objective: "Observe active cancellation confirmation.".to_string(),
+                controller_agent_id: Some(controller.clone()),
+                idempotency_key: "cancel-active-goal".to_string(),
+            },
+            T0,
+        )
+        .unwrap()
+        .goal
+        .summary
+        .goal_id;
+    db.associate_goal_reference_at(
+        &owner,
+        &goal_id,
+        GoalCorrelationKind::AgentTask,
+        &task_id,
+        "cancel-active-goal-link",
+        T0 + 1,
+    )
+    .unwrap();
+    let started = start(
+        &db,
+        &owner,
+        &task_id,
+        &assignee,
+        "cancel-active-start",
+        T0 + 2,
+    );
+    let other_started = start(
+        &db,
+        &owner,
+        &other_task,
+        &assignee,
+        "cancel-other-start",
+        T0 + 2,
+    );
+    let attempt_id = started.attempt.attempt_id.clone();
+
+    assert_eq!(
+        db.finalize_cancelled_agent_task_attempt(&owner, &task_id, &attempt_id)
+            .unwrap_err()
+            .code(),
+        "agent_task_storage_invariant"
+    );
+    let requested = db
+        .cancel_agent_task_at(&owner, &task_id, "cancel-active", Some("stop"), T0 + 3)
+        .unwrap();
+    assert!(requested.state_changed);
+    assert!(requested.cancel_requested);
+    assert_eq!(requested.task.summary.state, AgentTaskState::Active);
+    assert_eq!(
+        requested.task.summary.cancel_requested_at_unix_ms,
+        Some(T0 + 3)
+    );
+    assert_eq!(requested.attention_event_count, 0);
+    assert!(requested.wait_target_agent_ids.is_empty());
+    let repeated = db
+        .cancel_agent_task_at(&owner, &task_id, "cancel-active-repeat", None, T0 + 4)
+        .unwrap();
+    assert!(!repeated.state_changed);
+    assert!(repeated.cancel_requested);
+    assert_eq!(
+        repeated.task.summary.cancel_requested_at_unix_ms,
+        Some(T0 + 3)
+    );
+    let replay = db
+        .cancel_agent_task_at(&owner, &task_id, "cancel-active", Some("stop"), T0 + 5)
+        .unwrap();
+    assert!(replay.replayed);
+    assert!(!replay.state_changed);
+    assert_eq!(
+        db.finalize_cancelled_agent_task_attempt(
+            &owner,
+            &task_id,
+            &other_started.attempt.attempt_id
+        )
+        .unwrap_err()
+        .code(),
+        "agent_task_attempt_stale"
+    );
+
+    let finalized = db
+        .finalize_cancelled_agent_task_attempt(&owner, &task_id, &attempt_id)
+        .unwrap();
+    assert!(finalized.state_changed);
+    assert!(finalized.cancel_requested);
+    assert_eq!(finalized.task.summary.state, AgentTaskState::Cancelled);
+    assert_eq!(
+        finalized
+            .task
+            .summary
+            .latest_attempt
+            .as_ref()
+            .unwrap()
+            .attempt_id,
+        attempt_id
+    );
+    assert_eq!(finalized.attention_event_count, 1);
+    assert_eq!(
+        finalized.attention_target_agent_ids,
+        vec![controller.clone()]
+    );
+    let finalized_attempt = finalized.task.summary.latest_attempt.as_ref().unwrap();
+    assert_eq!(finalized_attempt.state, AgentTaskAttemptState::Cancelled);
+    assert_eq!(
+        finalized_attempt.terminal_result.as_deref(),
+        Some("cancelled")
+    );
+    assert_eq!(
+        finalized_attempt.terminal_reason.as_deref(),
+        Some("cancelled_by_operator")
+    );
+    let replay_finalize = db
+        .finalize_cancelled_agent_task_attempt(&owner, &task_id, &attempt_id)
+        .unwrap();
+    assert!(!replay_finalize.state_changed);
+    assert!(replay_finalize.cancel_requested);
+    assert_eq!(replay_finalize.attention_event_count, 0);
+    let attention_rows: i64 = db
+        .conn_for_tests()
+        .query_row(
+            "SELECT COUNT(*) FROM wc_agent_attention_events
+             WHERE goal_id = ?1 AND task_id = ?2 AND task_attempt_id = ?3
+               AND terminal_task_state = 'cancelled'",
+            params![goal_id, task_id, attempt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attention_rows, 1);
+
+    let completed = db
+        .complete_agent_task_attempt_at(
+            &owner,
+            &other_task,
+            &other_started.attempt.attempt_id,
+            &assignee,
+            &other_started.attempt_fence,
+            other_started.attempt.attempt_controller_generation,
+            AgentTaskState::Succeeded,
+            Some("done"),
+            Some("completed"),
+            "cancel-other-complete",
+            T0 + 7,
+        )
+        .unwrap();
+    assert_eq!(completed.task.state, AgentTaskState::Succeeded);
+    assert_eq!(
+        db.cancel_agent_task_at(&owner, &other_task, "cancel-terminal", None, T0 + 8)
+            .unwrap_err()
+            .code(),
+        "agent_task_terminal"
+    );
+    assert_eq!(
+        db.finalize_cancelled_agent_task_attempt(
+            &owner,
+            &other_task,
+            &other_started.attempt.attempt_id,
+        )
+        .unwrap_err()
+        .code(),
+        "agent_task_terminal"
+    );
+}
+
+#[test]
+fn finalize_cancelled_attempt_never_overwrites_terminal_truth_and_completion_race_is_atomic() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(&temp.path().join("cancel-race.db")).unwrap());
+    let owner = principal('e');
+    let assignee = agent(&db, &owner, "cancel-race-agent");
+
+    for (index, outcome) in [
+        (0_i64, AgentTaskState::Succeeded),
+        (1_i64, AgentTaskState::Failed),
+    ] {
+        let now = T0 + index * 20;
+        let task_id =
+            create_assigned_task(&db, &owner, &assignee, &format!("cancel-race-task-{index}"));
+        let started = start(
+            &db,
+            &owner,
+            &task_id,
+            &assignee,
+            &format!("cancel-race-start-{index}"),
+            now + 1,
+        );
+        db.cancel_agent_task_at(
+            &owner,
+            &task_id,
+            &format!("cancel-race-request-{index}"),
+            Some("stop"),
+            now + 2,
+        )
+        .unwrap();
+        let attempt_id = started.attempt.attempt_id.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_thread = Arc::clone(&barrier);
+        let db_thread = Arc::clone(&db);
+        let owner_thread = owner.clone();
+        let task_thread = task_id.clone();
+        let attempt_thread = attempt_id.clone();
+        let assignee_thread = assignee.clone();
+        let fence = started.attempt_fence.clone();
+        let generation = started.attempt.attempt_controller_generation;
+        let completion_key = format!("cancel-race-complete-{index}");
+        let handle = std::thread::spawn(move || {
+            barrier_thread.wait();
+            db_thread.complete_agent_task_attempt_at(
+                &owner_thread,
+                &task_thread,
+                &attempt_thread,
+                &assignee_thread,
+                &fence,
+                generation,
+                outcome,
+                Some(if outcome == AgentTaskState::Succeeded {
+                    "done"
+                } else {
+                    "failed"
+                }),
+                Some(if outcome == AgentTaskState::Succeeded {
+                    "completed"
+                } else {
+                    "failed"
+                }),
+                &completion_key,
+                now + 4,
+            )
+        });
+        barrier.wait();
+        let finalize = db.finalize_cancelled_agent_task_attempt(&owner, &task_id, &attempt_id);
+        let completion = handle.join().unwrap();
+        let detail = db.read_agent_task_at(&owner, &task_id, now + 6).unwrap();
+        let attempt_state: String = db
+            .conn_for_tests()
+            .query_row(
+                "SELECT state FROM wc_agent_task_attempts WHERE attempt_id = ?1",
+                [attempt_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        match detail.summary.state {
+            AgentTaskState::Succeeded | AgentTaskState::Failed => {
+                assert_eq!(detail.summary.state, outcome);
+                assert!(
+                    completion.is_ok(),
+                    "completion must win cleanly: {completion:?}"
+                );
+                assert_eq!(attempt_state, outcome.as_str());
+                assert!(
+                    finalize.is_err(),
+                    "finalize must never overwrite terminal {outcome:?}"
+                );
+                assert_eq!(finalize.unwrap_err().code(), "agent_task_terminal");
+            }
+            AgentTaskState::Cancelled => {
+                assert!(finalize.is_ok(), "finalize must win cleanly");
+                assert!(completion.is_err(), "completion must lose cleanly");
+                assert_eq!(attempt_state, "cancelled");
+            }
+            other => panic!("unexpected raced task state {other:?}"),
+        }
+    }
+
+    // Deterministic post-terminal guard.
+    let task_id = create_assigned_task(&db, &owner, &assignee, "cancel-race-guarded");
+    let started = start(
+        &db,
+        &owner,
+        &task_id,
+        &assignee,
+        "cancel-race-guarded-start",
+        T0 + 100,
+    );
+    db.cancel_agent_task_at(
+        &owner,
+        &task_id,
+        "cancel-race-guarded-cancel",
+        None,
+        T0 + 101,
+    )
+    .unwrap();
+    db.complete_agent_task_attempt_at(
+        &owner,
+        &task_id,
+        &started.attempt.attempt_id,
+        &assignee,
+        &started.attempt_fence,
+        started.attempt.attempt_controller_generation,
+        AgentTaskState::Succeeded,
+        Some("done"),
+        Some("completed"),
+        "cancel-race-guarded-complete",
+        T0 + 102,
+    )
+    .unwrap();
+    assert_eq!(
+        db.finalize_cancelled_agent_task_attempt(&owner, &task_id, &started.attempt.attempt_id)
+            .unwrap_err()
+            .code(),
+        "agent_task_terminal"
+    );
+    let detail = db.read_agent_task_at(&owner, &task_id, T0 + 103).unwrap();
+    assert_eq!(detail.summary.state, AgentTaskState::Succeeded);
+    assert_eq!(
+        detail.summary.latest_attempt.as_ref().unwrap().state,
+        AgentTaskAttemptState::Succeeded
+    );
+}

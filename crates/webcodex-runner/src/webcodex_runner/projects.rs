@@ -36,7 +36,9 @@ pub(crate) use catalog::{parse_runner_project_toml, runner_project_summary};
 
 pub(crate) use lifecycle::{handle_project_lifecycle_operation, handle_project_operation};
 
-pub(crate) use managed_worktree::handle_prepare_managed_worktree_operation;
+pub(crate) use managed_worktree::{
+    handle_managed_worktree_lifecycle_operation, handle_prepare_managed_worktree_operation,
+};
 
 #[cfg(test)]
 use registration::build_project_toml;

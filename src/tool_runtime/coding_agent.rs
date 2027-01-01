@@ -78,9 +78,21 @@ pub(crate) struct CodingAgentPreparedStart {
     pub(crate) intent_fingerprint: String,
     client: crate::runner_protocol::RunnerView,
     project_root: String,
-    instruction: String,
+    pub(crate) instruction: String,
     config: BTreeMap<String, CodingAgentConfigValue>,
     timeout_secs: u64,
+}
+
+impl CodingAgentPreparedStart {
+    pub(crate) fn recompute_intent_fingerprint(&mut self) {
+        self.intent_fingerprint = intent_fingerprint(
+            &self.runtime_project_id,
+            &self.provider_id,
+            &self.instruction,
+            &self.config,
+            self.timeout_secs,
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,13 +495,7 @@ impl ToolRuntime {
                     return error;
                 }
             };
-            prepared.intent_fingerprint = intent_fingerprint(
-                &prepared.runtime_project_id,
-                &prepared.provider_id,
-                &prepared.instruction,
-                &prepared.config,
-                prepared.timeout_secs,
-            );
+            prepared.recompute_intent_fingerprint();
         }
         if let Err(code) = self.data_egress.enforce_outbound_text(
             self.security_db.as_ref(),
@@ -507,6 +513,7 @@ impl ToolRuntime {
                 Some(&prepared.run_id),
             );
         }
+        prepared.recompute_intent_fingerprint();
         let run_id = prepared.run_id.clone();
         match self
             .dispatch_prepared_coding_agent_start(prepared, recording_session_id, auth)
@@ -591,6 +598,13 @@ impl ToolRuntime {
                 RecoveryKind::Reobserve,
                 Some(&run_id),
             ));
+        }
+        if self.coding_agent_security_context_required(&resolved.resolved_id)
+            && !client.supports(RunnerFeature::CodingAgentSecurityContextV1)
+        {
+            return Err(Self::coding_agent_security_capability_missing_result(Some(
+                &run_id,
+            )));
         }
         let client = client.view;
         let provider_instance_id = match client
@@ -1307,6 +1321,12 @@ impl ToolRuntime {
                 None,
             );
         }
+        if include_live_acp
+            && self.coding_agent_security_context_required(&resolved.resolved_id)
+            && !client.supports(RunnerFeature::CodingAgentSecurityContextV1)
+        {
+            return Self::coding_agent_security_capability_missing_result(None);
+        }
         let client = client.view;
         let provider_instance_id = match client
             .coding_agent_providers
@@ -2003,7 +2023,7 @@ pub(crate) fn diagnose_result_from_response(
     }
 }
 
-fn intent_fingerprint(
+pub(crate) fn intent_fingerprint(
     project: &str,
     provider: &str,
     instruction: &str,
@@ -2326,7 +2346,7 @@ fn coding_agent_project_not_writable_result(run_id: &str) -> ToolResult {
     .with_recovery(RecoveryKind::UserAction)
 }
 
-fn coding_agent_error(
+pub(crate) fn coding_agent_error(
     kind: &str,
     message: impl Into<String>,
     execution_state: &str,
@@ -2337,6 +2357,8 @@ fn coding_agent_error(
         message.into(),
         json!({
             "error_kind": kind,
+            "failure_kind": kind,
+            "state_changed": false,
             "run_id": run_id,
             "execution_state": execution_state,
         }),
@@ -3053,6 +3075,7 @@ mod tests {
                     provider_id: "codex".to_string(),
                     provider_instance_id: "provider".to_string(),
                     name: "Codex".to_string(),
+                    cumulative_token_usage_v1: false,
                 }]),
                 coding_agent_inventory: Some(CodingAgentRunInventory { runs: Vec::new() }),
                 client_id: "client".to_string(),

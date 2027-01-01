@@ -843,6 +843,9 @@ fn wave2_pass1_parent_junction_rejected_before_acl_grant() {
             readonly_roots: Vec::new(),
             allow_network: false,
             journal_dir: Some(journal.clone()),
+            protect_git_metadata: false,
+            source_git_dir: None,
+            git_protection_error: None,
         }),
     };
     let error = match ManagedChild::spawn_with_policy(&mut command, options) {
@@ -2205,4 +2208,41 @@ STOLEN_TOKEN = "WEBCODEX_DESKTOP_MCP_GITHUB_0"
     assert!(super::shell::is_never_allowlistable_env_key(
         "WEBCODEX_DESKTOP_MCP_GITHUB_0"
     ));
+}
+
+#[test]
+fn wave3_spawn_options_wire_git_metadata_protection() {
+    let dir = wave2_tempdir();
+    let root = dir.path();
+    let source = root.join("source");
+    let worktree = root.join("managed");
+    let source_git = source.join(".git");
+    let worktree_gitdir = source_git.join("worktrees").join("managed");
+    std::fs::create_dir_all(&worktree_gitdir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree_gitdir.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", worktree_gitdir.display()),
+    )
+    .unwrap();
+
+    let policy = RunnerPolicy::default();
+    let worktree_options = policy.spawn_options(Some(&worktree), Vec::new());
+    let worktree_spec = worktree_options.sandbox.expect("sandbox spec");
+    assert!(worktree_spec.protect_git_metadata);
+    assert_eq!(
+        worktree_spec.source_git_dir.as_deref(),
+        Some(std::fs::canonicalize(&source_git).unwrap().as_path())
+    );
+
+    let repo_options = policy.spawn_options(Some(&source), Vec::new());
+    let repo_spec = repo_options.sandbox.expect("sandbox spec");
+    assert!(repo_spec.protect_git_metadata);
+    assert_eq!(repo_spec.source_git_dir, None);
+
+    let no_project = policy.spawn_options(None, Vec::new());
+    let no_project_spec = no_project.sandbox.expect("sandbox spec");
+    assert!(!no_project_spec.protect_git_metadata);
+    assert_eq!(no_project_spec.source_git_dir, None);
 }

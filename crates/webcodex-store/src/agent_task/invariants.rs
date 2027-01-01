@@ -395,7 +395,7 @@ fn load_owned_task(
             "SELECT task_id, assignee_agent_id, title, instruction,
                     source_conversation_id, source_message_id, referenced_project_id,
                     state, latest_attempt_id, created_at_unix_ms, updated_at_unix_ms,
-                    terminal_at_unix_ms
+                    terminal_at_unix_ms, cancel_requested_at_unix_ms
              FROM wc_agent_tasks
              WHERE task_id = ?1 AND owner_principal_kind = ?2 AND owner_principal_digest = ?3",
             params![task_id, principal.kind, principal.digest],
@@ -413,6 +413,7 @@ fn load_owned_task(
                     row.get::<_, i64>(9)?,
                     row.get::<_, i64>(10)?,
                     row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
                 ))
             },
         )
@@ -443,6 +444,7 @@ fn load_owned_task(
                 created_at_unix_ms: row.9,
                 updated_at_unix_ms: row.10,
                 terminal_at_unix_ms: row.11,
+                cancel_requested_at_unix_ms: row.12,
                 latest_attempt: None,
                 latest_coding_run: None,
                 latest_endpoint_execution: None,
@@ -465,6 +467,7 @@ fn load_owned_task(
         created_at_unix_ms: row.9,
         updated_at_unix_ms: row.10,
         terminal_at_unix_ms: row.11,
+        cancel_requested_at_unix_ms: row.12,
         latest_attempt: Some(latest_attempt),
         latest_coding_run,
         latest_endpoint_execution,
@@ -620,19 +623,32 @@ fn load_coding_run_binding_for_attempt(
 
 fn blocking_execution_error(
     binding: Option<&AgentTaskCodingRunBindingRecord>,
+    endpoint: Option<&AgentTaskEndpointExecutionRecord>,
 ) -> Option<CommunicationStoreError> {
-    let binding = binding.filter(|binding| binding.dispatch_state.blocks_replacement())?;
-    if binding.dispatch_state == AgentTaskCodingRunDispatchState::OutcomeUnknown
-        || binding.last_observed_run_state.as_ref() == Some(&CodingAgentRunState::Lost)
-    {
+    if let Some(binding) = binding.filter(|binding| binding.dispatch_state.blocks_replacement()) {
+        if binding.dispatch_state == AgentTaskCodingRunDispatchState::OutcomeUnknown
+            || binding.last_observed_run_state.as_ref() == Some(&CodingAgentRunState::Lost)
+        {
+            return Some(CommunicationStoreError::new(
+                "agent_task_execution_outcome_unknown",
+                "AgentTask has a CodingAgent execution whose outcome is unresolved; reconcile the exact bound Run before replacement",
+            ));
+        }
+        return Some(CommunicationStoreError::new(
+            "agent_task_execution_active",
+            "AgentTask has a bound CodingAgent execution that must be reconciled before replacement",
+        ));
+    }
+    let endpoint = endpoint.filter(|endpoint| endpoint.blocks_replacement())?;
+    if endpoint.wake_state == AgentWakeState::DeliveryUnknown {
         Some(CommunicationStoreError::new(
             "agent_task_execution_outcome_unknown",
-            "AgentTask has a CodingAgent execution whose outcome is unresolved; reconcile the exact bound Run before replacement",
+            "AgentTask has an AgentEndpoint execution whose outcome is unresolved; reconcile the exact attempt before replacement",
         ))
     } else {
         Some(CommunicationStoreError::new(
             "agent_task_execution_active",
-            "AgentTask has a bound CodingAgent execution that must be reconciled before replacement",
+            "AgentTask has a bound AgentEndpoint execution that must be reconciled before replacement",
         ))
     }
 }
@@ -661,7 +677,11 @@ fn materialize_expired_latest_attempt(
     let execution_blocks_replacement = task
         .latest_coding_run
         .as_ref()
-        .is_some_and(|binding| binding.dispatch_state.blocks_replacement());
+        .is_some_and(|binding| binding.dispatch_state.blocks_replacement())
+        || task
+            .latest_endpoint_execution
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.blocks_replacement());
     if !execution_blocks_replacement {
         transaction
             .execute(

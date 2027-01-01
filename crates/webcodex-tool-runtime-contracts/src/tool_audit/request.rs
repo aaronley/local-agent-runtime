@@ -532,6 +532,7 @@ pub(super) enum AgentTaskRequestAudit {
     ReconcileCodingRun,
     HeartbeatAttempt,
     CompleteAttempt,
+    CancelTask,
 }
 
 pub(super) fn typed_agent_task_request_audit(
@@ -673,6 +674,13 @@ pub(super) fn typed_agent_task_request_audit(
                             .and_then(Value::as_str)
                             .is_some(),
                 ),
+            );
+        }
+        AgentTaskRequestAudit::CancelTask => {
+            copy_keys(obj, &mut out, &["task_id", "reason"]);
+            out.insert(
+                "idempotency_key_present".to_string(),
+                Value::Bool(obj.get("idempotency_key").and_then(Value::as_str).is_some()),
             );
         }
         AgentTaskRequestAudit::CompleteAttempt => {

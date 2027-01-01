@@ -37,6 +37,7 @@ pub(super) fn complete_attempt_in_transaction(
     let attempt_state = match outcome {
         AgentTaskState::Succeeded => AgentTaskAttemptState::Succeeded,
         AgentTaskState::Failed => AgentTaskAttemptState::Failed,
+        AgentTaskState::Cancelled => AgentTaskAttemptState::Cancelled,
         AgentTaskState::Ready | AgentTaskState::Active => {
             unreachable!("validated terminal outcome")
         }
@@ -71,8 +72,8 @@ pub(super) fn complete_attempt_in_transaction(
             transaction,
             principal,
             task_id,
-            attempt_id,
-            assignee_agent_id,
+            Some(attempt_id),
+            Some(assignee_agent_id),
             outcome,
             now,
         )?;
@@ -80,7 +81,7 @@ pub(super) fn complete_attempt_in_transaction(
         transaction,
         principal,
         task_id,
-        attempt_id,
+        Some(attempt_id),
         outcome,
         now,
     )?;

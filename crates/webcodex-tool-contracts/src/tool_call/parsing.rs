@@ -546,6 +546,7 @@ impl ToolCall {
             Self::ReconcileAgentTaskCodingRun { .. } => "reconcile_agent_task_coding_run",
             Self::HeartbeatAgentTaskAttempt { .. } => "heartbeat_agent_task_attempt",
             Self::CompleteAgentTaskAttempt { .. } => "complete_agent_task_attempt",
+            Self::CancelAgentTask { .. } => "cancel_agent_task",
             Self::CreateAgentIdentity(_) => "create_agent_identity",
             Self::ListAgentIdentities(_) => "list_agent_identities",
             Self::UpdateAgentIdentity(_) => "update_agent_identity",

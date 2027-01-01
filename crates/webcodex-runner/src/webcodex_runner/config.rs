@@ -207,6 +207,9 @@ pub(crate) struct AcpAgentConfig {
     /// explicitly named here. The live advertised option still validates value.
     #[serde(default)]
     pub(crate) allowed_config_options: Vec<String>,
+    /// Provider declares ACP usage token counts are cumulative session totals.
+    #[serde(default)]
+    pub(crate) cumulative_token_usage_v1: bool,
 }
 
 fn default_acp_max_concurrent_runs() -> usize {
@@ -611,6 +614,14 @@ impl RunnerPolicy {
             writable_roots.push(root.to_path_buf());
         }
         writable_roots.extend(extra_writable);
+        let protect_git_metadata = project_root.is_some();
+        let (source_git_dir, git_protection_error) = match project_root {
+            Some(root) => match managed_worktree_source_git_dir(root) {
+                Ok(source_git_dir) => (source_git_dir, None),
+                Err(error) => (None, Some(error)),
+            },
+            None => (None, None),
+        };
         let journal_dir = self
             .sandbox
             .temp_root
@@ -655,6 +666,9 @@ impl RunnerPolicy {
                 readonly_roots: self.sandbox.readonly_roots.clone(),
                 allow_network,
                 journal_dir: Some(journal_dir),
+                protect_git_metadata,
+                source_git_dir,
+                git_protection_error,
             }),
         }
     }
@@ -2915,6 +2929,7 @@ mod acp_config_tests {
             args: Vec::new(),
             env_from_env: BTreeMap::new(),
             allowed_config_options: Vec::new(),
+            cumulative_token_usage_v1: false,
         }
     }
 
@@ -3332,6 +3347,292 @@ url = "https://mcp.context7.com/mcp"
     }
 }
 
+fn config_metadata_is_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn config_paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn open_config_no_reparse(
+    path: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata), std::io::Error> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FLAGS: u32 = 0x0020_0000 | 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS)
+            .open(path)?
+    };
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(any(windows, unix)))]
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if config_metadata_is_reparse(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "is a reparse point",
+        ));
+    }
+    Ok((file, metadata))
+}
+
+fn config_read_bounded_regular(
+    path: &Path,
+    max_bytes: usize,
+    missing_ok: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let (file, metadata) = match open_config_no_reparse(path) {
+        Ok(pair) => pair,
+        Err(error) if missing_ok && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > max_bytes as u64 {
+        return Err("is not a small regular file".to_string());
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err("exceeds bounded size".to_string());
+    }
+    Ok(Some(bytes))
+}
+
+fn config_strict_single_line(bytes: &[u8]) -> Result<&str, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "is not valid UTF-8".to_string())?;
+    let trimmed = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+        return Err("must contain a single line".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn managed_worktree_source_git_dir(project_root: &Path) -> Result<Option<PathBuf>, String> {
+    let git_marker = project_root.join(".git");
+    let (file, metadata) = match open_config_no_reparse(&git_marker) {
+        Ok(pair) => pair,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "managed_worktree_git_metadata_invalid: {} cannot be inspected: {error}",
+                git_marker.display()
+            ));
+        }
+    };
+    if metadata.file_type().is_dir() {
+        return Ok(None);
+    }
+    if !metadata.file_type().is_file() || metadata.len() > 8192 {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} is not a small regular gitdir pointer file",
+            git_marker.display()
+        ));
+    }
+    use std::io::Read;
+    let mut contents_bytes = Vec::new();
+    file.take(8193)
+        .read_to_end(&mut contents_bytes)
+        .map_err(|error| {
+            format!(
+                "managed_worktree_git_metadata_invalid: {} cannot be read: {error}",
+                git_marker.display()
+            )
+        })?;
+    if contents_bytes.len() > 8192 {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} exceeds 8192 bytes",
+            git_marker.display()
+        ));
+    }
+    let contents = config_strict_single_line(&contents_bytes).map_err(|error| {
+        format!(
+            "managed_worktree_git_metadata_invalid: {} {error}",
+            git_marker.display()
+        )
+    })?;
+    let line = contents.trim();
+    let gitdir = line.strip_prefix("gitdir:").ok_or_else(|| {
+        format!(
+            "managed_worktree_git_metadata_invalid: {} lacks gitdir prefix",
+            git_marker.display()
+        )
+    })?;
+    let gitdir = gitdir.trim();
+    if gitdir.is_empty() || gitdir.contains('\0') {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} gitdir pointer is empty or invalid",
+            git_marker.display()
+        ));
+    }
+    let gitdir_path = PathBuf::from(gitdir);
+    let resolved = if gitdir_path.is_absolute() {
+        gitdir_path
+    } else {
+        project_root.join(gitdir_path)
+    };
+    let canonical = std::fs::canonicalize(&resolved).map_err(|error| {
+        format!(
+            "managed_worktree_git_metadata_invalid: {} gitdir {} cannot be resolved: {error}",
+            git_marker.display(),
+            resolved.display()
+        )
+    })?;
+    let worktree_name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty());
+    if worktree_name.is_none() {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} gitdir {} has no worktree name",
+            git_marker.display(),
+            canonical.display()
+        ));
+    }
+    let worktrees_dir = canonical.parent().ok_or_else(|| {
+        format!(
+            "managed_worktree_git_metadata_invalid: {} gitdir {} has no parent",
+            git_marker.display(),
+            canonical.display()
+        )
+    })?;
+    if worktrees_dir.file_name().and_then(|name| name.to_str()) != Some("worktrees") {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} gitdir {} is not under .git/worktrees",
+            git_marker.display(),
+            canonical.display()
+        ));
+    }
+    let source_git = worktrees_dir.parent().ok_or_else(|| {
+        format!(
+            "managed_worktree_git_metadata_invalid: {} gitdir {} has no source .git",
+            git_marker.display(),
+            canonical.display()
+        )
+    })?;
+    if source_git.file_name().and_then(|name| name.to_str()) != Some(".git") {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} gitdir {} source is not a .git directory",
+            git_marker.display(),
+            canonical.display()
+        ));
+    }
+    let git_dir_meta = std::fs::symlink_metadata(source_git).map_err(|error| {
+        format!(
+            "managed_worktree_git_metadata_invalid: source git metadata {} cannot be inspected: {error}",
+            source_git.display()
+        )
+    })?;
+    if config_metadata_is_reparse(&git_dir_meta) || !git_dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: source git metadata {} is not a regular directory",
+            source_git.display()
+        ));
+    }
+    let commondir_path = canonical.join("commondir");
+    let commondir_bytes = config_read_bounded_regular(&commondir_path, 8192, false)
+        .map_err(|error| {
+            format!(
+                "managed_worktree_git_metadata_invalid: {} cannot be read: {error}",
+                commondir_path.display()
+            )
+        })?
+        .unwrap_or_default();
+    if commondir_bytes.contains(&b'\r') || commondir_bytes.contains(&0) {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} contains forbidden characters",
+            commondir_path.display()
+        ));
+    }
+    let commondir = config_strict_single_line(&commondir_bytes).map_err(|error| {
+        format!(
+            "managed_worktree_git_metadata_invalid: {} {error}",
+            commondir_path.display()
+        )
+    })?;
+    let commondir = commondir.trim();
+    if commondir.is_empty() {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: {} is empty",
+            commondir_path.display()
+        ));
+    }
+    let commondir_candidate = {
+        let path = PathBuf::from(commondir);
+        if path.is_absolute() {
+            path
+        } else {
+            canonical.join(path)
+        }
+    };
+    let canonical_commondir = std::fs::canonicalize(&commondir_candidate).map_err(|error| {
+        format!(
+            "managed_worktree_git_metadata_invalid: commondir {} cannot be resolved: {error}",
+            commondir_candidate.display()
+        )
+    })?;
+    let commondir_meta = std::fs::symlink_metadata(&canonical_commondir).map_err(|error| {
+        format!(
+            "managed_worktree_git_metadata_invalid: commondir {} cannot be inspected: {error}",
+            canonical_commondir.display()
+        )
+    })?;
+    if config_metadata_is_reparse(&commondir_meta) || !commondir_meta.file_type().is_dir() {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: commondir {} is not a regular directory",
+            canonical_commondir.display()
+        ));
+    }
+    let canonical_source_git = std::fs::canonicalize(source_git).map_err(|error| {
+        format!(
+            "managed_worktree_git_metadata_invalid: source git metadata {} cannot be resolved: {error}",
+            source_git.display()
+        )
+    })?;
+    if !config_paths_equal(&canonical_commondir, &canonical_source_git) {
+        return Err(format!(
+            "managed_worktree_git_metadata_invalid: commondir {} does not resolve to source .git",
+            canonical_commondir.display()
+        ));
+    }
+    Ok(Some(canonical_source_git))
+}
+
 pub(crate) fn hostname() -> Option<String> {
     std::env::var("HOSTNAME")
         .ok()
@@ -3353,5 +3654,103 @@ pub(crate) fn project_registry_dir(cfg: &RunnerConfig) -> Result<PathBuf, String
     match &cfg.project_registry_dir {
         Some(project_registry_dir) => Ok(project_registry_dir.clone()),
         None => default_project_registry_dir(),
+    }
+}
+
+#[cfg(test)]
+mod managed_worktree_config_tests {
+    use super::*;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "wc-config-gitdir-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn classifies_missing_regular_directory_and_valid_worktree_layout() {
+        let root = temp_root("layout");
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        assert_eq!(managed_worktree_source_git_dir(&worktree), Ok(None));
+
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        assert_eq!(managed_worktree_source_git_dir(&worktree), Ok(None));
+
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join(".git"), "gitdir: nowhere\n").unwrap();
+        assert!(managed_worktree_source_git_dir(&plain).is_err());
+
+        let mapped_worktree = root.join("mapped-worktree");
+        std::fs::create_dir_all(&mapped_worktree).unwrap();
+        let source = root.join("source");
+        let worktree_git = source.join(".git").join("worktrees").join("w1");
+        std::fs::create_dir_all(&worktree_git).unwrap();
+        std::fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        let pointer = format!("gitdir: {}\n", worktree_git.display());
+        std::fs::write(mapped_worktree.join(".git"), pointer).unwrap();
+        let resolved = managed_worktree_source_git_dir(&mapped_worktree).unwrap();
+        assert_eq!(
+            resolved,
+            Some(std::fs::canonicalize(source.join(".git")).unwrap())
+        );
+        std::fs::write(worktree_git.join("commondir"), "../..\r\n").unwrap();
+        assert!(managed_worktree_source_git_dir(&mapped_worktree).is_err());
+        std::fs::write(worktree_git.join("commondir"), "..\nwrong\n").unwrap();
+        assert!(managed_worktree_source_git_dir(&mapped_worktree).is_err());
+        std::fs::write(worktree_git.join("commondir"), "..\n").unwrap();
+        assert!(managed_worktree_source_git_dir(&mapped_worktree).is_err());
+        std::fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        let pointer = format!("gitdir: {}\nextra-line\n", worktree_git.display());
+        std::fs::write(mapped_worktree.join(".git"), pointer).unwrap();
+        assert!(managed_worktree_source_git_dir(&mapped_worktree).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_oversized_and_misplaced_pointer_layouts() {
+        let root = temp_root("invalid");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        std::fs::write(project.join(".git"), "not-a-pointer\n").unwrap();
+        assert!(managed_worktree_source_git_dir(&project).is_err());
+
+        std::fs::write(project.join(".git"), "gitdir: \r\n").unwrap();
+        assert!(managed_worktree_source_git_dir(&project).is_err());
+
+        std::fs::write(project.join(".git"), vec![b'a'; 8193]).unwrap();
+        assert!(managed_worktree_source_git_dir(&project).is_err());
+
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            project.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .unwrap();
+        assert!(managed_worktree_source_git_dir(&project).is_err());
+
+        let wrong = root
+            .join("other")
+            .join("notgit")
+            .join("worktrees")
+            .join("w1");
+        std::fs::create_dir_all(&wrong).unwrap();
+        std::fs::write(
+            project.join(".git"),
+            format!("gitdir: {}\n", wrong.display()),
+        )
+        .unwrap();
+        assert!(managed_worktree_source_git_dir(&project).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

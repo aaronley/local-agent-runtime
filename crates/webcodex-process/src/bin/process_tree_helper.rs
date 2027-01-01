@@ -109,6 +109,50 @@ fn main() {
                 }
             }
         }
+        "probe-remove" => {
+            let path = args.get(2).expect("probe path");
+            let result = match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir(path),
+                _ => std::fs::remove_file(path),
+            };
+            match result {
+                Ok(()) => {
+                    println!("OK");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    println!("ERR:{}:{:?}", err.raw_os_error().unwrap_or(-1), err.kind());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "probe-rename" => {
+            let from = args.get(2).expect("probe from");
+            let to = args.get(3).expect("probe to");
+            match std::fs::rename(from, to) {
+                Ok(()) => {
+                    println!("OK");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    println!("ERR:{}:{:?}", err.raw_os_error().unwrap_or(-1), err.kind());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "probe-mkdir" => {
+            let path = args.get(2).expect("probe path");
+            match std::fs::create_dir(path) {
+                Ok(()) => {
+                    println!("OK");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    println!("ERR:{}:{:?}", err.raw_os_error().unwrap_or(-1), err.kind());
+                    std::process::exit(1);
+                }
+            }
+        }
         "probe-tcp" => {
             for var in [
                 "HTTP_PROXY",

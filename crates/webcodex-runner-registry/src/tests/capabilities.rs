@@ -430,6 +430,7 @@ async fn coding_agent_registration_consistency_uses_canonical_feature_semantics(
             provider_id: "codex".to_string(),
             provider_instance_id: "provider-a".to_string(),
             name: "Codex".to_string(),
+            cumulative_token_usage_v1: false,
         }]);
     metadata_without_feature.coding_agent_inventory =
         Some(webcodex_core::coding_agent::CodingAgentRunInventory::default());
@@ -496,6 +497,7 @@ async fn register_sticky_feature_state(
                 provider_id: "codex".to_string(),
                 provider_instance_id: "provider-sticky".to_string(),
                 name: "Codex".to_string(),
+                cumulative_token_usage_v1: false,
             }]);
         registration.coding_agent_inventory =
             Some(webcodex_core::coding_agent::CodingAgentRunInventory::default());

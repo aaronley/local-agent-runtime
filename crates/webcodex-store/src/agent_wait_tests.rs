@@ -978,7 +978,7 @@ fn all_wait_records_partial_matches_without_wake_and_triggers_once_on_final_matc
             &transaction,
             &owner,
             &task_a,
-            &a.attempt.attempt_id,
+            Some(a.attempt.attempt_id.as_str()),
             super::agent_task::AgentTaskState::Succeeded,
             partial.updated_at_unix_ms + 1,
         )
@@ -1017,7 +1017,7 @@ fn all_wait_records_partial_matches_without_wake_and_triggers_once_on_final_matc
             &transaction,
             &owner,
             &task_b,
-            &b.attempt.attempt_id,
+            Some(b.attempt.attempt_id.as_str()),
             super::agent_task::AgentTaskState::Succeeded,
             final_wait.updated_at_unix_ms + 1,
         )
@@ -2318,7 +2318,7 @@ fn malformed_all_wait_match_must_belong_to_registered_source() {
         &transaction,
         &owner,
         &task_b,
-        &b.attempt.attempt_id,
+        Some(b.attempt.attempt_id.as_str()),
         super::agent_task::AgentTaskState::Succeeded,
         partial.updated_at_unix_ms + 2,
     )

@@ -116,7 +116,7 @@ pub struct AgentWaitMatchRecord {
     pub sequence: i64,
     pub kind: String,
     pub task_id: String,
-    pub task_attempt_id: String,
+    pub task_attempt_id: Option<String>,
     pub terminal_task_state: AgentTaskState,
     pub occurred_at_unix_ms: i64,
 }
@@ -213,8 +213,8 @@ impl Database {
                 sequence INTEGER NOT NULL CHECK(sequence >= 1 AND sequence <= 8),
                 kind TEXT NOT NULL CHECK(kind = 'agent_task_terminal'),
                 task_id TEXT NOT NULL,
-                task_attempt_id TEXT NOT NULL,
-                terminal_task_state TEXT NOT NULL CHECK(terminal_task_state IN ('succeeded', 'failed')),
+                task_attempt_id TEXT,
+                terminal_task_state TEXT NOT NULL CHECK(terminal_task_state IN ('succeeded', 'failed', 'cancelled')),
                 occurred_at_unix_ms INTEGER NOT NULL,
                 PRIMARY KEY(wait_id, sequence),
                 UNIQUE(wait_id, kind, task_id),
@@ -497,19 +497,23 @@ impl Database {
             if !state.terminal() {
                 continue;
             }
-            let attempt_id = attempt_id.ok_or_else(|| {
-                CommunicationStoreError::new(
-                    "agent_task_storage_invariant",
-                    "terminal AgentTask is missing terminal_attempt_id",
-                )
-            })?;
+            let attempt_id = match attempt_id {
+                Some(attempt_id) => Some(attempt_id),
+                None if state == AgentTaskState::Cancelled => None,
+                None => {
+                    return Err(CommunicationStoreError::new(
+                        "agent_task_storage_invariant",
+                        "terminal AgentTask is missing terminal_attempt_id",
+                    ));
+                }
+            };
             schedule_required |= record_wait_match_in_transaction(
                 &transaction,
                 principal,
                 &wait_id,
                 &input.target_agent_id,
                 &event.task_id,
-                &attempt_id,
+                attempt_id.as_deref(),
                 state,
                 occurred_at.unwrap_or(now),
             )?;
@@ -759,7 +763,7 @@ pub(crate) fn record_agent_task_terminal_wait_matches_in_transaction(
     transaction: &Transaction<'_>,
     principal: &CommunicationPrincipal,
     task_id: &str,
-    task_attempt_id: &str,
+    task_attempt_id: Option<&str>,
     terminal_task_state: AgentTaskState,
     occurred_at_unix_ms: i64,
 ) -> Result<AgentWaitTerminalMatches, CommunicationStoreError> {
@@ -831,7 +835,7 @@ fn record_wait_match_in_transaction(
     wait_id: &str,
     target_agent_id: &str,
     task_id: &str,
-    task_attempt_id: &str,
+    task_attempt_id: Option<&str>,
     terminal_task_state: AgentTaskState,
     occurred_at_unix_ms: i64,
 ) -> Result<bool, CommunicationStoreError> {

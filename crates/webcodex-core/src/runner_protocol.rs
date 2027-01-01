@@ -1276,6 +1276,24 @@ runner_capabilities! {
         #[serde(default, skip_serializing_if = "is_false")]
         pub secret_leases_v1: bool = false;
     }
+    /// Phase 3 additive ACP worker security-context propagation support. Missing on older Runners is false.
+    CodingAgentSecurityContextV1 => RUNNER_CAPABILITY_CODING_AGENT_SECURITY_CONTEXT_V1("coding_agent_security_context_v1"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub coding_agent_security_context_v1: bool = false;
+    }
+    /// Phase 3 additive managed-worktree lifecycle operations. Missing on older Runners is false.
+    ManagedWorktreeLifecycleV1 => RUNNER_CAPABILITY_MANAGED_WORKTREE_LIFECYCLE_V1("managed_worktree_lifecycle_v1"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub managed_worktree_lifecycle_v1: bool = false;
+    }
+    /// Phase 3 additive verification-snapshot support. Missing on older Runners is false.
+    VerificationSnapshotV1 => RUNNER_CAPABILITY_VERIFICATION_SNAPSHOT_V1("verification_snapshot_v1"),
+    v2_baseline = false {
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub verification_snapshot_v1: bool = false;
+    }
 }
 
 /// Bounded, non-secret status for the Runner's active configuration generation.
@@ -3217,6 +3235,9 @@ mod envelope_tests {
                 sandbox_policy_v1: false,
                 egress_policy_v1: false,
                 secret_leases_v1: false,
+                coding_agent_security_context_v1: false,
+                managed_worktree_lifecycle_v1: false,
+                verification_snapshot_v1: false,
             },
             policy: None,
             job_concurrency_limit: Some(4),

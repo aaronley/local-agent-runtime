@@ -347,25 +347,74 @@ fn terminate_project_git_tree(
     }
 }
 
+pub(crate) fn resolve_git_executable() -> Result<std::path::PathBuf, String> {
+    static GIT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    GIT.get_or_init(|| {
+        let executable = if cfg!(windows) { "git.exe" } else { "git" };
+        let path = std::env::var_os("PATH")?;
+        for directory in std::env::split_paths(&path) {
+            if directory.as_os_str().is_empty() || !directory.is_absolute() {
+                continue;
+            }
+            let Ok(directory) = std::path::absolute(&directory) else {
+                continue;
+            };
+            if !directory.is_absolute() {
+                continue;
+            }
+            let candidate = directory.join(executable);
+            if candidate.is_file() && candidate.is_absolute() {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+    .clone()
+    .ok_or_else(|| "trusted absolute git executable not found".to_string())
+}
+
 pub(super) fn run_git_bounded(
     path: &Path,
     args: &[&str],
     timeout: Duration,
     shutdown: Option<&AtomicBool>,
 ) -> Result<BoundedGitOutput, String> {
-    run_git_bounded_with_program("git", path, args, timeout, shutdown)
+    let program = resolve_git_executable()?.to_string_lossy().into_owned();
+    run_git_bounded_with_program(&program, path, args, timeout, shutdown)
 }
 
 /// Test seam over `run_git_bounded`: the program name is passed in instead of
 /// being hardcoded to `"git"`, so lifecycle tests can drive a cross-platform
 /// fixture binary through the same bounded tree lifecycle. Production always
 /// calls [`run_git_bounded`], which passes `"git"`.
+pub(super) fn run_git_bounded_with_env(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+    extra_env: &[(String, std::ffi::OsString)],
+) -> Result<BoundedGitOutput, String> {
+    let program = resolve_git_executable()?.to_string_lossy().into_owned();
+    run_git_bounded_with_program_env(&program, path, args, timeout, shutdown, extra_env)
+}
+
 pub(crate) fn run_git_bounded_with_program(
     program: &str,
     path: &Path,
     args: &[&str],
     timeout: Duration,
     shutdown: Option<&AtomicBool>,
+) -> Result<BoundedGitOutput, String> {
+    run_git_bounded_with_program_env(program, path, args, timeout, shutdown, &[])
+}
+
+fn run_git_bounded_with_program_env(
+    program: &str,
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+    extra_env: &[(String, std::ffi::OsString)],
 ) -> Result<BoundedGitOutput, String> {
     if shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Err("git stopped during runner shutdown".to_string());
@@ -377,7 +426,25 @@ pub(crate) fn run_git_bounded_with_program(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::webcodex_runner::config::scrub_sensitive_env_from_command(&mut command);
+    // Runner Git invocations inherit no ambient environment: strip every
+    // GIT_* injection vector (config, attributes, diff, external helpers) and
+    // keep only the minimal OS bootstrap variables required to launch Git.
+    command.env_clear();
+    #[cfg(windows)]
+    for name in ["SystemRoot", "PATH", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    #[cfg(not(windows))]
+    for name in ["PATH", "TMPDIR", "TEMP", "TMP", "HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
     // ManagedChild owns the whole Git process tree: a private process group on
     // Unix, a kill-on-close Job Object on Windows. Spawn remains direct process
     // spawning with the standard Command spawn failure semantics.

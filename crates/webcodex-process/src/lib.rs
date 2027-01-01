@@ -172,6 +172,18 @@ pub struct ProcessSandboxSpec {
     pub readonly_roots: Vec<std::path::PathBuf>,
     pub allow_network: bool,
     pub journal_dir: Option<std::path::PathBuf>,
+    /// Protect `.git` metadata (and prevent delete/rename recreation of the
+    /// protected root's direct `.git` entry) for writable project/worktree
+    /// roots when using the Windows AppContainer backend.
+    pub protect_git_metadata: bool,
+    /// Canonical `<source>/.git` directory for a managed worktree checkout.
+    /// Never granted to the AppContainer; denied when broad package SIDs hold
+    /// inherited access to it.
+    pub source_git_dir: Option<std::path::PathBuf>,
+    /// Fail-closed configuration error from source `.git` discovery. When set,
+    /// Windows AppContainer spawn must fail with
+    /// `os_sandbox_worktree_isolation_unverified` before granting any ACE.
+    pub git_protection_error: Option<String>,
 }
 
 /// Host capabilities for process isolation.

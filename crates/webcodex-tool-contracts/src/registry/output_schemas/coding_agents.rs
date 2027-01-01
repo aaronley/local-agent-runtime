@@ -240,6 +240,7 @@ mod tests {
             provider_id: "codex".into(),
             provider_instance_id: "private-instance".into(),
             name: "Codex".into(),
+            cumulative_token_usage_v1: false,
         }]));
         let sample = serde_json::to_value(safe).unwrap();
         validate_schema_instance(&sample, &schema).unwrap();

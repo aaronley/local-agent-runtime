@@ -16,7 +16,7 @@ pub(crate) const AGENT_ATTENTION_EVENT_KIND_GOAL_WORKFLOW_STALLED: &str = "goal_
 pub(crate) enum AgentAttentionSource {
     AgentTaskTerminal {
         task_id: String,
-        task_attempt_id: String,
+        task_attempt_id: Option<String>,
         terminal_task_state: AgentTaskState,
     },
     GoalWorkflowStalled {
@@ -54,7 +54,7 @@ impl AgentAttentionEventRecord {
         match &self.source {
             AgentAttentionSource::AgentTaskTerminal {
                 task_attempt_id, ..
-            } => Some(task_attempt_id),
+            } => task_attempt_id.as_deref(),
             AgentAttentionSource::GoalWorkflowStalled { .. } => None,
         }
     }
@@ -95,8 +95,8 @@ const ATTENTION_TABLE_SQL: &str = "
         FOREIGN KEY(task_attempt_id) REFERENCES wc_agent_task_attempts(attempt_id),
         CHECK (
             (kind = 'agent_task_terminal'
-             AND task_id IS NOT NULL AND task_attempt_id IS NOT NULL
-             AND terminal_task_state IS NOT NULL AND terminal_task_state IN ('succeeded', 'failed')
+             AND task_id IS NOT NULL
+             AND terminal_task_state IS NOT NULL AND terminal_task_state IN ('succeeded', 'failed', 'cancelled')
              AND workflow_session_id IS NULL AND observed_window_key IS NULL
              AND observation_principal_kind IS NULL AND observation_principal_id IS NULL
              AND last_meaningful_activity_at_ms IS NULL AND last_seen_at_ms IS NULL AND goal_revision IS NULL)
@@ -121,7 +121,10 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_wc_agent_attention_events_owner_created
                 ON wc_agent_attention_events(owner_principal_digest, created_at_unix_ms, event_id);
              CREATE INDEX IF NOT EXISTS idx_wc_agent_attention_events_target_created
-                ON wc_agent_attention_events(target_agent_id, created_at_unix_ms, event_id);",
+                ON wc_agent_attention_events(target_agent_id, created_at_unix_ms, event_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_agent_attention_events_terminal_goal_task_null_attempt
+                ON wc_agent_attention_events(goal_id, task_id)
+                WHERE kind = 'agent_task_terminal' AND task_attempt_id IS NULL;",
         )?;
         Ok(())
     }
@@ -131,8 +134,8 @@ pub(super) fn create_agent_task_terminal_attention_in_transaction(
     transaction: &Transaction<'_>,
     principal: &CommunicationPrincipal,
     task_id: &str,
-    task_attempt_id: &str,
-    fallback_worker_agent_id: &str,
+    task_attempt_id: Option<&str>,
+    fallback_worker_agent_id: Option<&str>,
     terminal_task_state: AgentTaskState,
     now: i64,
 ) -> Result<(usize, Vec<String>), CommunicationStoreError> {
@@ -189,9 +192,10 @@ pub(super) fn create_agent_task_terminal_attention_in_transaction(
         )? {
             continue;
         }
-        let target_agent_id = controller_agent_id
-            .as_deref()
-            .unwrap_or(fallback_worker_agent_id);
+        let Some(target_agent_id) = controller_agent_id.as_deref().or(fallback_worker_agent_id)
+        else {
+            continue;
+        };
         require_owned_attention_target(transaction, principal, target_agent_id)?;
         if !schedule_agent_ids
             .iter()
@@ -328,7 +332,7 @@ pub(crate) fn require_agent_attention_event_for_wake(
              FROM wc_agent_attention_events e
              JOIN wc_goals g ON g.goal_id = e.goal_id
              JOIN wc_agent_tasks t ON t.task_id = e.task_id
-             JOIN wc_agent_task_attempts a
+             LEFT JOIN wc_agent_task_attempts a
                ON a.attempt_id = e.task_attempt_id AND a.task_id = e.task_id
              WHERE e.event_id = ?1
                AND e.kind = 'agent_task_terminal'
@@ -336,18 +340,15 @@ pub(crate) fn require_agent_attention_event_for_wake(
                AND g.owner_principal_kind = ?2 AND g.owner_principal_digest = ?3
                AND t.owner_principal_kind = ?2 AND t.owner_principal_digest = ?3
                AND e.target_agent_id = ?4
-               AND t.assignee_agent_id = a.assignee_agent_id
-               AND EXISTS (
+                  AND EXISTS (
                    SELECT 1 FROM wc_agent_identities target
                    WHERE target.agent_id = e.target_agent_id
                      AND target.owner_principal_kind = ?2
                      AND target.owner_principal_digest = ?3
                )
-               AND t.latest_attempt_id = e.task_attempt_id
-               AND t.terminal_attempt_id = e.task_attempt_id
                AND t.state = e.terminal_task_state
-               AND a.state = e.terminal_task_state
-               AND e.terminal_task_state IN ('succeeded', 'failed')
+               AND (e.task_attempt_id IS NULL OR (t.assignee_agent_id = a.assignee_agent_id AND t.latest_attempt_id = e.task_attempt_id AND t.terminal_attempt_id = e.task_attempt_id AND a.state = e.terminal_task_state))
+               AND e.terminal_task_state IN ('succeeded', 'failed', 'cancelled')
                AND EXISTS (
                    SELECT 1 FROM wc_goal_correlations c
                    WHERE c.goal_id = e.goal_id AND c.kind = 'agent_task'

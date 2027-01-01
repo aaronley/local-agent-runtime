@@ -11,6 +11,7 @@ fn provider(id: &str) -> CodingAgentProvider {
         provider_id: id.into(),
         provider_instance_id: format!("private-instance-{id}"),
         name: format!("{id} Agent"),
+        cumulative_token_usage_v1: false,
     }
 }
 

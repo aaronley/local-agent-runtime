@@ -1,7 +1,7 @@
 //! One ACP turn, prompt-dispatch fencing, and owned process I/O cleanup.
 
 use super::protocol::{
-    error_frame, normalize_update, notification_frame, permission_event, remaining_run_budget,
+    error_frame, normalize_update_raw, notification_frame, permission_event, remaining_run_budget,
     request_frame, result_frame, wait_outbound_write, AcpFailure, AcpOutboundWriter,
     OutboundWriteOutcome, ReaderEvent,
 };
@@ -101,7 +101,9 @@ impl CodingAgentManager {
         provider: Arc<ProviderEntry>,
         environment: Vec<(String, std::ffi::OsString)>,
         entry: Arc<RunEntry>,
+        effective_policy: RunnerPolicy,
     ) {
+        let _policy_guard = ActivePolicyGuard::new(effective_policy);
         let run_deadline = Instant::now() + Duration::from_secs(request.timeout_secs);
         if self.pre_prompt_should_stop(&request.run_id, &entry, run_deadline, "initialize") {
             return;
@@ -192,49 +194,57 @@ impl CodingAgentManager {
             }
         };
         let (tx, rx) = mpsc::sync_channel(32);
-        let _reader = match thread::Builder::new()
-            .name("wc-acp-stdout".to_string())
-            .spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => {
-                            let _ = tx.send(ReaderEvent::Eof);
-                            break;
-                        }
-                        Ok(_) if line.len() <= ACP_MESSAGE_MAX_BYTES => {
-                            let value = serde_json::from_str::<Value>(&line)
-                                .map(ReaderEvent::Message)
-                                .unwrap_or(ReaderEvent::Malformed);
-                            if tx.send(value).is_err() {
+        let _reader =
+            match thread::Builder::new()
+                .name("wc-acp-stdout".to_string())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => {
+                                let _ = tx.send(ReaderEvent::Eof);
+                                break;
+                            }
+                            Ok(_) if line.len() <= ACP_MESSAGE_MAX_BYTES => {
+                                let event = match serde_json::from_str::<
+                                    Box<serde_json::value::RawValue>,
+                                >(&line)
+                                {
+                                    Ok(raw) => match serde_json::from_str::<Value>(raw.get()) {
+                                        Ok(value) => ReaderEvent::RawMessage { value, raw },
+                                        Err(_) => ReaderEvent::Malformed,
+                                    },
+                                    Err(_) => ReaderEvent::Malformed,
+                                };
+                                if tx.send(event).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(ReaderEvent::TooLarge);
+                                break;
+                            }
+                            Err(error) => {
+                                let _ = tx.send(ReaderEvent::Io(error.kind()));
                                 break;
                             }
                         }
-                        Ok(_) => {
-                            let _ = tx.send(ReaderEvent::TooLarge);
-                            break;
-                        }
-                        Err(error) => {
-                            let _ = tx.send(ReaderEvent::Io(error.kind()));
-                            break;
-                        }
                     }
+                }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    self.setup_transport_failure(
+                        &request.run_id,
+                        &entry,
+                        &mut child,
+                        "coding_agent_reader_unavailable",
+                        AcpFailure::WorkerIo(error.kind()),
+                    );
+                    self.terminate_run_io(&mut child, &mut outbound);
+                    return;
                 }
-            }) {
-            Ok(handle) => handle,
-            Err(error) => {
-                self.setup_transport_failure(
-                    &request.run_id,
-                    &entry,
-                    &mut child,
-                    "coding_agent_reader_unavailable",
-                    AcpFailure::WorkerIo(error.kind()),
-                );
-                self.terminate_run_io(&mut child, &mut outbound);
-                return;
-            }
-        };
+            };
 
         let Some((session_id, next_id)) = self.initialize_session(
             &request,
@@ -435,10 +445,56 @@ impl CodingAgentManager {
                 );
                 return;
             }
-            match rx.recv_timeout(ACP_POLL) {
-                Ok(ReaderEvent::Message(message)) => {
+            let event = match rx.recv_timeout(ACP_POLL) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(status) = child.try_wait().ok().flatten() {
+                        AcpFailure::ProcessExited.diagnose(
+                            &request.run_id,
+                            "session/prompt",
+                            Some(status),
+                        );
+                        outbound.close();
+                        let _ =
+                            outbound.wait_finished_until(Instant::now() + ACP_IO_CLEANUP_TIMEOUT);
+                        let _ = self.worker_threads.reap_finished();
+                        self.mark_lost(&request.run_id, &entry, "coding_agent_process_exited");
+                        return;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    AcpFailure::Disconnected.diagnose(
+                        &request.run_id,
+                        "session/prompt",
+                        child.try_wait().ok().flatten(),
+                    );
+                    self.terminate_run_io(&mut child, &mut outbound);
+                    self.mark_lost(&request.run_id, &entry, "coding_agent_transport_lost");
+                    return;
+                }
+            };
+            let (message, raw_message) = match event {
+                ReaderEvent::Message(message) => (message, None),
+                ReaderEvent::RawMessage { value, raw } => (value, Some(raw)),
+                other => {
+                    AcpFailure::from_reader(other).diagnose(
+                        &request.run_id,
+                        "session/prompt",
+                        child.try_wait().ok().flatten(),
+                    );
+                    self.terminate_run_io(&mut child, &mut outbound);
+                    self.mark_lost(&request.run_id, &entry, "coding_agent_transport_lost");
+                    return;
+                }
+            };
+            {
+                {
                     if message.get("method").and_then(Value::as_str) == Some("session/update") {
-                        if let Some(event) = normalize_update(&message) {
+                        if let Some(event) = normalize_update_raw(
+                            &message,
+                            raw_message.as_deref().map_or("", |raw| raw.get()),
+                        ) {
                             entry.push_event(event);
                         }
                         continue;
@@ -653,41 +709,6 @@ impl CodingAgentManager {
                         self.cleanup_run_io(&mut child, &mut outbound);
                         return;
                     }
-                }
-                Ok(event) => {
-                    AcpFailure::from_reader(event).diagnose(
-                        &request.run_id,
-                        "session/prompt",
-                        child.try_wait().ok().flatten(),
-                    );
-                    self.terminate_run_io(&mut child, &mut outbound);
-                    self.mark_lost(&request.run_id, &entry, "coding_agent_transport_lost");
-                    return;
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(status) = child.try_wait().ok().flatten() {
-                        AcpFailure::ProcessExited.diagnose(
-                            &request.run_id,
-                            "session/prompt",
-                            Some(status),
-                        );
-                        outbound.close();
-                        let _ =
-                            outbound.wait_finished_until(Instant::now() + ACP_IO_CLEANUP_TIMEOUT);
-                        let _ = self.worker_threads.reap_finished();
-                        self.mark_lost(&request.run_id, &entry, "coding_agent_process_exited");
-                        return;
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    AcpFailure::Disconnected.diagnose(
-                        &request.run_id,
-                        "session/prompt",
-                        child.try_wait().ok().flatten(),
-                    );
-                    self.terminate_run_io(&mut child, &mut outbound);
-                    self.mark_lost(&request.run_id, &entry, "coding_agent_transport_lost");
-                    return;
                 }
             }
         }

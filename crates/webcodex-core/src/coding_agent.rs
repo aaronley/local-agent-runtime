@@ -52,6 +52,8 @@ pub struct CodingAgentProvider {
     pub provider_id: String,
     pub provider_instance_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cumulative_token_usage_v1: bool,
 }
 
 /// Safe discovery metadata, not a provider replacement fence or execution authority.
@@ -64,6 +66,12 @@ pub struct CodingAgentProviderSummary {
     pub provider_id: String,
     #[schemars(length(min = 1, max = CODING_AGENT_MAX_PROVIDER_NAME_BYTES))]
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cumulative_token_usage_v1: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn safe_provider_inventory(
@@ -82,6 +90,7 @@ pub fn safe_provider_inventory(
         .map(|provider| CodingAgentProviderSummary {
             provider_id: provider.provider_id.clone(),
             name: provider.name.clone(),
+            cumulative_token_usage_v1: provider.cumulative_token_usage_v1,
         })
         .collect()
 }

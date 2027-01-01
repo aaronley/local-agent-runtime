@@ -844,6 +844,7 @@ async fn work_on_project_fresh_window_discovers_only_owning_runner_acp_and_admit
         provider_id: id.to_owned(),
         name: name.to_owned(),
         provider_instance_id: format!("private-provider-{id}"),
+        cumulative_token_usage_v1: false,
     };
     let project = register_runner_project_at_path_with_coding_agents(
         &runtime,

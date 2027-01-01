@@ -316,4 +316,27 @@ pub(super) const DEFINITIONS: &[ToolDefinition] = &[
         ),
         COMMUNICATION_MANAGE_SCOPES,
     ),
+    require_all_scopes(
+        permission_risk(
+            model_spec(
+            control_def(
+                "cancel_agent_task",
+                TASK_MUTATION_AUDIT,
+                ModelVisible,
+                TOOL_CATEGORY_AGENT_TASK,
+                super::ToolSemanticContract {
+                    effect: super::ToolEffect::Mutate,
+                    risk: WorkflowManage,
+                    approval: super::ToolApprovalPolicy::Standard,
+                    idempotency: super::ToolIdempotency::Keyed,
+                },
+                Some(COMMUNICATION_MANAGE),
+                true,
+            ),
+            "Cancel one exact owned AgentTask. Pass the canonical task_id and a caller-generated keyed idempotency_key; exact retry replays once and changed reuse conflicts. Ready tasks transition atomically to cancelled, retire pre-fence pending Wakes, and trigger AgentWait matches and Goal attention. Active tasks record cancel_requested_at_unix_ms, request cancellation of the bound CodingAgentRun/carrier, and become cancelled only after confirmed execution exit; when cancellation or Runner reachability is unconfirmed the timestamp is preserved and completion stays outcome_unknown. Post-fence dispatched Wakes remain delivery_unknown. Non-owners and missing tasks share the same existence-hiding result.",
+            ),
+            PERMISSION_RISK_WRITE,
+        ),
+        COMMUNICATION_MANAGE_SCOPES,
+    ),
 ];
