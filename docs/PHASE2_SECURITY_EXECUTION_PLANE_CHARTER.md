@@ -3,7 +3,7 @@
 - **Charter ID**: `LAR-PHASE2-CHARTER-v3` (finalized after Charter Audit #1 [5 P0 / 11 P1 / 5 P2] and Re-Audit #2 [2 P0 / 4 P1 / 4 P2], closing every finding against `HEAD` `070da966`; implements `LAR-06` and `docs/TARGET_ARCHITECTURE_AND_EVOLUTION.md` §5, §10 Phase 2, §11.1)
 - **Baseline Commit**: `070da966bb55a0b3e5a26d0ef4d9524073ca7ee3` (`main`, clean working tree)
 - **Governance Standard**: `docs/DEVELOPMENT_GOVERNANCE.md` v2.0, `AGENTS.md`, `docs/agent/multi-model-dev-workflow.md`, `docs/agent/permission-model.md`, `docs/AUTH_MODEL.md`, `docs/ARCHITECTURE.md`
-- **Status**: `FINAL AUDITED DELIVERY — Waves 0–3 (a6a04795, d369dbeb) + live-dogfood & #max audit remediation (4fb3ba24) complete on main; see unified acceptance report` ([phase2-unified-acceptance-report.md](implementation/phase2-unified-acceptance-report.md))
+- **Status**: `SIGNED OFF (2027-01-01, Windows x64 Gates 1–4 PASS; Unix OS Sandbox Deferred) — Waves 0–3 (a6a04795, d369dbeb) + live-dogfood & #max audit remediation (4fb3ba24) complete on main; see unified acceptance report` ([phase2-unified-acceptance-report.md](implementation/phase2-unified-acceptance-report.md))
 - **Primary Verified Host**: Windows 10/11 (`x86_64-pc-windows-msvc`, unprivileged local operator user — **no Admin/UAC/WFP driver required**)
 - **Secondary Platform Posture**: Unix (`linux`/`macos`) cross-platform contracts + `rlimit`/`PR_SET_PDEATHSIG` implemented cleanly behind `#[cfg(unix)]`, with honest fail-closed `SandboxCapabilities { os_sandbox_supported: false, .. }` (native Linux Landlock/seccomp/cgroups and macOS Seatbelt remain explicitly **unverified / deferred** until tested on native Unix hosts).
 
