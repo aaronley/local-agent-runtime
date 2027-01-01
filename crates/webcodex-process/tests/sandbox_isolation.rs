@@ -1150,3 +1150,194 @@ fn sweep_retains_journal_on_failure_and_treats_access_denied_pid_alive() {
         "journal must be retained when ACE revoke/profile deletion fails"
     );
 }
+
+#[test]
+fn gate1_appcontainer_accepts_canonicalized_verbatim_drive_root_and_rejects_unc() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+
+    let run = RunDir::create("verbatim-drive");
+    let (bin_dir, helper) = install_helper(&run);
+    let project = run.path.join("project");
+    let sibling = run.path.join("sibling");
+    let journal = run.path.join("journal");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    let allowed_path = project.join("hello.txt");
+    fs::write(&allowed_path, "CANONICAL_OK").unwrap();
+    let sibling_canary = sibling.join("secret.txt");
+    fs::write(&sibling_canary, "SIBLING_CANARY").unwrap();
+
+    // Runner canonicalizes every registered project root on Windows, yielding
+    // a `\\?\<Drive>:\...` verbatim disk prefix.
+    let canonical_project = fs::canonicalize(&project).expect("canonicalize project root");
+    assert!(
+        canonical_project.to_string_lossy().starts_with(r"\\?\"),
+        "expected Windows verbatim disk prefix, got {}",
+        canonical_project.display()
+    );
+
+    let mut cmd = Command::new(&helper);
+    cmd.current_dir(&canonical_project)
+        .args(["probe-read", "hello.txt"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let options = appcontainer_options(
+        vec![canonical_project.clone()],
+        vec![bin_dir.clone()],
+        journal.clone(),
+        true,
+    );
+    let mut child =
+        ManagedChild::spawn_with_policy(&mut cmd, options).expect("spawn with canonicalized root");
+    assert_eq!(
+        child.enforcement_level(),
+        ProcessSandboxEnforcementLevel::WindowsAppContainer
+    );
+    let (stdout, stderr) = read_all(&mut child);
+    let status = child.wait().expect("wait child");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(stdout, "OK:12", "stdout={stdout:?}");
+
+    // Sibling canary outside canonicalized root stays denied by OS kernel.
+    let mut deny_cmd = Command::new(&helper);
+    deny_cmd
+        .current_dir(&canonical_project)
+        .args(["probe-read", sibling_canary.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let deny_options = appcontainer_options(
+        vec![canonical_project],
+        vec![bin_dir.clone()],
+        journal.clone(),
+        true,
+    );
+    let mut deny_child =
+        ManagedChild::spawn_with_policy(&mut deny_cmd, deny_options).expect("spawn deny probe");
+    let (deny_out, _deny_err) = read_all(&mut deny_child);
+    let deny_status = deny_child.wait().expect("wait deny child");
+    assert_ne!(deny_status.code(), Some(0));
+    assert!(!deny_out.contains("SIBLING_CANARY"));
+
+    // UNC prefixes must still fail closed before profile/ACL creation.
+    let mut unc_cmd = Command::new(&helper);
+    unc_cmd
+        .args(["probe-read", "hello.txt"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let unc_options = appcontainer_options(
+        vec![PathBuf::from(r"\\localhost\c$\Windows")],
+        vec![bin_dir],
+        journal,
+        true,
+    );
+    let err = ManagedChild::spawn_with_policy(&mut unc_cmd, unc_options)
+        .err()
+        .expect("UNC root must fail closed");
+    assert!(
+        err.to_string().contains("unsupported sandbox path prefix"),
+        "unexpected UNC error: {err}"
+    );
+}
+
+#[test]
+fn gate1_appcontainer_runs_system_cmd_exe_without_write_dac() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+
+    let run = RunDir::create("system-cmd");
+    let project = run.path.join("project");
+    let sibling = run.path.join("sibling");
+    let journal = run.path.join("journal");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(project.join("hello.txt"), "SYSTEM_CMD_OK\n").unwrap();
+    let sibling_canary = sibling.join("secret.txt");
+    fs::write(&sibling_canary, "SIBLING_SECRET_DENIED\n").unwrap();
+
+    let canonical_project = fs::canonicalize(&project).expect("canonicalize project");
+    let cmd_exe = std::env::var_os("COMSPEC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+
+    // Authorized read via TrustedInstaller-owned cmd.exe succeeds without WRITE_DAC,
+    // even under isolated environment mode (without leaking host USERPROFILE).
+    let mut cmd = Command::new(&cmd_exe);
+    cmd.current_dir(&canonical_project)
+        .env_clear()
+        .env(webcodex_process::ISOLATED_ENV_MARKER, "1")
+        .env(
+            "SystemRoot",
+            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+        )
+        .args(["/D", "/C", "type", "hello.txt"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut options = appcontainer_options(
+        vec![canonical_project.clone()],
+        Vec::new(),
+        journal.clone(),
+        true,
+    );
+    options.windows_creation_flags = 0x0800_0000; // CREATE_NO_WINDOW (translated to DETACHED_PROCESS in AppContainer)
+    let mut child = ManagedChild::spawn_with_policy(&mut cmd, options)
+        .expect("system cmd.exe must spawn in AppContainer without WRITE_DAC");
+    drop(child.take_stdin());
+    assert_eq!(
+        child.enforcement_level(),
+        ProcessSandboxEnforcementLevel::WindowsAppContainer
+    );
+    let (stdout, stderr) = read_all(&mut child);
+    let status = child.wait().expect("wait cmd.exe");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(stdout.contains("SYSTEM_CMD_OK"), "stdout={stdout:?}");
+
+    // Outside sibling canary stays OS-denied.
+    let mut deny_cmd = Command::new(&cmd_exe);
+    deny_cmd
+        .current_dir(&canonical_project)
+        .env_clear()
+        .env(webcodex_process::ISOLATED_ENV_MARKER, "1")
+        .env(
+            "SystemRoot",
+            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+        )
+        .args(["/D", "/C", "type", sibling_canary.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut deny_options = appcontainer_options(vec![canonical_project], Vec::new(), journal, true);
+    deny_options.windows_creation_flags = 0x0800_0000;
+    let mut deny_child =
+        ManagedChild::spawn_with_policy(&mut deny_cmd, deny_options).expect("spawn deny cmd.exe");
+    drop(deny_child.take_stdin());
+    // Read raw bytes because localized Windows cmd.exe writes non-UTF-8 stderr (e.g. GBK).
+    let mut deny_out_bytes = Vec::new();
+    let mut deny_err_bytes = Vec::new();
+    deny_child
+        .take_stdout()
+        .unwrap()
+        .read_to_end(&mut deny_out_bytes)
+        .unwrap();
+    deny_child
+        .take_stderr()
+        .unwrap()
+        .read_to_end(&mut deny_err_bytes)
+        .unwrap();
+    let deny_out = String::from_utf8_lossy(&deny_out_bytes);
+    let deny_status = deny_child.wait().expect("wait deny cmd.exe");
+    assert_ne!(deny_status.code(), Some(0));
+    assert!(!deny_out.contains("SIBLING_SECRET_DENIED"));
+}

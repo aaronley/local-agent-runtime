@@ -401,6 +401,7 @@ static TEST_HTTP_OVERRIDES: std::sync::OnceLock<Mutex<Vec<TestHttpOverride>>> =
 #[cfg(test)]
 pub(crate) struct TestHttpOverrideGuard {
     domain: String,
+    _policy_guard: Option<crate::webcodex_runner::config::ActivePolicyGuard>,
 }
 
 #[cfg(test)]
@@ -424,7 +425,22 @@ pub(crate) fn install_test_http_override(override_cfg: TestHttpOverride) -> Test
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(override_cfg);
-    TestHttpOverrideGuard { domain }
+    // Isolate direct Streamable HTTP unit tests from unrelated parallel tests
+    // that call `RunnerRuntimeConfig::new` (setting GLOBAL_HOT_RUNNER_POLICY to
+    // DenyAll), without overriding any explicit thread-local ActivePolicyGuard.
+    let policy_guard = if crate::webcodex_runner::config::has_thread_local_spawn_policy() {
+        None
+    } else {
+        let mut policy = crate::webcodex_runner::config::RunnerPolicy::default();
+        policy.egress.mode = webcodex_core::egress_policy::EgressMode::Unrestricted;
+        Some(crate::webcodex_runner::config::ActivePolicyGuard::new(
+            policy,
+        ))
+    };
+    TestHttpOverrideGuard {
+        domain,
+        _policy_guard: policy_guard,
+    }
 }
 
 #[cfg(test)]

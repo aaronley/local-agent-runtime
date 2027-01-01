@@ -25,14 +25,15 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-    NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    GetExplicitEntriesFromAclW, GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, DENY_ACCESS,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, CopySid, CreateRestrictedToken, FreeSid, GetLengthSid,
+    AllocateAndInitializeSid, CopySid, CreateRestrictedToken, EqualSid, FreeSid, GetLengthSid,
     SetTokenInformation, TokenIntegrityLevel, ACL, DACL_SECURITY_INFORMATION,
     DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
     SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
@@ -430,6 +431,26 @@ fn quote_arg(arg: &str) -> String {
     out
 }
 
+/// Strip the Windows verbatim drive prefix (`\\?\C:\...`) for standard-length
+/// paths passed as `CreateProcessW`'s `lpCurrentDirectory` so `cmd.exe` does
+/// not treat canonicalized project roots as UNC paths.
+fn strip_verbatim_disk_prefix(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut comps = path.components();
+    if let Some(Component::Prefix(prefix)) = comps.next() {
+        if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+            if let Some(raw) = path.to_str() {
+                if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                    if stripped.len() <= 259 {
+                        return PathBuf::from(stripped);
+                    }
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Open the final path component with a pinned handle after walking EVERY
 /// component from the volume/drive root down to the leaf. Each component is
 /// opened with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`
@@ -447,18 +468,33 @@ fn open_pinned_path_no_reparse(path: &Path, final_access: u32) -> io::Result<Own
         let is_last = index + 1 == components.len();
         match component {
             Component::Prefix(prefix) => {
-                let text = prefix.as_os_str().to_string_lossy();
-                if text.starts_with(r"\\") || text.len() != 2 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "unsupported sandbox path prefix ({}): {}",
-                            absolute.display(),
-                            text
-                        ),
-                    ));
+                use std::path::Prefix;
+                match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        let drive_char = char::from(drive).to_ascii_uppercase();
+                        if !drive_char.is_ascii_alphabetic() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "unsupported sandbox path prefix ({}): {}",
+                                    absolute.display(),
+                                    prefix.as_os_str().to_string_lossy()
+                                ),
+                            ));
+                        }
+                        current.push(format!("{drive_char}:"));
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "unsupported sandbox path prefix ({}): {}",
+                                absolute.display(),
+                                prefix.as_os_str().to_string_lossy()
+                            ),
+                        ));
+                    }
                 }
-                current.push(component.as_os_str());
                 continue;
             }
             Component::RootDir => {
@@ -657,6 +693,100 @@ fn revoke_path_acl(path: &Path, sid: PSID) -> io::Result<()> {
         .map_err(|message| io::Error::new(io::ErrorKind::Other, message))
 }
 
+/// Return true when `path`'s existing DACL already grants
+/// `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) full Read+Execute without any
+/// matching Deny ACE. This lets AppContainer spawn `TrustedInstaller`-owned
+/// system executables (`C:\Windows\System32\cmd.exe`, `powershell.exe`, etc.)
+/// without attempting a `WRITE_DAC` mutation as an unprivileged user.
+fn path_already_allows_all_app_packages_rx(path: &Path) -> bool {
+    const GENERIC_READ_BIT: u32 = 0x8000_0000;
+    const GENERIC_EXECUTE_BIT: u32 = 0x2000_0000;
+    const GENERIC_ALL_BIT: u32 = 0x1000_0000;
+
+    let Ok(handle) = open_pinned_path_no_reparse(path, READ_CONTROL) else {
+        return false;
+    };
+    let app_pkg_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 15],
+    };
+    let Ok(all_app_packages_sid) =
+        OwnedSid::allocate(&app_pkg_authority, 2, [2, 1, 0, 0, 0, 0, 0, 0])
+    else {
+        return false;
+    };
+    let world_authority = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 1],
+    };
+    let Ok(everyone_sid) = OwnedSid::allocate(&world_authority, 1, [0; 8]) else {
+        return false;
+    };
+
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: pinned handle with READ_CONTROL; outputs checked before dereference.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle.raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    if err != 0 || security_descriptor.is_null() || dacl.is_null() {
+        if !security_descriptor.is_null() {
+            let _ = LocalAllocGuard(security_descriptor);
+        }
+        return false;
+    }
+    let _descriptor_guard = LocalAllocGuard(security_descriptor);
+
+    let mut count: u32 = 0;
+    let mut raw_entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
+    // SAFETY: valid DACL from GetSecurityInfo; returned buffer freed via LocalFree.
+    let list_err = unsafe { GetExplicitEntriesFromAclW(dacl, &mut count, &mut raw_entries) };
+    if list_err != 0 || raw_entries.is_null() {
+        return false;
+    }
+    let _entries_guard = LocalAllocGuard(raw_entries as *mut c_void);
+    // SAFETY: `raw_entries` has `count` initialized `EXPLICIT_ACCESS_W` items.
+    let entries = unsafe { std::slice::from_raw_parts(raw_entries, count as usize) };
+    let required = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    let mut granted: u32 = 0;
+    for entry in entries {
+        if entry.Trustee.TrusteeForm != TRUSTEE_IS_SID || entry.Trustee.ptstrName.is_null() {
+            continue;
+        }
+        let sid = entry.Trustee.ptstrName as PSID;
+        // SAFETY: SID pointers from GetExplicitEntriesFromAclW and OwnedSid are valid.
+        let is_all_app_packages = unsafe { EqualSid(sid, all_app_packages_sid.raw()) != 0 };
+        let is_everyone = unsafe { EqualSid(sid, everyone_sid.raw()) != 0 };
+        let mut mask = entry.grfAccessPermissions;
+        if (mask & GENERIC_ALL_BIT) != 0 {
+            mask |= required;
+        }
+        if (mask & GENERIC_READ_BIT) != 0 {
+            mask |= FILE_GENERIC_READ;
+        }
+        if (mask & GENERIC_EXECUTE_BIT) != 0 {
+            mask |= FILE_GENERIC_EXECUTE;
+        }
+        if entry.grfAccessMode == DENY_ACCESS
+            && (is_all_app_packages || is_everyone)
+            && (mask & required) != 0
+        {
+            return false;
+        }
+        if entry.grfAccessMode == GRANT_ACCESS && is_all_app_packages {
+            granted |= mask;
+        }
+    }
+    (granted & required) == required
+}
+
 fn merge_grant(path: &Path, sid: PSID, mask: u32, inheritance: u32) -> io::Result<()> {
     let _guard = ACL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     modify_path_dacl(path, sid, mask, inheritance, GRANT_ACCESS)
@@ -673,7 +803,55 @@ struct PreparedCommand {
     cmd_line_w: Vec<u16>,
     cwd_w: Option<Vec<u16>>,
     env_block: Vec<u16>,
+    env_entries: Vec<(String, OsString)>,
     extra_flags: u32,
+}
+
+impl PreparedCommand {
+    /// Ensure AppContainer-required Windows environment variables exist without
+    /// ever leaking the host operator's `%USERPROFILE%` or `%LOCALAPPDATA%`.
+    /// When a Runner launches in `environment_mode = "isolated"`, `CreateProcessW`
+    /// with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` fails with
+    /// `ERROR_ENVVAR_NOT_FOUND` (203) if required profile/temp keys are absent.
+    fn ensure_appcontainer_env(&mut self, sandbox_dir: &Path) {
+        let dir_os = strip_verbatim_disk_prefix(sandbox_dir).into_os_string();
+        let mut changed = false;
+        for key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"] {
+            if !self
+                .env_entries
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+            {
+                self.env_entries.push((key.to_string(), dir_os.clone()));
+                changed = true;
+            }
+        }
+        if !self
+            .env_entries
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case("SystemRoot"))
+        {
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                self.env_entries.push(("SystemRoot".to_string(), root));
+                changed = true;
+            }
+        }
+        if changed {
+            self.env_entries
+                .sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+            self.env_block.clear();
+            for (key, value) in &self.env_entries {
+                self.env_block.extend(key.encode_utf16());
+                self.env_block.push('=' as u16);
+                self.env_block.extend(value.encode_wide());
+                self.env_block.push(0);
+            }
+            if self.env_block.is_empty() {
+                self.env_block.push(0);
+            }
+            self.env_block.push(0);
+        }
+    }
 }
 
 fn resolve_program_for_sandbox(command: &Command) -> io::Result<PathBuf> {
@@ -769,9 +947,10 @@ fn prepare_command(command: &Command, options: &SpawnOptions) -> io::Result<Prep
     }
     let cmd_line_w = wide(&line);
 
-    let cwd_w = command
-        .get_current_dir()
-        .map(|dir| wide_os(dir.as_os_str()));
+    let cwd_w = command.get_current_dir().map(|dir| {
+        let normalized = strip_verbatim_disk_prefix(dir);
+        wide_os(normalized.as_os_str())
+    });
 
     let entries: Vec<(OsString, Option<OsString>)> = command
         .get_envs()
@@ -840,6 +1019,7 @@ fn prepare_command(command: &Command, options: &SpawnOptions) -> io::Result<Prep
         cmd_line_w,
         cwd_w,
         env_block,
+        env_entries: env,
         extra_flags: options.windows_creation_flags,
     })
 }
@@ -1048,6 +1228,8 @@ fn create_raw_process(
                 let mut command_line = prepared.cmd_line_w.clone();
                 let mut pi: PROCESS_INFORMATION = PROCESS_INFORMATION::default();
                 // SAFETY: all pointers reference live buffers for the call.
+                // Keep CREATE_NO_WINDOW (never DETACHED_PROCESS: Windows PowerShell
+                // 5.1 exits silently with empty stdout/stderr under DETACHED_PROCESS).
                 let ok = unsafe {
                     CreateProcessW(
                         prepared.exe_w.as_ptr(),
@@ -1204,7 +1386,7 @@ pub(crate) fn spawn_appcontainer(
     spec: &ProcessSandboxSpec,
 ) -> io::Result<(RawProcess, SandboxTeardown)> {
     // Preflight every path BEFORE creating a profile or granting any ACE.
-    let prepared = prepare_command(command, options)?;
+    let mut prepared = prepare_command(command, options)?;
     let exe = prepared.exe.clone();
     let mut writable_roots: Vec<PathBuf> = Vec::new();
     for root in &spec.writable_roots {
@@ -1261,12 +1443,18 @@ pub(crate) fn spawn_appcontainer(
         })
         .cloned()
         .collect();
+    if let Some(sandbox_env_dir) = temp_dirs.first().or_else(|| writable_roots.first()) {
+        prepared.ensure_appcontainer_env(sandbox_env_dir);
+    }
 
+    let exe_needs_ace = !path_already_allows_all_app_packages_rx(&exe);
     let mut journal_entries: Vec<(char, PathBuf)> = Vec::new();
     for root in &readonly_roots {
         journal_entries.push(('r', root.clone()));
     }
-    journal_entries.push(('r', exe.clone()));
+    if exe_needs_ace {
+        journal_entries.push(('r', exe.clone()));
+    }
     for root in &writable_roots {
         journal_entries.push(('w', root.clone()));
     }
@@ -1317,9 +1505,14 @@ pub(crate) fn spawn_appcontainer(
             merge_grant(root, profile_sid, rx_mask, inheritance)?;
             grants.push(root.clone());
         }
-        // Direct RX ACE on the resolved executable itself.
-        merge_grant(&exe, profile_sid, rx_mask, 0)?;
-        grants.push(exe.clone());
+        // Direct RX ACE on the resolved executable when it is not already
+        // granted to ALL APPLICATION PACKAGES (e.g. user-owned helper binaries).
+        // System binaries under C:\Windows\System32 already carry S-1-15-2-1 RX
+        // and cannot be mutated with WRITE_DAC by unprivileged operators.
+        if exe_needs_ace {
+            merge_grant(&exe, profile_sid, rx_mask, 0)?;
+            grants.push(exe.clone());
+        }
         for root in &writable_roots {
             let inheritance = if root.is_dir() {
                 SUB_CONTAINERS_AND_OBJECTS_INHERIT

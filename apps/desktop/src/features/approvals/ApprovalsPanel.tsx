@@ -62,7 +62,6 @@ export function ApprovalsPanel({ baseUrl, operatorToken, fetchImpl, pollInterval
         if (!cancelled) {
           setApprovals(rows);
           setError(false);
-          onPendingCount?.(rows.length);
         }
       } catch {
         if (!cancelled) setError(true);
@@ -76,7 +75,12 @@ export function ApprovalsPanel({ baseUrl, operatorToken, fetchImpl, pollInterval
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [enabled, options?.baseUrl, options?.operatorToken, fetchImpl, pollIntervalMs, onPendingCount]);
+  }, [enabled, options?.baseUrl, options?.operatorToken, fetchImpl, pollIntervalMs]);
+
+  useEffect(() => {
+    if (!enabled || loading || error) return;
+    onPendingCount?.(approvals.length);
+  }, [enabled, loading, error, approvals.length, onPendingCount]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -89,11 +93,7 @@ export function ApprovalsPanel({ baseUrl, operatorToken, fetchImpl, pollInterval
     setBusyId(approvalId);
     try {
       await decideApproval(options, approvalId, decision);
-      setApprovals((rows) => {
-        const next = rows.filter((row) => row.approval_id !== approvalId);
-        onPendingCount?.(next.length);
-        return next;
-      });
+      setApprovals((rows) => rows.filter((row) => row.approval_id !== approvalId));
       setError(false);
     } catch {
       setError(true);

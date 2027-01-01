@@ -33,11 +33,12 @@ use webcodex_tool_contracts::registry::{self as tool_registry, ToolDescriptor};
 mod call;
 pub(super) use call::handle_call;
 mod invocation;
-use invocation::{
-    mcp_invocation_fields_for_surface, validate_mcp_invocation_envelope_for_target,
-    MCP_INVOCATION_ENVELOPE_FIELD,
+use invocation::{mcp_invocation_fields_for_surface, MCP_INVOCATION_ENVELOPE_FIELD};
+#[cfg(test)]
+pub(super) use invocation::{
+    parse_mcp_invocation_envelope, parse_mcp_invocation_envelope_for_surface,
 };
-pub(super) use invocation::{parse_mcp_invocation_envelope, McpInvocationEnvelope};
+pub(super) use invocation::{validate_mcp_invocation_envelope_for_target, McpInvocationEnvelope};
 
 pub(super) const WORK_RESULT_APP_RESULT_META_KEY: &str = "webcodex/workResult";
 pub(super) const WORK_RESULT_INPUT_META_KEY: &str = "webcodex/workResultInput";

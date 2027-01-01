@@ -219,10 +219,11 @@ pub(in crate::mcp) async fn handle_call(
                     }
                     approval_id = cli_approval_id;
                 } else {
-                    match super::invocation::parse_mcp_invocation_envelope(
+                    match super::invocation::parse_mcp_invocation_envelope_for_surface(
                         name,
                         &mut arguments,
                         stateless_2026 && !cli,
+                        !cli,
                     ) {
                         Ok(invocation) => approval_id = invocation.approval_id,
                         Err(message) => {
@@ -518,7 +519,7 @@ impl ParsedCall {
                         "invalid_approval_id_surface: malformed approval_id",
                     )));
                 }
-                if !super::invocation::approval_retry_admitted(&params.name) {
+                if !super::invocation::approval_retry_admitted_on_outer_surface(&params.name) {
                     return Err(McpOutcome::BadRequest(rpc_error(
                         id,
                         -32602,
@@ -549,7 +550,7 @@ impl ParsedCall {
                             "invalid_approval_id_surface: malformed approval_id header",
                         )));
                     }
-                    if !super::invocation::approval_retry_admitted(&params.name) {
+                    if !super::invocation::approval_retry_admitted_on_outer_surface(&params.name) {
                         return Err(McpOutcome::BadRequest(rpc_error(
                             id,
                             -32602,
@@ -621,10 +622,11 @@ impl ParsedCall {
         if params.name == "search_mentions" {
             return Err(search_mentions(context, params.arguments).await);
         }
-        let invocation = match parse_mcp_invocation_envelope(
+        let invocation = match super::invocation::parse_mcp_invocation_envelope_for_surface(
             &params.name,
             &mut params.arguments,
             stateless_2026 && !cli,
+            !cli,
         ) {
             Ok(invocation) => invocation,
             Err(message) => {
@@ -715,6 +717,15 @@ impl ParsedCall {
                     if let Some(lc) = lifecycle.as_deref() {
                         lc.dispatch_failed("unknown_tool");
                         lc.dispatch_finished(false, Some(false), "unknown_tool");
+                    }
+                    if invocation.approval_id.is_some() || cli_approval_id.is_some() {
+                        return Err(McpOutcome::BadRequest(rpc_error(
+                            id,
+                            -32602,
+                            format!(
+                                "invalid_approval_id_surface: approval_id is not admitted for unknown tool '{target}'"
+                            ),
+                        )));
                     }
                     let rendered = mcp_runtime_tool_result_fallback(
                         adaptive_runtime_gateway_unknown_target(&target),

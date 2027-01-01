@@ -110,13 +110,21 @@ pub(super) fn mcp_invocation_envelope_supported_fields(tool: &str) -> Vec<&'stat
     fields
 }
 
+/// Outer MCP/CLI surfaces that may carry an approval identifier prior to
+/// Adaptive Runtime gateway target unwrapping. `call_runtime_tool` itself is
+/// NOT admitted as a final target; its inner target is validated by
+/// `validate_mcp_invocation_envelope_for_target` and `approval_retry_admitted`.
+pub(super) fn approval_retry_admitted_on_outer_surface(tool: &str) -> bool {
+    approval_retry_admitted(tool) || tool == ADAPTIVE_RUNTIME_GATEWAY_TOOL_NAME
+}
+
 pub(super) fn mcp_invocation_fields_for_surface(tool: &str, full: bool) -> Vec<&'static str> {
     let mut fields = mcp_invocation_envelope_supported_fields(tool);
     if !full {
         // CLI and older MCP retain only communication acknowledgements/replies.
         // Neither field selects a Workflow Session or dispatches control work.
         fields.retain(|field| matches!(*field, "ack" | "reply"));
-    } else if approval_retry_admitted(tool) {
+    } else if approval_retry_admitted_on_outer_surface(tool) {
         fields.push("approval_id");
     }
     fields
@@ -143,7 +151,7 @@ fn unsupported_invocation_field(field: &str, tool: &str, allowed: &[&'static str
     format!("unsupported _wc field '{field}' for tool '{tool}'; supported _wc fields: {supported}")
 }
 
-pub(super) fn validate_mcp_invocation_envelope_for_target(
+pub(in crate::mcp) fn validate_mcp_invocation_envelope_for_target(
     envelope: &McpInvocationEnvelope,
     tool: &str,
 ) -> Result<(), String> {
@@ -171,10 +179,29 @@ pub(super) fn validate_mcp_invocation_envelope_for_target(
     Ok(())
 }
 
+#[cfg(test)]
 pub(in crate::mcp) fn parse_mcp_invocation_envelope(
     tool_name: &str,
     arguments: &mut Value,
     full_invocation: bool,
+) -> Result<McpInvocationEnvelope, String> {
+    parse_mcp_invocation_envelope_for_surface(
+        tool_name,
+        arguments,
+        full_invocation,
+        full_invocation,
+    )
+}
+
+/// Parse `_wc` with separate control for full stateless-2026 fields versus
+/// MCP `_wc.approval_id` admission (which is admitted on ALL non-CLI MCP
+/// surfaces including 2025-06-18 / ChatGPT 2025-11-25, while CLI keeps `_wc`
+/// prohibited and uses top-level `approval_id` or `X-WebCodex-Approval-Id`).
+pub(in crate::mcp) fn parse_mcp_invocation_envelope_for_surface(
+    tool_name: &str,
+    arguments: &mut Value,
+    full_invocation: bool,
+    admit_approval_id: bool,
 ) -> Result<McpInvocationEnvelope, String> {
     let Some(object) = arguments.as_object_mut() else {
         return Ok(McpInvocationEnvelope::default());
@@ -207,10 +234,10 @@ pub(in crate::mcp) fn parse_mcp_invocation_envelope(
         return Err("field '_wc' must be a closed invocation metadata object".to_string());
     };
     if envelope.contains_key("approval_id")
-        && (!full_invocation || !approval_retry_admitted(tool_name))
+        && (!admit_approval_id || !approval_retry_admitted_on_outer_surface(tool_name))
     {
         return Err(format!(
-            "invalid_approval_id_surface: approval_id is only admitted for consequential tools on the full MCP surface (tool '{tool_name}')"
+            "invalid_approval_id_surface: approval_id is only admitted for consequential tools on the MCP surface (tool '{tool_name}')"
         ));
     }
     let approval_id = match envelope.remove("approval_id") {

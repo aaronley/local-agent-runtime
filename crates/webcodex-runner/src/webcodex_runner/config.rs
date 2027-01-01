@@ -784,6 +784,11 @@ pub(crate) fn replace_global_hot_runner_policy(
     std::mem::replace(&mut *slot, policy)
 }
 
+#[cfg(test)]
+pub(crate) fn has_thread_local_spawn_policy() -> bool {
+    ACTIVE_SPAWN_POLICY.with(|slot| slot.borrow().is_some())
+}
+
 pub(crate) fn active_spawn_policy() -> Option<RunnerPolicy> {
     if let Some(policy) = ACTIVE_SPAWN_POLICY.with(|slot| slot.borrow().clone()) {
         return Some(policy);

@@ -370,3 +370,75 @@ fn invocation_envelope_error_precedence_and_control_privacy_stay_stable() {
         envelope.as_object_mut().unwrap().remove(field);
     }
 }
+
+#[test]
+fn call_runtime_tool_admits_approval_id_for_consequential_targets_only() {
+    let mut args = json!({
+        "tool": "write_project_file",
+        "arguments": {"project": "demo", "path": ".github/ci.yml", "content": "x"},
+        "_wc": {"approval_id": "wc_appr_12345678"}
+    });
+    let parsed = parse_mcp_invocation_envelope("call_runtime_tool", &mut args, true)
+        .expect("call_runtime_tool outer surface must parse valid _wc.approval_id");
+    assert_eq!(parsed.approval_id.as_deref(), Some("wc_appr_12345678"));
+
+    // Consequential inner target is admitted.
+    assert!(
+        crate::mcp::tools::validate_mcp_invocation_envelope_for_target(
+            &parsed,
+            "write_project_file",
+        )
+        .is_ok()
+    );
+    // Read-only inner targets fail closed.
+    for readonly in [
+        "read_file",
+        "list_projects",
+        "search_mentions",
+        "observe_browser",
+    ] {
+        let err = crate::mcp::tools::validate_mcp_invocation_envelope_for_target(&parsed, readonly)
+            .expect_err("read-only target must reject _wc.approval_id");
+        assert!(
+            err.contains("invalid_approval_id_surface"),
+            "readonly={readonly} err={err}"
+        );
+    }
+    // Non-full (CLI/reduced) surface with admit_approval_id=false still rejects _wc.approval_id.
+    let mut cli_args = json!({
+        "tool": "write_project_file",
+        "_wc": {"approval_id": "wc_appr_12345678"}
+    });
+    let err = parse_mcp_invocation_envelope("call_runtime_tool", &mut cli_args, false)
+        .expect_err("non-full surface without approval admission must reject _wc.approval_id");
+    assert!(err.contains("invalid_approval_id_surface"), "err={err}");
+
+    // Legacy 2025-06-18 / ChatGPT 2025-11-25 MCP (!stateless_2026, !cli) admits
+    // `_wc.approval_id` on consequential tools while still rejecting stateless-2026-only fields.
+    let mut mcp2025_args = json!({
+        "tool": "write_project_file",
+        "_wc": {"approval_id": "wc_appr_12345678"}
+    });
+    let mcp2025 = crate::mcp::tools::parse_mcp_invocation_envelope_for_surface(
+        "call_runtime_tool",
+        &mut mcp2025_args,
+        false,
+        true,
+    )
+    .expect("non-CLI 2025 MCP must admit _wc.approval_id");
+    assert_eq!(mcp2025.approval_id.as_deref(), Some("wc_appr_12345678"));
+    let mut mcp2025_bad_field = json!({
+        "tool": "write_project_file",
+        "_wc": {"approval_id": "wc_appr_12345678", "record": "wc_sess_1234"}
+    });
+    assert!(
+        crate::mcp::tools::parse_mcp_invocation_envelope_for_surface(
+            "call_runtime_tool",
+            &mut mcp2025_bad_field,
+            false,
+            true,
+        )
+        .is_err(),
+        "non-stateless-2026 MCP must still reject stateless-2026-only _wc fields"
+    );
+}
