@@ -319,6 +319,15 @@ fn resolve_environment(
 ) -> Result<Vec<(String, std::ffi::OsString)>, String> {
     let mut result = Vec::with_capacity(provider.env_from_env.len());
     for (destination, source) in &provider.env_from_env {
+        if super::shell::is_sensitive_env_key(destination)
+            || super::shell::is_sensitive_env_key(source)
+            || super::shell::is_desktop_mcp_env_key(destination)
+            || super::shell::is_desktop_mcp_env_key(source)
+        {
+            return Err(format!(
+                "ACP environment mapping '{destination}' <- '{source}' is forbidden"
+            ));
+        }
         let Some(value) = std::env::var_os(source) else {
             return Err(format!(
                 "required ACP environment source '{source}' is missing"

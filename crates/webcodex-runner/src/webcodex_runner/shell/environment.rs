@@ -38,9 +38,7 @@ pub(crate) fn is_ambient_secret_env_key(key: &str) -> bool {
 }
 
 pub(crate) fn is_desktop_mcp_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.starts_with("DESKTOP_MCP_ENV_")
-        || upper.starts_with(webcodex_runner_config::DESKTOP_MCP_ENV_PREFIX)
+    webcodex_core::security_plane::is_desktop_mcp_private_env_key(key)
 }
 
 pub(crate) fn is_never_allowlistable_env_key(key: &str) -> bool {

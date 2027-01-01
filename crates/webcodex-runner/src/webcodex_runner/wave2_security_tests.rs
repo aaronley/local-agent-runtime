@@ -2109,3 +2109,100 @@ fn wave2_dispatch_rejects_cross_target_secret_lease_but_shell_without_lease_runs
     );
     assert_eq!(ordinary_result.exit_code, Some(0));
 }
+
+#[test]
+fn wave2_desktop_mcp_private_env_source_is_allowed_only_for_mcp_providers() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe = std::env::current_exe().expect("current exe");
+    let exe_toml = exe.to_string_lossy().replace('\\', "\\\\");
+    let reg_toml = tmp.path().to_string_lossy().replace('\\', "\\\\");
+
+    // Upgraded Desktop 0.5.3 runner.toml with WEBCODEX_DESKTOP_MCP_* source mapping
+    // and omitted [policy.sandbox]/[policy.egress] must load cleanly.
+    let valid_path = tmp.path().join("desktop-upgrade-runner.toml");
+    std::fs::write(
+        &valid_path,
+        format!(
+            r#"
+server_url = "http://127.0.0.1:8787"
+token = "wc_agent_desktop_upgrade_test"
+client_id = "desktop-upgrade"
+owner = "owner"
+project_registry_dir = "{reg_toml}"
+transport = "websocket"
+
+[policy]
+allow_raw_shell = true
+allow_cwd_anywhere = false
+allowed_roots = ["{reg_toml}"]
+
+[[mcp.providers]]
+id = "github"
+name = "GitHub"
+executable = "{exe_toml}"
+args = []
+[mcp.providers.env_from_env]
+GITHUB_PERSONAL_ACCESS_TOKEN = "WEBCODEX_DESKTOP_MCP_GITHUB_0"
+"#
+        ),
+    )
+    .expect("write valid runner.toml");
+    let loaded =
+        super::config::load_config(&valid_path).expect("Desktop MCP source mapping must load");
+    assert_eq!(loaded.mcp_gateway.providers.len(), 1);
+
+    // MCP provider destination must NEVER target the private Desktop MCP namespace.
+    let bad_mcp_dest = tmp.path().join("bad-mcp-dest.toml");
+    std::fs::write(
+        &bad_mcp_dest,
+        format!(
+            r#"
+server_url = "http://127.0.0.1:8787"
+token = "wc_agent_desktop_upgrade_test"
+client_id = "desktop-upgrade"
+owner = "owner"
+project_registry_dir = "{reg_toml}"
+
+[[mcp.providers]]
+id = "github"
+name = "GitHub"
+executable = "{exe_toml}"
+args = []
+[mcp.providers.env_from_env]
+WEBCODEX_DESKTOP_MCP_LEAK = "SOME_SOURCE"
+"#
+        ),
+    )
+    .expect("write bad mcp dest");
+    assert!(super::config::load_config(&bad_mcp_dest).is_err());
+
+    // ACP agents must NEVER map Desktop's private MCP credential sources.
+    let bad_acp_src = tmp.path().join("bad-acp-src.toml");
+    std::fs::write(
+        &bad_acp_src,
+        format!(
+            r#"
+server_url = "http://127.0.0.1:8787"
+token = "wc_agent_desktop_upgrade_test"
+client_id = "desktop-upgrade"
+owner = "owner"
+project_registry_dir = "{reg_toml}"
+
+[[acp.agents]]
+id = "codex"
+name = "Codex"
+executable = "{exe_toml}"
+args = []
+[acp.agents.env_from_env]
+STOLEN_TOKEN = "WEBCODEX_DESKTOP_MCP_GITHUB_0"
+"#
+        ),
+    )
+    .expect("write bad acp src");
+    assert!(super::config::load_config(&bad_acp_src).is_err());
+
+    // Ordinary shell/job inheritance still rejects WEBCODEX_DESKTOP_MCP_* even if allowlisted.
+    assert!(super::shell::is_never_allowlistable_env_key(
+        "WEBCODEX_DESKTOP_MCP_GITHUB_0"
+    ));
+}

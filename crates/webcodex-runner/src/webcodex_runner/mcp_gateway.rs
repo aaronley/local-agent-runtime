@@ -854,7 +854,10 @@ fn resolve_provider_environment(
     for (destination, source) in &config.env_from_env {
         // Keep the Runner transport/account secret invariant authoritative even
         // if a caller constructs config without going through load_config.
-        if is_sensitive_env_key(destination) || is_sensitive_env_key(source) {
+        if is_sensitive_env_key(destination)
+            || is_sensitive_env_key(source)
+            || super::shell::is_desktop_mcp_env_key(destination)
+        {
             return Err(ProviderFailure::before_send("provider_env_forbidden"));
         }
         let Some(value) = std::env::var_os(source) else {

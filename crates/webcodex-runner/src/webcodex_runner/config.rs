@@ -2561,6 +2561,8 @@ fn validate_acp_config(config: &AcpConfig) -> Result<(), String> {
             }
             if super::shell::is_sensitive_env_key(destination)
                 || super::shell::is_sensitive_env_key(source)
+                || super::shell::is_desktop_mcp_env_key(destination)
+                || super::shell::is_desktop_mcp_env_key(source)
             {
                 return Err(format!(
                     "ACP agent '{}' env_from_env may not map WebCodex-sensitive environment variables",
@@ -2737,6 +2739,7 @@ fn validate_mcp_gateway_config(config: &McpGatewayConfig) -> Result<(), String> 
                     }
                     if super::shell::is_sensitive_env_key(destination)
                         || super::shell::is_sensitive_env_key(source)
+                        || super::shell::is_desktop_mcp_env_key(destination)
                     {
                         return Err(format!(
                             "mcp provider '{}' env_from_env may not map WebCodex-sensitive environment variables",

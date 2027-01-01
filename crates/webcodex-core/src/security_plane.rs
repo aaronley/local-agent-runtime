@@ -107,14 +107,11 @@ pub struct SandboxCapabilities {
     pub kernel_allowlist_egress_supported: bool,
 }
 
-/// Environment variables that carry WebCodex's own credentials or internal
-/// control-plane secrets. These are never allowlistable and must never be
-/// inherited by a child process.
+/// Environment variables that carry WebCodex's own transport/account
+/// credentials. These are never allowlistable, must never be inherited by a
+/// child process, and must never be mapped by MCP or ACP `env_from_env`.
 pub fn is_webcodex_sensitive_env_key(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
-    if upper.starts_with("WEBCODEX_DESKTOP_MCP_") {
-        return true;
-    }
     matches!(
         upper.as_str(),
         "WEBCODEX_TOKEN"
@@ -125,11 +122,20 @@ pub fn is_webcodex_sensitive_env_key(key: &str) -> bool {
     )
 }
 
+/// Private Desktop-injected MCP credential source namespace. Never inherited by
+/// shell, job, plugin, LSP, or ACP children and never allowlistable in
+/// `shell.inherit_env_allowlist`; only explicit MCP provider `env_from_env` /
+/// `bearer_token_env` / `headers_from_env` source mappings may reference it.
+pub fn is_desktop_mcp_private_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    upper.starts_with("WEBCODEX_DESKTOP_MCP_") || upper.starts_with("DESKTOP_MCP_ENV_")
+}
+
 /// Environment variables that can carry ambient cloud, AI, registry, or
 /// credential secrets. Matched case-insensitively by exact name, prefix, or
 /// suffix so every spawn surface scrubs the same taxonomy.
 pub fn is_ambient_secret_env_key(key: &str) -> bool {
-    if is_webcodex_sensitive_env_key(key) {
+    if is_webcodex_sensitive_env_key(key) || is_desktop_mcp_private_env_key(key) {
         return true;
     }
     let upper = key.trim().to_ascii_uppercase();
@@ -719,9 +725,13 @@ mod tests {
             "WEBCODEX_AGENT_TOKEN",
             "WEBCODEX_USER_TOKEN",
             "Authorization",
-            "WEBCODEX_DESKTOP_MCP_BEARER",
         ] {
             assert!(is_webcodex_sensitive_env_key(key), "{key}");
+            assert!(is_ambient_secret_env_key(key), "{key}");
+        }
+        for key in ["WEBCODEX_DESKTOP_MCP_BEARER", "desktop_mcp_env_secret"] {
+            assert!(!is_webcodex_sensitive_env_key(key), "{key}");
+            assert!(is_desktop_mcp_private_env_key(key), "{key}");
             assert!(is_ambient_secret_env_key(key), "{key}");
         }
         for key in [
