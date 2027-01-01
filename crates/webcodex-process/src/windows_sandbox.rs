@@ -5,8 +5,10 @@
 //! list via `STARTUPINFOEXW`, create the process suspended, assign it to the
 //! caller's kill-on-close Job Object, and only then resume its initial thread.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
@@ -21,8 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::core::{HRESULT, PWSTR};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_INVALID_PARAMETER, FILETIME,
-    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, INVALID_HANDLE_VALUE,
+    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     GetExplicitEntriesFromAclW, GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, DENY_ACCESS,
@@ -41,11 +43,15 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
     FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    PIPE_ACCESS_OUTBOUND, READ_CONTROL, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WRITE_DAC,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows_sys::Win32::System::SystemServices::{SECURITY_MANDATORY_LOW_RID, SE_GROUP_INTEGRITY};
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
@@ -1037,47 +1043,113 @@ struct ChildPipes {
     parent_stderr_read: OwnedHandle,
 }
 
-fn create_inheritable_pipe() -> io::Result<(OwnedRawHandle, OwnedRawHandle)> {
-    let mut read: HANDLE = std::ptr::null_mut();
-    let mut write: HANDLE = std::ptr::null_mut();
-    // SAFETY: valid output pointers; non-inheritable default pipe.
-    let ok = unsafe { CreatePipe(&mut read, &mut write, null(), 0) };
-    if ok == 0 {
-        return Err(win_error("CreatePipe"));
+/// Match Rust stdlib's `ChildPipe` contract on Windows:
+/// - The parent end wrapped in `ChildStdin`/`ChildStdout`/`ChildStderr` MUST be
+///   opened with `FILE_FLAG_OVERLAPPED` because `ChildPipe::read`/`write` use
+///   overlapped APC I/O (`ReadFileEx`/`WriteFileEx`). Passing a synchronous
+///   `CreatePipe` handle deadlocks on multi-chunk streaming reads (e.g. Windows
+///   PowerShell `Write-Output`).
+/// - The child end passed via `STARTUPINFOEXW` MUST be synchronous (no
+///   `FILE_FLAG_OVERLAPPED`) and inheritable (`HANDLE_FLAG_INHERIT`) so child
+///   console/CRT I/O works normally.
+fn create_overlapped_child_pipe(
+    parent_reads: bool,
+    kind: &str,
+) -> io::Result<(OwnedHandle, OwnedRawHandle)> {
+    const PIPE_BUFFER_CAPACITY: u32 = 64 * 1024;
+    static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    // `RandomState::new()` seeds each SipHash state from the Windows OS CSPRNG
+    // (`BCryptGenRandom`), giving 128 bits of unpredictable entropy without
+    // adding a crate dependency.
+    let rand_hi = RandomState::new().build_hasher().finish();
+    let rand_lo = RandomState::new().build_hasher().finish();
+    let pipe_name = format!(
+        r"\\.\pipe\webcodex-sbx-{}-{}-{rand_hi:016x}{rand_lo:016x}-{kind}",
+        std::process::id(),
+        seq,
+    );
+    let pipe_name_w = wide(&pipe_name);
+
+    let open_mode = if parent_reads {
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE
+    };
+    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+
+    // SAFETY: `pipe_name_w` is NUL-terminated. `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+    // `nMaxInstances = 1`, `PIPE_REJECT_REMOTE_CLIENTS`, and the 128-bit random
+    // name prevent remote clients, extra client connections, and name
+    // prediction; any collision or race fails closed (`ERROR_ACCESS_DENIED` on
+    // `CreateNamedPipeW` or `ERROR_PIPE_BUSY` on `CreateFileW`).
+    let server = unsafe {
+        CreateNamedPipeW(
+            pipe_name_w.as_ptr(),
+            open_mode,
+            pipe_mode,
+            1,
+            PIPE_BUFFER_CAPACITY,
+            PIPE_BUFFER_CAPACITY,
+            50,
+            null(),
+        )
+    };
+    if server.is_null() || server == INVALID_HANDLE_VALUE {
+        return Err(win_error("CreateNamedPipeW"));
     }
-    let read = OwnedRawHandle::new(read)
-        .ok_or_else(|| io::Error::other("CreatePipe returned null read handle"))?;
-    let write = OwnedRawHandle::new(write)
-        .ok_or_else(|| io::Error::other("CreatePipe returned null write handle"))?;
-    Ok((read, write))
+    let server = OwnedRawHandle::new(server)
+        .ok_or_else(|| io::Error::other("CreateNamedPipeW returned invalid handle"))?;
+
+    let client_access = if parent_reads {
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES
+    } else {
+        GENERIC_READ
+    };
+    // SAFETY: `pipe_name_w` is NUL-terminated. Synchronous handle (without
+    // `FILE_FLAG_OVERLAPPED`) for the child process; anonymous SQOS avoids any
+    // pipe impersonation side effects. Because `nMaxInstances = 1`, if another
+    // caller raced to open the name, this call fails closed with ERROR_PIPE_BUSY.
+    let client = unsafe {
+        CreateFileW(
+            pipe_name_w.as_ptr(),
+            client_access,
+            0,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            std::ptr::null_mut(),
+        )
+    };
+    if client.is_null() || client == INVALID_HANDLE_VALUE {
+        return Err(win_error("CreateFileW(sandbox pipe client)"));
+    }
+    let client = OwnedRawHandle::new(client)
+        .ok_or_else(|| io::Error::other("CreateFileW returned invalid pipe client handle"))?;
+
+    // SAFETY: `client` is owned and valid; only the inherit flag changes.
+    if unsafe { SetHandleInformation(client.raw(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
+    {
+        return Err(win_error("SetHandleInformation(sandbox pipe client)"));
+    }
+
+    // SAFETY: `server` is a valid non-inheritable handle transferred once.
+    let parent = unsafe { OwnedHandle::from_raw_handle(server.into_handle() as RawHandle) };
+    Ok((parent, client))
 }
 
 impl ChildPipes {
     fn new() -> io::Result<Self> {
-        let (stdin_read, stdin_write) = create_inheritable_pipe()?;
-        let (stdout_read, stdout_write) = create_inheritable_pipe()?;
-        let (stderr_read, stderr_write) = create_inheritable_pipe()?;
-        for handle in [stdin_read.raw(), stdout_write.raw(), stderr_write.raw()] {
-            // SAFETY: handle is owned and valid; only the inherit flag changes.
-            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
-                == 0
-            {
-                return Err(win_error("SetHandleInformation"));
-            }
-        }
-        // SAFETY: parent ends are valid handles transferred exactly once.
-        let parent_stdin_write =
-            unsafe { OwnedHandle::from_raw_handle(stdin_write.into_handle() as RawHandle) };
-        let parent_stdout_read =
-            unsafe { OwnedHandle::from_raw_handle(stdout_read.into_handle() as RawHandle) };
-        let parent_stderr_read =
-            unsafe { OwnedHandle::from_raw_handle(stderr_read.into_handle() as RawHandle) };
+        let (parent_stdin_write, child_stdin_read) = create_overlapped_child_pipe(false, "in")?;
+        let (parent_stdout_read, child_stdout_write) = create_overlapped_child_pipe(true, "out")?;
+        let (parent_stderr_read, child_stderr_write) = create_overlapped_child_pipe(true, "err")?;
         Ok(Self {
-            child_stdin_read: stdin_read,
+            child_stdin_read,
             parent_stdin_write,
-            child_stdout_write: stdout_write,
+            child_stdout_write,
             parent_stdout_read,
-            child_stderr_write: stderr_write,
+            child_stderr_write,
             parent_stderr_read,
         })
     }
@@ -1230,6 +1302,11 @@ fn create_raw_process(
                 // SAFETY: all pointers reference live buffers for the call.
                 // Keep CREATE_NO_WINDOW (never DETACHED_PROCESS: Windows PowerShell
                 // 5.1 exits silently with empty stdout/stderr under DETACHED_PROCESS).
+                let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | prepared.extra_flags;
                 let ok = unsafe {
                     CreateProcessW(
                         prepared.exe_w.as_ptr(),
@@ -1237,11 +1314,7 @@ fn create_raw_process(
                         std::ptr::null(),
                         std::ptr::null(),
                         1,
-                        EXTENDED_STARTUPINFO_PRESENT
-                            | CREATE_SUSPENDED
-                            | CREATE_NO_WINDOW
-                            | CREATE_UNICODE_ENVIRONMENT
-                            | prepared.extra_flags,
+                        creation_flags,
                         prepared.env_block.as_ptr() as *const c_void,
                         prepared
                             .cwd_w

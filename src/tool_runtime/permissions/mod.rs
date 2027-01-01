@@ -22,7 +22,9 @@ mod tests;
 
 pub(crate) use evaluator::PermissionEvaluator;
 pub(crate) use model::{PermissionDecision, DEFAULT_PERMISSION_RECENT_LIMIT};
-pub(crate) use policy::{EffectiveAuthorityConfig, EffectiveSecurityGateConfig};
+pub(crate) use policy::EffectiveAuthorityConfig;
+#[cfg(test)]
+pub(crate) use policy::EffectiveSecurityGateConfig;
 
 #[cfg(test)]
 pub(crate) use model::AuthorityMode;
@@ -34,10 +36,7 @@ pub(crate) use policy::TRUSTED_AGENT_AUTO_REASON;
 pub(crate) use evaluator::permission_decision_for_tool;
 pub(crate) use model::PermissionOutcome;
 #[cfg(test)]
-pub(crate) use model::{
-    HumanApprovalGateMode, SecurityProfile, APPROVAL_GATE_ENV, AUTHORITY_MODE_ENV,
-    SECURITY_PROFILE_ENV,
-};
+pub(crate) use model::AUTHORITY_MODE_ENV;
 #[cfg(test)]
 pub(crate) use policy::{resolve_authority_mode, RESTRICTED_DENY_REASON};
 

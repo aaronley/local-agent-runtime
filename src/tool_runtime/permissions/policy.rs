@@ -230,6 +230,7 @@ impl EffectiveSecurityGateConfig {
         Self::Active { profile, gate }
     }
 
+    #[cfg(test)]
     pub(crate) fn standard() -> Self {
         Self::Active {
             profile: SecurityProfile::Standard,

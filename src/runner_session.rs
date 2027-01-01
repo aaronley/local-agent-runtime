@@ -221,6 +221,7 @@ pub(crate) fn broadcast_control_envelope(envelope: &RunnerEnvelope) -> usize {
     delivered
 }
 
+#[cfg(test)]
 pub(crate) async fn push_pending_revocations(
     db: &Arc<crate::Database>,
     out_tx: &mpsc::Sender<RunnerEnvelope>,
@@ -435,6 +436,7 @@ pub(crate) struct SessionContext<'a> {
 /// the reader, the writer, and the exact replacement-cancellation lease. A
 /// silent pump exit therefore cannot leave a pending reader/writer registered
 /// as a zombie session.
+#[cfg(test)]
 pub(crate) async fn run_runner_session(
     ctx: SessionContext<'_>,
     out_tx: mpsc::Sender<RunnerEnvelope>,

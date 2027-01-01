@@ -35,9 +35,6 @@ use webcodex_core::runner_protocol::{
     PROCESS_STDIN_MAX_BYTES, PROCESS_TIMEOUT_MAX_SECS, STRUCTURED_EXECUTION_TIMEOUT_MIN_SECS,
 };
 
-#[cfg(any(unix, windows))]
-use webcodex_process::ManagedChild;
-
 #[cfg(test)]
 mod tests;
 

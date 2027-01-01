@@ -835,15 +835,6 @@ pub(crate) fn scrub_sensitive_env_from_command_preserving(
     }
 }
 
-/// Spawn a noninteractive background process using the Runner's configured
-/// sandbox/resource policy.
-pub(crate) fn spawn_background_with_policy(
-    command: &mut std::process::Command,
-    options: webcodex_process::SpawnOptions,
-) -> std::io::Result<webcodex_process::ManagedChild> {
-    webcodex_process::ManagedChild::spawn_with_policy(command, options)
-}
-
 /// Validate `[policy.sandbox]` and `[policy.egress]` for fail-closed safety.
 pub(crate) fn validate_sandbox_and_egress(cfg: &RunnerPolicy) -> Result<(), String> {
     use webcodex_core::security_plane::SandboxMode;

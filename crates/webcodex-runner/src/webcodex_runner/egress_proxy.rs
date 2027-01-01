@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+#[cfg(test)]
+use webcodex_core::egress_policy::EgressEnforcementLevel;
 use webcodex_core::egress_policy::{
-    evaluate_egress_host_port, evaluate_resolved_ips, EgressEnforcementLevel, EgressPolicy,
+    evaluate_egress_host_port, evaluate_resolved_ips, EgressPolicy,
 };
 
 const MAX_ACTIVE_CONNECTIONS: usize = 64;
@@ -46,7 +48,6 @@ pub(crate) struct EgressProxy {
     address: SocketAddr,
     token: String,
     shutdown: Arc<AtomicBool>,
-    active: Arc<AtomicUsize>,
     listener_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -57,10 +58,9 @@ impl EgressProxy {
         listener.set_nonblocking(true)?;
         let token = format!("wc_egress_{}", uuid::Uuid::new_v4().simple());
         let shutdown = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(0));
+        let accept_active = Arc::new(AtomicUsize::new(0));
         let policy = Arc::new(policy);
         let accept_shutdown = Arc::clone(&shutdown);
-        let accept_active = Arc::clone(&active);
         let accept_token = token.clone();
         let listener_thread = thread::Builder::new()
             .name("webcodex-egress-proxy".to_string())
@@ -96,17 +96,13 @@ impl EgressProxy {
             address,
             token,
             shutdown,
-            active,
             listener_thread: Some(listener_thread),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
-    }
-
-    pub(crate) fn token(&self) -> &str {
-        &self.token
     }
 
     /// `http://webcodex:<token>@127.0.0.1:<port>` proxy URL for child env.
@@ -114,18 +110,16 @@ impl EgressProxy {
         format!("http://webcodex:{}@{}", self.token, self.address)
     }
 
+    #[cfg(test)]
     pub(crate) fn authorization_header(&self) -> String {
         let credentials = format!("webcodex:{}", self.token);
         format!("Basic {}", STANDARD.encode(credentials.as_bytes()))
     }
 
     /// Honest enforcement level for this advisory proxy.
+    #[cfg(test)]
     pub(crate) fn enforcement_level(&self) -> EgressEnforcementLevel {
         EgressEnforcementLevel::ProxyMediatedAdvisory
-    }
-
-    pub(crate) fn active_connections(&self) -> usize {
-        self.active.load(Ordering::Acquire)
     }
 }
 

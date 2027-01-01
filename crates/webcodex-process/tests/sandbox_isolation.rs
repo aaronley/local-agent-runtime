@@ -7,14 +7,13 @@
 use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
-use std::mem::{size_of, zeroed};
+use std::mem::zeroed;
 use std::net::TcpListener;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use webcodex_process::{
     host_sandbox_capabilities, sweep_orphaned_sandboxes, ManagedChild, ProcessResourceLimits,
@@ -22,13 +21,11 @@ use webcodex_process::{
 };
 
 use windows_sys::core::PWSTR;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, STILL_ACTIVE,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL, STILL_ACTIVE};
 use windows_sys::Win32::Security::Authorization::{
     GetExplicitEntriesFromAclW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -1287,7 +1284,7 @@ fn gate1_appcontainer_runs_system_cmd_exe_without_write_dac() {
         journal.clone(),
         true,
     );
-    options.windows_creation_flags = 0x0800_0000; // CREATE_NO_WINDOW (translated to DETACHED_PROCESS in AppContainer)
+    options.windows_creation_flags = 0x0800_0000; // CREATE_NO_WINDOW
     let mut child = ManagedChild::spawn_with_policy(&mut cmd, options)
         .expect("system cmd.exe must spawn in AppContainer without WRITE_DAC");
     drop(child.take_stdin());
@@ -1340,4 +1337,237 @@ fn gate1_appcontainer_runs_system_cmd_exe_without_write_dac() {
     let deny_status = deny_child.wait().expect("wait deny cmd.exe");
     assert_ne!(deny_status.code(), Some(0));
     assert!(!deny_out.contains("SIBLING_SECRET_DENIED"));
+}
+
+#[test]
+fn gate1_appcontainer_powershell_streaming_read_and_stdin_pipe_eof() {
+    let capabilities = host_sandbox_capabilities();
+    assert!(capabilities.os_sandbox_supported);
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let ps_exe = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    assert!(
+        ps_exe.is_file(),
+        "expected Windows PowerShell at {}",
+        ps_exe.display()
+    );
+
+    let run = RunDir::create("ps-overlapped-pipes");
+    let project = run.path.join("project");
+    let sibling = run.path.join("sibling");
+    let journal = run.path.join("journal");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(project.join("hello.txt"), "PS_SANDBOX_OK\n").unwrap();
+    let outside_canary = sibling.join("outside-canary.txt");
+    fs::write(&outside_canary, "OUTSIDE_SECRET\n").unwrap();
+    let canonical_project = fs::canonicalize(&project).expect("canonicalize project");
+
+    // Regression for P2-RES-02: Rust's ChildStdout::read / ChildStderr::read
+    // use overlapped ReadFileEx (APC), and ChildStdin::write uses WriteFileEx.
+    // Multi-chunk PowerShell output (e.g. Write-Output emits payload + CRLF in
+    // separate writes) must drain cleanly to EOF via repeated Read::read calls
+    // without deadlocking after the first chunk.
+    for iter in 0..3 {
+        let mut cmd = Command::new(&ps_exe);
+        let script = format!(
+            "try {{ $OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }} catch {{ }}\n\
+             $in = [Console]::In.ReadToEnd().Trim()\n\
+             Write-Output \"OUT_{iter}:$in\"\n\
+             [Console]::Error.WriteLine(\"ERR_{iter}_LINE1\")\n\
+             [Console]::Error.WriteLine(\"ERR_{iter}_LINE2\")\n\
+             exit 0"
+        );
+        cmd.current_dir(&canonical_project)
+            .env_clear()
+            .env(webcodex_process::ISOLATED_ENV_MARKER, "1")
+            .env(
+                "SystemRoot",
+                std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+            )
+            .env("PATH", r"C:\Windows\System32")
+            .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let options = SpawnOptions {
+            windows_creation_flags: 0x0800_0000,
+            windows_silent_child_breakaway: false,
+            resource_limits: Some(ProcessResourceLimits {
+                active_process_limit: Some(64),
+                process_memory_bytes: None,
+                job_memory_bytes: Some(4096 * 1024 * 1024),
+                cpu_rate_percent: None,
+                wall_time_secs: None,
+                restrict_ui: true,
+            }),
+            sandbox: Some(ProcessSandboxSpec {
+                mode: ProcessSandboxMode::OsSandbox,
+                require_os_sandbox: true,
+                writable_roots: vec![canonical_project.clone()],
+                readonly_roots: Vec::new(),
+                allow_network: false,
+                journal_dir: Some(journal.clone()),
+            }),
+        };
+        let mut child = ManagedChild::spawn_with_policy(&mut cmd, options)
+            .expect("spawn powershell in AppContainer");
+        assert_eq!(
+            child.enforcement_level(),
+            ProcessSandboxEnforcementLevel::WindowsAppContainer
+        );
+
+        let mut stdin = child.take_stdin().expect("stdin pipe");
+        let stdout = child.take_stdout().expect("stdout pipe");
+        let stderr = child.take_stderr().expect("stderr pipe");
+
+        let payload = format!("PING_{iter}\n");
+        let in_handle = std::thread::spawn(move || {
+            use std::io::Write;
+            stdin.write_all(payload.as_bytes())?;
+            stdin.flush()?;
+            drop(stdin);
+            std::io::Result::Ok(())
+        });
+
+        let read_streaming = |mut reader: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => all.extend_from_slice(&buf[..n]),
+                        Err(err) => panic!("streaming pipe read failed: {err}"),
+                    }
+                }
+                String::from_utf8_lossy(&all).into_owned()
+            })
+        };
+        let out_handle = read_streaming(Box::new(stdout));
+        let err_handle = read_streaming(Box::new(stderr));
+
+        let status = child.wait().expect("wait powershell");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (!out_handle.is_finished() || !err_handle.is_finished() || !in_handle.is_finished())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            in_handle.is_finished(),
+            "iter {iter}: stdin writer did not finish promptly"
+        );
+        assert!(
+            out_handle.is_finished(),
+            "iter {iter}: stdout streaming reader hung after child exit"
+        );
+        assert!(
+            err_handle.is_finished(),
+            "iter {iter}: stderr streaming reader hung after child exit"
+        );
+
+        in_handle.join().unwrap().expect("stdin write_all");
+        let out = out_handle.join().unwrap();
+        let err = err_handle.join().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "iter {iter}: stdout={out:?} stderr={err:?}"
+        );
+        assert!(
+            out.contains(&format!("OUT_{iter}:PING_{iter}")),
+            "iter {iter}: unexpected stdout={out:?}"
+        );
+        assert!(
+            err.contains(&format!("ERR_{iter}_LINE1"))
+                && err.contains(&format!("ERR_{iter}_LINE2")),
+            "iter {iter}: unexpected stderr={err:?}"
+        );
+    }
+
+    // Outside-root canary must remain denied to AppContainer PowerShell.
+    let mut deny_cmd = Command::new(&ps_exe);
+    let deny_script = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ [System.IO.File]::ReadAllText('{}'); exit 0 }} catch {{ [Console]::Error.WriteLine($_.Exception.GetType().FullName); exit 1 }}",
+        outside_canary.display()
+    );
+    deny_cmd
+        .current_dir(&canonical_project)
+        .env_clear()
+        .env(webcodex_process::ISOLATED_ENV_MARKER, "1")
+        .env(
+            "SystemRoot",
+            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+        )
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &deny_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut deny_options = appcontainer_options(vec![canonical_project], Vec::new(), journal, true);
+    deny_options.windows_creation_flags = 0x0800_0000;
+    let mut deny_child =
+        ManagedChild::spawn_with_policy(&mut deny_cmd, deny_options).expect("spawn deny ps");
+    drop(deny_child.take_stdin());
+    let mut deny_out = deny_child.take_stdout().unwrap();
+    let mut deny_err = deny_child.take_stderr().unwrap();
+    let out_h = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = deny_out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    let err_h = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = deny_err.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    let deny_status = deny_child.wait().expect("wait deny ps");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (!out_h.is_finished() || !err_h.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(out_h.is_finished(), "deny stdout reader hung");
+    assert!(err_h.is_finished(), "deny stderr reader hung");
+    let out_text = out_h.join().unwrap();
+    let err_text = err_h.join().unwrap();
+    assert_eq!(
+        deny_status.code(),
+        Some(1),
+        "outside canary read must fail with exit code 1: status={deny_status:?} stdout={out_text:?} stderr={err_text:?}"
+    );
+    assert!(!out_text.contains("OUTSIDE_SECRET"), "stdout={out_text:?}");
+    assert!(
+        err_text.contains("UnauthorizedAccessException")
+            || err_text.contains("MethodInvocationException"),
+        "expected AppContainer UnauthorizedAccessException on stderr, got {err_text:?}"
+    );
 }

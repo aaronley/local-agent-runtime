@@ -28,10 +28,6 @@ impl SecretString {
     pub(crate) fn new(value: String) -> Self {
         Self(value)
     }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl std::ops::Deref for SecretString {
@@ -77,6 +73,9 @@ impl Drop for SecretString {
 pub(crate) struct ResolvedLeaseSecret {
     pub(crate) lease_id: String,
     pub(crate) secret_ref: String,
+    /// Held in a zeroizing wrapper until the resolved lease is dropped;
+    /// asserted directly in unit tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) value: SecretString,
 }
 
@@ -123,10 +122,6 @@ impl SecretLeaseManager {
             data_dir.join("secret-vault.v1.json")
         });
         Self::new(Some(path))
-    }
-
-    pub(crate) fn with_vault_path(vault_path: PathBuf) -> Self {
-        Self::new(Some(vault_path))
     }
 
     pub(crate) fn record_revoked(&self, lease_id: &str) {

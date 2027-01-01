@@ -490,10 +490,6 @@ impl SpecializedInvocationPermit {
     pub(crate) fn canonical_project(&self) -> Option<&str> {
         self.canonical_project.as_deref()
     }
-
-    pub(crate) fn authority_event(&self) -> Option<&Value> {
-        self.authority_event.as_ref()
-    }
 }
 
 fn bounded_ledger_arguments(policy: SpecializedOperationPolicy, identity: &Value) -> Value {
@@ -516,6 +512,7 @@ impl ToolRuntime {
     /// Resolve the shared authority boundary for one already-classified
     /// specialized operation. Transport is explicit provenance only; it never
     /// changes authority or infers a Workflow Session.
+    #[cfg(test)]
     pub(crate) async fn govern_specialized_invocation(
         &self,
         external_tool_name: &str,
@@ -541,6 +538,7 @@ impl ToolRuntime {
 
     /// An already-authorized business target selects Project permission policy.
     /// A recording Session remains provenance/guard context, never target authority.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn govern_specialized_invocation_on_project(
         &self,
@@ -1115,6 +1113,34 @@ mod tests {
         let runtime = ToolRuntime::new_for_tests()
             .with_permission_evaluator(PermissionEvaluator::with_mode(AuthorityMode::TrustedAgent));
         let auth = auth("alice", &[SCOPE_PLUGIN_INVOKE]);
+        runtime
+            .runner_registry
+            .register_with_auth(
+                crate::runner_protocol::RunnerRegisterRequest {
+                    owner: Some("alice".to_string()),
+                    ..crate::test_support::runner_registration(
+                        "runner",
+                        "inst-runner",
+                        crate::runner_protocol::RunnerCapabilities::default(),
+                    )
+                },
+                Some(&crate::test_support::runner_access(&auth)),
+            )
+            .await
+            .unwrap();
+        crate::test_support::apply_project_inventory_snapshot(
+            &runtime.runner_registry,
+            "runner",
+            "inst-runner",
+            vec![serde_json::from_value(json!({
+                "id": "authorized-target",
+                "name": "authorized-target",
+                "path": "/tmp/authorized-target",
+                "updated_at": 1,
+            }))
+            .unwrap()],
+        )
+        .await;
         let permit = runtime
             .govern_specialized_invocation_on_project(
                 "plugin_tool",
@@ -1136,6 +1162,28 @@ mod tests {
             Some("agent:runner:authorized-target")
         );
         runtime.finish_specialized_invocation(permit, true, "completed", None);
+
+        let unknown = runtime
+            .govern_specialized_invocation_on_project(
+                "plugin_tool",
+                SpecializedOperationPolicy::local_execution(
+                    SpecializedSource::Plugin,
+                    "call",
+                    SCOPE_PLUGIN_INVOKE,
+                ),
+                SessionTransport::Mcp,
+                None,
+                Some(&auth),
+                &json!({}),
+                Some("agent:runner:unregistered-target"),
+            )
+            .await
+            .expect_err("unregistered explicit project target must fail closed");
+        let SpecializedGovernanceDenial::Tool { result, .. } = unknown else {
+            panic!("expected tool denial for unknown project");
+        };
+        assert_eq!(result.output["error_kind"], "unknown_project");
+        assert_eq!(result.output["dispatch_certainty"], "not_started");
     }
 
     #[tokio::test]

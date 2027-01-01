@@ -4,7 +4,9 @@
 //! SHA-256 digest is kept in memory. Ordinary admin PAT/OAuth/bootstrap
 //! credentials can never satisfy the local operator gate.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use salvo::prelude::*;
 use subtle::ConstantTimeEq;
@@ -54,6 +56,7 @@ impl LocalOperatorError {
 #[derive(Debug, Clone)]
 pub(crate) struct LocalOperatorAuth {
     token_hash: [u8; 32],
+    #[cfg(test)]
     token_path: PathBuf,
 }
 
@@ -115,10 +118,12 @@ impl LocalOperatorAuth {
         let token_hash = sha256_bytes(token.as_bytes());
         Ok(Self {
             token_hash,
+            #[cfg(test)]
             token_path,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn token_path(&self) -> &Path {
         &self.token_path
     }
@@ -233,7 +238,7 @@ pub(crate) fn require_local_operator_request(
     let Some(auth) = auth else {
         return Err(LocalOperatorError::NoAuth);
     };
-    if !matches!(auth.kind, AuthKind::LocalOperatorSession) {
+    if !auth.is_local_operator_session() {
         return Err(LocalOperatorError::NotLocalOperator);
     }
     let confirm = header_value(req, LOCAL_OPERATOR_CONFIRM_HEADER);

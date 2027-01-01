@@ -455,13 +455,6 @@ fn find_test_override(domain: &str) -> Option<TestHttpOverride> {
         .cloned()
 }
 
-pub(crate) async fn resolve_and_pin_endpoint(
-    raw_url: &str,
-    timeout: Duration,
-) -> Result<(ValidatedEndpoint, Option<Vec<u8>>), &'static str> {
-    resolve_and_pin_endpoint_inner(raw_url, timeout, None).await
-}
-
 /// Resolve and pin an endpoint under a full production egress policy. DenyAll
 /// rejects before DNS; Allowlist fails closed on an empty allowlist and checks
 /// the URL's actual port (never a hardcoded 443).
@@ -475,6 +468,7 @@ pub(crate) async fn resolve_and_pin_endpoint_with_policy(
 
 /// Resolve and pin an endpoint, optionally enforcing an allowed-hosts allowlist
 /// on top of the shared SSRF rules. `Some(&[])` fails closed.
+#[cfg(test)]
 pub(crate) async fn resolve_and_pin_endpoint_with_allowlist(
     raw_url: &str,
     timeout: Duration,
