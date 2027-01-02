@@ -72,6 +72,9 @@ impl Scheduler {
                 .unwrap_or(false)
             {
                 report.promoted += 1;
+                if let Some(runtime) = crate::control_plane::active_runtime() {
+                    runtime.emit_task_projection(task_id, now_unix_ms);
+                }
             }
         }
         // Dispatch is owned by WorkerManager, which provisions a managed

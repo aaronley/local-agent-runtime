@@ -118,6 +118,19 @@ Stateless MCP 2026 can optionally present one exact Goal through the sparse Goal
 
 These objects have different lifecycles and are never inferred from one another merely because requests share a user, credential, project, or chat window. Coding work does not create a parallel Connector Task/Run/Result lifecycle.
 
+## Autonomous control plane (Phase 3)
+
+The Phase 3 control plane layers bounded autonomous orchestration over the existing Goal, Agent Task/TaskAttempt, approval, Workflow Session, CodingAgentRun, and Job domains without replacing them or creating a second execution authority. Its normative contract is [`PHASE3_AUTONOMOUS_AGENT_CONTROL_PLANE_CHARTER.md`](PHASE3_AUTONOMOUS_AGENT_CONTROL_PLANE_CHARTER.md).
+
+- **ControlPlan and materialization fence.** A `ControlPlan` (`wc_control_plans`) binds an exact Goal revision, referenced project `policy_epoch` values, task steps, per-node `role` (`implementer | reviewer | verifier`, routing metadata only), input whitelists, bounded dependencies, attempts, and verification flags. Draft and planned nodes exist only inside the plan specification and are invisible to Agent Task APIs. Task, dependency, and budget rows become authoritative `wc_agent_tasks`/`wc_task_dependencies`/`wc_task_budgets` rows atomically only when a `LocalOperatorSession` approves the `plan_approval`; the approval rechecks the plan-spec hash, active Goal revision, and every bound project `policy_epoch`. Plan approval is not tool-execution authorization and grants no Project, Runner, filesystem, or Tool authority.
+- **Bounded scheduling, dependencies, and recovery.** Only approved materialized tasks enter the durable queue (`priority DESC, queued_at ASC, task_id ASC`). `wc_task_dependencies` is a bounded same-Goal DAG (at most 16 dependencies per task and 64 tasks per Goal, cycle-rejected transactionally); it orders the runnable frontier and is distinct from caller-owned `AgentWait`. A bounded Scheduler enqueues dependency-ready tasks, and RecoveryController reconciles expired approvals/attempts/leases without replaying post-fence uncertainty (`OutcomeUnknown`). Background Scheduler, recovery, and live retention ticks start only after `ServerInstanceGuard::acquire`; `Database::open` remains storage-only.
+- **Isolated worktrees and sandboxed verification.** Autonomous workers dispatch into managed worktrees with durable `wc_task_worktree_leases` (at most one live lease per project, root fingerprint, task, and attempt). On Windows AppContainer, the worktree root denies `FILE_DELETE_CHILD` and `.git` is protected with explicit deny ACEs; Runner Git runs with `env_clear`, pinned worktree gitdir/commondir validation, and hardened flags. `verify_agent_task` executes only closed, Runner-registered declarative validation adapters inside the same OS sandbox/Job with an explicit `ExecutionSecurityContext` and `DataEgressGate`; it never accepts arbitrary shell strings, hashes, Runner ids, or verdicts. `wc-verify-tree-v1` byte-level pre/post/live snapshots must agree under a `verifying_quiesced` lease before immutable `wc_task_verification_evidence` can unlock `Completed` (with independent-review inequality and Goal-completion store gates).
+- **Derived 12-state projection.** Every materialized task and unmaterialized plan node projects at read time to exactly one canonical state: `Cancelled`, `Completed`, `Failed`, `OutcomeUnknown`, `AwaitingApproval`, `AwaitingInput`, `Verifying`, `Running`, `Queued`, `Approved`, `Planned`, or `Draft`. The projection is derived presentation/control truth evaluated from durable rows at a Server timestamp; it does not grant authority or replace stored lifecycle constraints.
+- **Budgets and honest telemetry.** Durable `wc_task_budgets` caps concurrency, wall time, tool calls, and artifact bytes with per-run monotonic watermarks (`wc_task_budget_run_watermarks`). Cost uses exact-decimal USD micros; missing or regressing telemetry, non-USD currency, or a configured cumulative-token cap on a provider lacking `cumulative_token_usage_v1` fails closed. Exhausted budgets may request operator `budget_topup` approval but never self-approve.
+- **Operator-only approvals.** Model-visible tools may submit plans, request pending `plan_approval`/`budget_topup` rows, or park/resume fenced attempts awaiting input, but no model-visible approve/deny/revoke tool exists. Approval decisions stay on `LocalOperatorSession`-authenticated `/api/admin/approvals*` routes; store-layer checks enforce `approver_kind == local_operator_session` and recompute per-origin binding hashes for `plan_approval`, `acp_permission`, and `budget_topup`, while Phase 2 `tool_gate` consumption remains `consume_approved_execution`-only. Runtime Console HTTP never mutates approval decisions.
+- **Read-only Console projections and event stream.** Backend-only Runtime Console endpoints expose `GET /api/runtime-console/control-plane/overview`, `/goals/{goal_id}`, and `/tasks/{task_id}` as principal-scoped read-only projections (same 404 for missing and foreign resources, projected 12-state, pre-emission `DataEgressGate`). `GET /api/runtime-console/events` streams principal-scoped control-plane events over SSE with `Authorization` header or an accepted HttpOnly session cookie header when provisioned by the host only (URL query tokens fail closed), replay via `Last-Event-ID`/cursor with ownership verification, a shared runtime bounded ring buffer plus a per-connection live receiver subscribed before replay, an explicit `event: lagged` notice, heartbeat, bounded concurrent streams, and pre-emission `DataEgressGate`. Events are observations filtered by owner principal, not Wake/Event authority or approval actions.
+- **Operational kill switch.** `WEBCODEX_CONTROL_PLANE_SCHEDULER=off`, `false`, or `0` disables background scheduler, recovery, and retention ticks while explicit control-plane APIs remain available. The switch does not bypass authorization, approval, sandbox, or egress gates.
+
 ## Runner execution boundary
 
 The Runner is the trust boundary closest to the repository:
@@ -176,6 +189,14 @@ The model sees tool results, not arbitrary local files. Access is bounded by:
   with a pending-count navigation badge as a minimal local-operator UI over
   `/api/admin/approvals`. See [`permission-model.md`](agent/permission-model.md)
   and [`PHASE2_SECURITY_EXECUTION_PLANE_CHARTER.md`](PHASE2_SECURITY_EXECUTION_PLANE_CHARTER.md);
+- the Phase 3 autonomous control plane: operator-only `plan_approval`,
+  `acp_permission`, and `budget_topup` decisions, managed-worktree-only worker
+  dispatch with Windows AppContainer `.git` deny and parent
+  `FILE_DELETE_CHILD` deny, hardened Runner Git, closed sandboxed declarative
+  validation adapters, immutable `wc-verify-tree-v1` evidence gates, durable
+  budgets, and principal-scoped read-only Console/SSE projections with
+  pre-emission `DataEgressGate`. See
+  [`PHASE3_AUTONOMOUS_AGENT_CONTROL_PLANE_CHARTER.md`](PHASE3_AUTONOMOUS_AGENT_CONTROL_PLANE_CHARTER.md);
 - an authority mode that auto-authorizes consequential tools after hard safety
   checks (`trusted_agent`) or denies them (`restricted`); restricted mode does
   not create an approval queue,
@@ -185,7 +206,7 @@ See [SECURITY.md](../SECURITY.md) and [AUTH_MODEL.md](AUTH_MODEL.md).
 
 ## Persistence and recovery
 
-The Server persists managed accounts, OAuth state, Workflow Session evidence, durable Agent/Conversation/Agent Task state, and durable Goal state. Workflow Session, Agent Task, and Goal continuity is restored from each domain's own durable identifiers; WebCodex does not invent continuity from a credential, current browser window, Project, or neighboring domain identity.
+The Server persists managed accounts, OAuth state, Workflow Session evidence, durable Agent/Conversation/Agent Task state, durable Goal state, and Phase 3 control-plane state (plans, task dependencies, worktree leases, budgets/watermarks, immutable verification evidence, transitions, and scoped idempotency). Workflow Session, Agent Task, Goal, and control-plane continuity is restored from each domain's own durable identifiers; WebCodex does not invent continuity from a credential, current browser window, Project, or neighboring domain identity. Generic database open is storage-only; control-plane background owners start only after the standalone Server instance guard is acquired.
 
 Runner Jobs are reconciled when the same live Runner process reconnects. Ordinary child processes cannot be adopted by an unrelated replacement Runner; specialized detached execution has its own explicit durable ownership path. The stable Runner `client_id` and the current process lease are separate, but the exact lease field is an internal wire detail.
 

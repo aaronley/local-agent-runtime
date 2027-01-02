@@ -210,6 +210,12 @@ pub use webcodex_tool_contracts::tool_inputs::{
 };
 pub use webcodex_tool_contracts::ToolSpec;
 pub use webcodex_tool_runtime_contracts::tool_result::ToolResult;
+
+pub(crate) fn console_communication_principal(
+    auth: &crate::auth::AuthContext,
+) -> Result<webcodex_store::CommunicationPrincipal, ToolResult> {
+    communication::communication_principal(Some(auth))
+}
 pub(crate) use webcodex_tool_runtime_contracts::tool_result::{
     ContinuationCarrier, ContinuationKind, ContinuationSemantics, RecoveryKind, SuggestedToolCall,
     RECOVERY_KIND_VALUES,

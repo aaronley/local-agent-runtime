@@ -1848,6 +1848,7 @@ fn handle_prune_managed_worktrees_locked(
             false,
         ) {
             Ok(value) => removed.push(serde_json::json!({
+                "id": value.get("id").cloned().unwrap_or(serde_json::Value::Null),
                 "agent_project_id": value.get("agent_project_id").cloned().unwrap_or(serde_json::Value::Null),
                 "path": value.get("path").cloned().unwrap_or(serde_json::Value::Null),
             })),

@@ -16,8 +16,9 @@ pub mod verification_controller;
 pub mod worker_manager;
 pub mod worktree_coordinator;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -107,19 +108,33 @@ pub enum ControlPlaneEvent {
     PlanStateChanged {
         plan_id: String,
         state: ControlPlaneTaskState,
+        owner_principal_kind: String,
+        owner_principal_digest: String,
     },
     TaskStateChanged {
         task_id: String,
         state: ControlPlaneTaskState,
+        owner_principal_kind: String,
+        owner_principal_digest: String,
     },
     ApprovalChanged {
         approval_id: String,
         approval_origin: String,
+        owner_principal_kind: String,
+        owner_principal_digest: String,
     },
-    RecoveryCompleted {
-        requeued_tasks: usize,
-        pruned_rows: usize,
-    },
+}
+
+/// One sequenced event retained for bounded SSE cursor replay.
+#[derive(Debug, Clone, Serialize)]
+pub struct BufferedControlPlaneEvent {
+    pub seq: u64,
+    pub event: ControlPlaneEvent,
+}
+
+struct EventHistory {
+    entries: VecDeque<BufferedControlPlaneEvent>,
+    evicted_through: u64,
 }
 
 static ACTIVE_RUNTIME: OnceLock<std::sync::Mutex<Weak<ControlPlaneRuntime>>> = OnceLock::new();
@@ -144,6 +159,10 @@ pub struct ControlPlaneRuntime {
     db: Arc<webcodex_store::Database>,
     config: ControlPlaneConfig,
     events: broadcast::Sender<ControlPlaneEvent>,
+    buffered_events: broadcast::Sender<BufferedControlPlaneEvent>,
+    next_event_seq: AtomicU64,
+    history: Mutex<EventHistory>,
+    history_capacity: usize,
     wake: Notify,
     cancel: CancellationToken,
 }
@@ -152,11 +171,19 @@ impl ControlPlaneRuntime {
     pub fn new(db: Arc<webcodex_store::Database>, config: ControlPlaneConfig) -> Arc<Self> {
         let capacity = config.event_capacity.clamp(16, 4096);
         let (events, _) = broadcast::channel(capacity);
+        let (buffered_events, _) = broadcast::channel(capacity);
         let cancel = CancellationToken::new();
         let runtime = Arc::new(Self {
             db,
             config,
             events,
+            buffered_events,
+            next_event_seq: AtomicU64::new(0),
+            history: Mutex::new(EventHistory {
+                entries: VecDeque::with_capacity(capacity),
+                evicted_through: 0,
+            }),
+            history_capacity: capacity,
             wake: Notify::new(),
             cancel,
         });
@@ -180,6 +207,44 @@ impl ControlPlaneRuntime {
         self.events.subscribe()
     }
 
+    pub fn subscribe_buffered(&self) -> broadcast::Receiver<BufferedControlPlaneEvent> {
+        self.buffered_events.subscribe()
+    }
+
+    pub fn latest_event_seq(&self) -> u64 {
+        self.next_event_seq.load(Ordering::Acquire)
+    }
+
+    /// Return retained events after `cursor`. The boolean is true when the
+    /// bounded ring already evicted at least one event the cursor still needs.
+    pub fn replay_events_after(
+        &self,
+        cursor: Option<u64>,
+    ) -> (Vec<BufferedControlPlaneEvent>, bool) {
+        let Some(cursor) = cursor else {
+            return (Vec::new(), false);
+        };
+        let Ok(history) = self.history.lock() else {
+            return (Vec::new(), true);
+        };
+        let latest = history
+            .entries
+            .back()
+            .map(|entry| entry.seq)
+            .unwrap_or_else(|| self.next_event_seq.load(Ordering::Acquire));
+        if cursor > latest {
+            return (Vec::new(), true);
+        }
+        let lagged = history.evicted_through > cursor;
+        let events = history
+            .entries
+            .iter()
+            .filter(|entry| entry.seq > cursor)
+            .cloned()
+            .collect();
+        (events, lagged)
+    }
+
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -194,7 +259,27 @@ impl ControlPlaneRuntime {
     }
 
     pub fn publish(&self, event: ControlPlaneEvent) {
-        let _ = self.events.send(event);
+        if let Ok(mut history) = self.history.lock() {
+            let seq = self.next_event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            if history.entries.len() >= self.history_capacity {
+                if let Some(evicted) = history.entries.pop_front() {
+                    history.evicted_through = evicted.seq;
+                }
+            }
+            let buffered = BufferedControlPlaneEvent {
+                seq,
+                event: event.clone(),
+            };
+            history.entries.push_back(buffered.clone());
+            // Send while holding the history lock so live broadcast order
+            // matches the durable ring-buffer sequence order exactly.
+            let _ = self.events.send(event);
+            let _ = self.buffered_events.send(buffered);
+        }
+    }
+
+    pub fn emit_event(&self, event: ControlPlaneEvent) {
+        self.publish(event);
     }
 
     pub fn emit_task_projection(&self, task_id: &str, now_unix_ms: i64) {
@@ -203,11 +288,110 @@ impl ControlPlaneRuntime {
             .load_control_plane_task_snapshot(task_id, now_unix_ms)
         {
             let state = project_task_state(&snapshot, now_unix_ms);
-            self.publish(ControlPlaneEvent::TaskStateChanged {
+            let (owner_principal_kind, owner_principal_digest) = self
+                .db
+                .control_plane_task_owner_principal(task_id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.emit_event(ControlPlaneEvent::TaskStateChanged {
                 task_id: task_id.to_string(),
                 state,
+                owner_principal_kind,
+                owner_principal_digest,
             });
         }
+    }
+
+    pub fn emit_plan_projection(&self, plan_id: &str) {
+        if let Ok(Some(snapshot)) = self.db.load_control_plane_plan_snapshot(plan_id) {
+            let state = project_plan_state(&snapshot);
+            let (owner_principal_kind, owner_principal_digest) = self
+                .db
+                .control_plane_plan_owner_principal(plan_id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.emit_event(ControlPlaneEvent::PlanStateChanged {
+                plan_id: plan_id.to_string(),
+                state,
+                owner_principal_kind,
+                owner_principal_digest,
+            });
+        }
+    }
+
+    pub fn emit_approval_changed(
+        &self,
+        approval_id: &str,
+        approval_origin: &str,
+        owner: Option<(String, String)>,
+    ) {
+        let (owner_principal_kind, owner_principal_digest) = owner.unwrap_or_default();
+        self.emit_event(ControlPlaneEvent::ApprovalChanged {
+            approval_id: approval_id.to_string(),
+            approval_origin: approval_origin.to_string(),
+            owner_principal_kind,
+            owner_principal_digest,
+        });
+    }
+
+    /// Resolve the durable owner principal for one approval binding.
+    pub fn approval_owner_principal(&self, approval_id: &str) -> Option<(String, String)> {
+        let stored = self.db.get_approval_stored(approval_id).ok().flatten()?;
+        if let Some(task_id) = stored.agent_task_id.as_deref() {
+            if let Ok(Some(owner)) = self.db.control_plane_task_owner_principal(task_id) {
+                return Some(owner);
+            }
+        }
+        if let Some(plan_id) = stored.control_plan_id.as_deref() {
+            if let Ok(Some(owner)) = self.db.control_plane_plan_owner_principal(plan_id) {
+                return Some(owner);
+            }
+        }
+        if let Some(attempt_id) = stored.agent_task_attempt_id.as_deref() {
+            if let Ok(Some((task_id, _, _))) = self.db.load_control_plane_attempt_state(attempt_id)
+            {
+                if let Ok(Some(owner)) = self.db.control_plane_task_owner_principal(&task_id) {
+                    return Some(owner);
+                }
+            }
+        }
+        if let Some(binding) = stored.origin_binding_json.as_deref().and_then(|raw| {
+            serde_json::from_str::<webcodex_core::control_plane::BudgetTopupOriginBinding>(raw).ok()
+        }) {
+            use webcodex_core::control_plane::BudgetScopeKind;
+            match binding.scope_kind {
+                BudgetScopeKind::Goal => {
+                    if let Ok(Some(owner)) = self
+                        .db
+                        .control_plane_goal_owner_principal(&binding.scope_id)
+                    {
+                        return Some(owner);
+                    }
+                }
+                BudgetScopeKind::Task => {
+                    if let Ok(Some(owner)) = self
+                        .db
+                        .control_plane_task_owner_principal(&binding.scope_id)
+                    {
+                        return Some(owner);
+                    }
+                }
+                BudgetScopeKind::Attempt => {
+                    if let Ok(Some((task_id, _, _))) =
+                        self.db.load_control_plane_attempt_state(&binding.scope_id)
+                    {
+                        if let Ok(Some(owner)) =
+                            self.db.control_plane_task_owner_principal(&task_id)
+                        {
+                            return Some(owner);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Start bounded background owners. Must only be called after

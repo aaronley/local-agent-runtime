@@ -395,6 +395,35 @@ impl ToolRuntime {
         self
     }
 
+    pub(crate) fn console_control_plane_runtime(
+        &self,
+    ) -> Option<Arc<crate::control_plane::ControlPlaneRuntime>> {
+        self.control_plane.clone()
+    }
+
+    pub(crate) fn console_database(&self) -> Option<Arc<crate::Database>> {
+        self.control_plane
+            .as_ref()
+            .map(|runtime| runtime.db().clone())
+            .or_else(|| self.communication_db.clone())
+            .or_else(|| self.security_db.clone())
+    }
+
+    pub(crate) fn scrub_console_outbound_text(
+        &self,
+        text: &mut String,
+    ) -> Result<usize, &'static str> {
+        let db = self.console_database();
+        self.data_egress.enforce_outbound_text(
+            db.as_ref(),
+            None,
+            "runtime_console",
+            "http",
+            "runtime-console",
+            text,
+        )
+    }
+
     pub(crate) fn with_job_terminal_attention(
         mut self,
         db: Arc<crate::Database>,

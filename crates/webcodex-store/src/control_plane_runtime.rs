@@ -394,7 +394,7 @@ impl Database {
         offset: usize,
         _now_unix_ms: i64,
     ) -> Result<Vec<ControlPlaneStatusRow>> {
-        let limit = limit.clamp(1, 50) as i64;
+        let limit = limit.clamp(1, 51) as i64;
         let offset = offset.min(1_000_000) as i64;
         let conn = self.lock_connection(StoreDomain::Core);
         let mut statement = conn.prepare(
@@ -706,6 +706,105 @@ impl Database {
             params![approval_id, now_unix_secs],
         )?;
         Ok(changed == 1)
+    }
+
+    /// Stable owner principal of one durable task, used for filtered event delivery.
+    pub fn control_plane_task_owner_principal(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        let conn = self.lock_connection(StoreDomain::Core);
+        Ok(conn
+            .query_row(
+                "SELECT owner_principal_kind, owner_principal_digest
+                 FROM wc_agent_tasks WHERE task_id = ?1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Stable owner principal of one durable control plan.
+    pub fn control_plane_plan_owner_principal(
+        &self,
+        plan_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        let conn = self.lock_connection(StoreDomain::Core);
+        Ok(conn
+            .query_row(
+                "SELECT owner_principal_kind, owner_principal_digest
+                 FROM wc_control_plans WHERE plan_id = ?1",
+                params![plan_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Stable owner principal of one durable Goal.
+    pub fn control_plane_goal_owner_principal(
+        &self,
+        goal_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        let conn = self.lock_connection(StoreDomain::Core);
+        Ok(conn
+            .query_row(
+                "SELECT owner_principal_kind, owner_principal_digest
+                 FROM wc_goals WHERE goal_id = ?1",
+                params![goal_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Owner-filtered task identifiers materialized by one control plan.
+    pub fn list_control_plane_task_ids_for_plan(
+        &self,
+        plan_id: &str,
+        principal: &crate::CommunicationPrincipal,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let conn = self.lock_connection(StoreDomain::Core);
+        let mut statement = conn.prepare(
+            "SELECT task_id FROM wc_agent_tasks
+             WHERE plan_id = ?1 AND owner_principal_kind = ?2 AND owner_principal_digest = ?3
+             ORDER BY created_at_unix_ms ASC, task_id ASC LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![plan_id, principal.kind, principal.digest, limit],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Owner-filtered task identifiers materialized by any plan of one Goal.
+    pub fn list_control_plane_task_ids_for_goal(
+        &self,
+        goal_id: &str,
+        principal: &crate::CommunicationPrincipal,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let conn = self.lock_connection(StoreDomain::Core);
+        let mut statement = conn.prepare(
+            "SELECT t.task_id FROM wc_agent_tasks t
+             JOIN wc_control_plans p ON p.plan_id = t.plan_id
+             WHERE p.goal_id = ?1 AND t.owner_principal_kind = ?2 AND t.owner_principal_digest = ?3
+             ORDER BY t.created_at_unix_ms ASC, t.task_id ASC LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![goal_id, principal.kind, principal.digest, limit],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn list_pending_acp_permission_approval_ids(&self, limit: usize) -> Result<Vec<String>> {

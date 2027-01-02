@@ -452,6 +452,33 @@ impl Database {
         }
         Ok(out)
     }
+
+    /// List live leases whose owning Task belongs to `principal`.
+    pub fn list_live_worktree_leases_for_principal(
+        &self,
+        principal: &crate::CommunicationPrincipal,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TaskWorktreeLeaseRecord>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.lock_connection(StoreDomain::AgentTask);
+        let sql = format!(
+            "SELECT {SELECT_COLUMNS} FROM wc_task_worktree_leases
+             WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating')
+               AND task_id IN (
+                   SELECT task_id FROM wc_agent_tasks
+                   WHERE owner_principal_kind = ?2 AND owner_principal_digest = ?3
+               )
+             ORDER BY updated_at_unix_ms ASC, lease_id ASC LIMIT ?1"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let rows =
+            statement.query_map(params![limit, principal.kind, principal.digest], map_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

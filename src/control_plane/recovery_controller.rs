@@ -49,6 +49,10 @@ impl RecoveryController {
                         .expire_acp_permission_approval(&approval_id, now_secs)
                     {
                         report.expired_acp_approvals += 1;
+                        if let Some(runtime) = crate::control_plane::active_runtime() {
+                            let owner = runtime.approval_owner_principal(&approval_id);
+                            runtime.emit_approval_changed(&approval_id, "acp_permission", owner);
+                        }
                     }
                 }
             }
@@ -80,6 +84,13 @@ impl RecoveryController {
                         };
                         if expired {
                             report.expired_other_approvals += 1;
+                            if let Some(runtime) = crate::control_plane::active_runtime() {
+                                if let Some(plan_id) = stored.control_plan_id.as_deref() {
+                                    runtime.emit_plan_projection(plan_id);
+                                }
+                                let owner = runtime.approval_owner_principal(&approval_id);
+                                runtime.emit_approval_changed(&approval_id, origin, owner);
+                            }
                         }
                     }
                 }
@@ -107,6 +118,9 @@ impl RecoveryController {
                         .is_ok()
                     {
                         report.expired_attempt_tasks += 1;
+                        if let Some(runtime) = crate::control_plane::active_runtime() {
+                            runtime.emit_task_projection(&task_id, now_unix_ms);
+                        }
                     }
                 }
             }

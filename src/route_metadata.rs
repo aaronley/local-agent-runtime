@@ -123,6 +123,10 @@ pub(crate) enum RouteId {
     RuntimeConsoleCommunicationMessagePost,
     RuntimeConsoleCommunicationInbox,
     RuntimeConsoleCommunicationInboxConsume,
+    RuntimeConsoleControlPlaneOverview,
+    RuntimeConsoleControlPlaneGoal,
+    RuntimeConsoleControlPlaneTask,
+    RuntimeConsoleControlPlaneEvents,
     AdminDashboard,
     AdminProjectsRegister,
     AdminProjectsCreate,
@@ -290,7 +294,32 @@ pub(crate) fn shared_root_path(first: RouteId, second: RouteId) -> &'static str 
 
 pub(crate) fn lookup(method: &str, path: &str) -> Option<&'static RouteSpec> {
     let path = normalize_path(path);
-    iter_routes().find(|spec| spec.method.matches(method) && spec.path == path)
+    iter_routes().find(|spec| {
+        spec.method.matches(method)
+            && (spec.path == path || path_matches_template(spec.path, &path))
+    })
+}
+
+fn path_matches_template(template: &str, concrete: &str) -> bool {
+    let template_segments = template.split('/');
+    let concrete_segments = concrete.split('/');
+    let mut template_segments = template_segments;
+    let mut concrete_segments = concrete_segments;
+    loop {
+        match (template_segments.next(), concrete_segments.next()) {
+            (None, None) => return true,
+            (Some(template), Some(actual)) => {
+                if template.starts_with('{') && template.ends_with('}') {
+                    if actual.is_empty() {
+                        return false;
+                    }
+                } else if template != actual {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Exact path-only lookup for consumers whose historical contract was an

@@ -1,10 +1,11 @@
 # Durable Agent runtime and asynchronous work
 
-This document owns the current Goal and Agent Task/TaskAttempt contracts and
-explains the product direction beyond them. The implemented A3/A4a/A4b and Goal/Wait
-sections describe existing primitives; the scheduling and dependency-graph sections
-explicitly describe future boundaries. WebCodex is not a generic swarm framework
-or workflow scheduler.
+This document owns the current Goal, Agent Task/TaskAttempt, and Phase 3
+control-plane contracts and explains the product direction beyond them. The
+implemented A3/A4a/A4b, Goal/Wait, and Phase 3 sections describe existing
+primitives; the remaining scheduling and dependency-graph discussion records the
+narrow boundaries that stay outside a generic swarm framework or workflow
+scheduler.
 
 Implementation details for the current communication and wake substrate live in
 [`durable-agent-conversation.md`](durable-agent-conversation.md). Workflow Session
@@ -420,8 +421,9 @@ Goal, selected Agent, exact correlated Workflow Session, canonical hashed Window
 observation principal, Goal revision and observed timing. It contains no copied
 Goal objective, Task instruction/result, transcript or credentials. The Event table
 has exactly two closed source kinds: this and existing `agent_task_terminal`.
-There is no generic EventBus, periodic scanner, Goal clock, cron, scheduler or Task
-spawner.
+For this Goal-stall attention path there is no generic EventBus, periodic scanner,
+Goal clock, cron, scheduler, or Task spawner; the separate Phase 3 control-plane
+Scheduler only promotes approved materialized tasks.
 
 The inactivity epoch is `(Goal, last meaningful completion)`, not Goal revision,
 View identity, selected controller or repeated poll time. A unique durable index and
@@ -478,6 +480,72 @@ The Event is a durable semantic fact, not an authority snapshot or pub/sub paylo
 The `attention_event` Wake is a third source beside `inbox_changed` and `agent_task_attempt`. It references only `source_event_id`; bootstrap derives bounded exact `event_id`, `goal_id`, `task_id`, and `task_attempt_id` after re-authorizing and validating the Event against authoritative Goal/Task/Attempt rows. Unlike `agent_task_attempt`, attention originates **after** the Attempt is terminal, so it never requires an active Attempt lease, Attempt heartbeat, or Attempt controller takeover. It still uses the normal Agent Endpoint/generation/binding/claim/prepare/dispatch fences and shares the global one-dispatched-Wake-per-Agent bound with every other Wake source. Missing Host/Endpoint capacity leaves the durable Wake pending and does not fail Task completion; `schedule_agent` is only a process-local best-effort hint.
 
 The resumed automatic message is source-specific: it tells the model to bootstrap and exact-consume this Wake, then independently call normal `get_goal(goal_id)` and `read_agent_task(task_id)` before deciding what to do. Event/Wake identity grants no Goal, Task, Project, Runner, filesystem, Conversation, or Workflow Session authority. If another turn has already completed/cancelled the Goal, the resumed turn observes that terminal truth and no-ops rather than reopening it. If the Goal is still active, the model may explicitly update/complete/cancel it, create and associate a next AgentTask, associate a relevant Workflow Session, or report/wait on a real blocker. The Server never auto-completes the Goal and never auto-generates the next Task.
+
+## Phase 3 autonomous control plane
+
+Phase 3 adds bounded autonomous orchestration over the existing Goal,
+AgentTask/TaskAttempt, approval, CodingAgentRun, Job, and worktree substrates. It
+does not replace them or merge their ownership boundaries.
+
+- **ControlPlan (plan approval envelope).** `wc_control_plans` stores a strict
+  plan specification bound to `(goal_id, goal_revision)` and referenced project
+  `policy_epoch` values. Nodes carry `step_id`, title, instructions, `role`
+  (`implementer | reviewer | verifier` — per-node routing metadata, never a
+  durable Agent type, second identity, or permission grant), `input_whitelist`,
+  bounded `depends_on`, `verification_required`, `require_independent_review`,
+  closed validation adapter ids, and `max_attempts`. Draft/planned nodes are not
+  AgentTasks: they stay inside the plan specification, are invisible to
+  list/read/start AgentTask paths, and grant zero execution authority.
+- **Operator-only materialization.** Only a `LocalOperatorSession`-approved
+  `plan_approval` materializes `wc_agent_tasks` (with
+  `dispatch_reconciled_generation = 1`), `wc_task_dependencies`, and
+  `wc_task_budgets` in one `BEGIN IMMEDIATE` transaction after recomputing the
+  plan-spec hash and rechecking active Goal revision and every bound project
+  policy epoch. Tasks with `plan_id` recheck the approval/goal/revision/epoch/
+  dependency fence on attempt start, endpoint continuation, and coding-run
+  start. Deny/expire leaves the plan planned; revoke or `revise_goal_plan`
+  supersedes/cancels unstarted tasks and records cancellation intent on active
+  tasks.
+- **Bounded DAG and Scheduler.** `wc_task_dependencies` is same-Goal with
+  transactional cycle rejection, at most 16 dependencies per task and 64 tasks
+  per Goal. The fair Scheduler promotes only dependency-ready approved tasks in
+  `priority DESC, queued_at ASC, task_id ASC` order within the configured
+  concurrency budget. This is not a generic graph DSL, fan-out/reducer,
+  conditional router, or superstep engine.
+- **Worktree isolation, budgets, verification, and recovery.** Autonomous
+  workers dispatch only into managed worktrees under durable
+  `wc_task_worktree_leases`; Windows AppContainer protects `.git` with explicit
+  deny ACEs and parent `FILE_DELETE_CHILD` denial, and Runner Git is
+  pinned/hardened. `wc_task_budgets` plus per-run monotonic
+  `wc_task_budget_run_watermarks` enforce caps with exact-decimal USD costs and
+  fail closed when cumulative token telemetry or currency is unavailable.
+  `verify_agent_task` uses only closed declarative sandboxed validation adapters
+  with `wc-verify-tree-v1` snapshots and immutable
+  `wc_task_verification_evidence`; store `BEGIN IMMEDIATE` gates block
+  `Completed` and Goal completion without valid current evidence. RecoveryController
+  reconciles expired approvals, attempts, and leases without replaying
+  post-fence dispatch uncertainty (`OutcomeUnknown`).
+- **Total 12-state projection.** Every materialized task and unmaterialized plan
+  node evaluates top-down at read time to exactly one of `cancelled`,
+  `completed`, `failed`, `outcome_unknown`, `awaiting_approval`,
+  `awaiting_input`, `verifying`, `running`, `queued`, `approved`, `planned`, or
+  `draft`. The projection is derived read-only state, not execution authority
+  and not a second persisted lifecycle.
+- **Approvals and tools.** Model tools can submit plans, request pending
+  approvals/top-ups, read scoped status, verify, integrate, and park/resume input
+  waits; no model-visible approve/deny/revoke tool exists. All approval decisions
+  stay on `LocalOperatorSession`-authenticated security-plane routes. Mutating
+  control-plane tools use closed schemas, caller idempotency keys in the scoped
+  `wc_control_plane_idempotency` domain (exact replay returns the stored result;
+  changed reuse conflicts), and principal-scoped existence-hiding lookups.
+  `cancel_agent_task` is the two-phase cancellation path: ready tasks cancel
+  atomically; active tasks record a durable cancel marker and become cancelled
+  only after confirmed execution exit, otherwise they project `outcome_unknown`.
+- **Runtime ownership and kill switch.** `Database::open` stays storage-only.
+  Background Scheduler, recovery, and bounded retention owners start only after
+  `ServerInstanceGuard::acquire`. `WEBCODEX_CONTROL_PLANE_SCHEDULER=off`, `false`,
+  or `0` disables those background ticks while explicit APIs and all
+  authorization, approval, sandbox, and egress gates remain in force.
 
 ## Asynchronous Agent work
 
@@ -944,10 +1012,12 @@ minimal shared execution binding/adapter abstraction.
 
 ## Asynchronous events and scheduling are derived capabilities
 
-A4b should not introduce a generic event bus, Goal scheduler, DAG engine, or autonomous
-loop. The next architectural step after concrete Endpoint-backed work may be a small
-durable event/attention layer driven by real domain transitions such as TaskAttempt
-terminal/attention state, timers, or external completion signals.
+A4b did not introduce a generic event bus, Goal scheduler, DAG engine, or
+autonomous loop. Phase 3 later adds only the bounded control plane over approved
+materialized tasks described above; it still has no generic EventBus, arbitrary
+timer/cron service, unbounded worker pool, or autonomous Task discovery/spawning.
+Durable event/attention routing remains driven by explicit domain transitions
+such as TaskAttempt terminal/attention state and Wait matches.
 
 Keep the meanings separate:
 
@@ -1104,22 +1174,25 @@ Capacity is therefore potentially per execution class rather than simply
 This is a possible later product slice, not an A4b requirement and not WebCodex's
 north star.
 
-## Dependencies and workflow graphs come later
+## Dependencies and workflow graphs
 
-Do not add dependency DAGs, fan-out/reducers, graph node kinds, conditional routing,
-supersteps/barriers, or parent/child Agent orchestration merely because another
-system demonstrates them.
+Phase 3 implements bounded dependency edges (`wc_task_dependencies`) only between
+task nodes of one approved `ControlPlan`: each task may depend on at most 16
+same-Goal tasks, a Goal has at most 64 tasks, cycles are rejected transactionally,
+and the Scheduler frontier requires all dependencies to succeed with required
+verification evidence. That narrow mechanism is not a general graph DSL,
+fan-out/reducer, conditional-routing node kind, superstep/barrier engine, or
+parent/child Agent orchestration.
 
-First prove:
+The dependency slice was added only on the proven baseline:
 
 ```text
 Agent Task -> exact TaskAttempt -> concrete execution -> exact terminal result
 ```
 
-Add dependency semantics only after real workflows require `A -> B` or fan-out/join.
-Add an explicit workflow graph only after dependency plus conditional-routing use
-cases justify a third abstraction layer. Superstep/BSP-style coordination has no
-current roadmap commitment.
+Add generic workflow graph semantics only after dependency plus
+conditional-routing use cases justify another abstraction layer.
+Superstep/BSP-style coordination has no current roadmap commitment.
 
 ## Agent Task execution acceptance baseline
 
@@ -1157,13 +1230,13 @@ Endpoint-backed cases below:
 
 The Endpoint-backed execution slice must not expand into:
 
-- a generic swarm scheduler or worker pool;
-- automatic Agent spawning or autonomous delegation;
+- a generic swarm scheduler or unbounded worker pool (Phase 3's bounded Scheduler only promotes approved materialized tasks);
+- automatic Agent spawning or autonomous delegation outside an explicit plan-approved Task;
 - runnable-frontier/capacity autoscaling;
-- dependency DAG, fan-out/reducer, graph DSL, or superstep;
+- a general dependency DAG, fan-out/reducer, graph DSL, or superstep (outside bounded approved ControlPlan dependencies);
 - a universal execution-provider framework;
 - Agent parent/child hierarchy;
-- a generic durable event bus or Goal scheduler;
+- a generic durable event bus or Goal scheduler (Phase 3 adds bounded control-plane ticks, not a Goal-time event bus);
 - new Goal lifecycle states for execution/presentation phases;
 - Agent-scoped Memory migration or Agent Skills;
 - federation/A2A compatibility;

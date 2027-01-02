@@ -613,6 +613,17 @@ Continuation behavior and Host integration changes use the
 [real-Host acceptance gate](../implementation/mcp-app-auto-resume-restoration.md).
 Local tests and accepted `ui/message` dispatch alone do not prove a fresh turn.
 
+### Control-plane tool family (Phase 3)
+
+The Phase 3 control-plane family has eight model-visible tools and no approval-decision tool (`approve_*`, `deny_*`, and `revoke_*` are forbidden and checked against all model-visible definitions).
+
+- **Closed schemas and idempotency.** Control-plane schemas use `deny_unknown_fields`; mutating, verification, and integration tools require caller-generated idempotency keys (trimmed 1..=128 UTF-8 bytes, hashed under `wc-cp-idemp-v1\0` in the principal-scoped `wc_control_plane_idempotency` domain). Exact retry replays the stored result (`replayed=true`, `state_changed=false`); same key with changed request returns `idempotency_key_conflict`. Lookups are principal/owner-scoped and existence-hiding: missing and foreign resources yield the same not-found result.
+- **Plan submission and requests.** `submit_control_plan` creates only a Draft or Planned plan bound to one active owned Goal revision with bounded steps, per-node `role` (`implementer | reviewer | verifier`, instruction/routing metadata only), disjoint input whitelists, same-Goal acyclic dependencies, and closed validation adapter ids; it grants no execution authority. `request_control_plan_approval` creates only a pending `plan_approval` row, and `request_budget_topup` creates only a pending `budget_topup` row. None approves or materializes anything.
+- **Status.** `get_control_plane_status` returns principal-scoped owned tasks and plans with bounded pagination (`limit <= 50`) and exactly one projected canonical 12-state value per row: `draft`, `planned`, `approved`, `queued`, `running`, `awaiting_input`, `awaiting_approval`, `verifying`, `completed`, `failed`, `cancelled`, `outcome_unknown`.
+- **Verification and integration.** `verify_agent_task` accepts only `task_id`, `attempt_id`, `idempotency_key`, and optional `validation_adapter_ids`; arbitrary shell strings, model-supplied hashes, runner ids, snapshot bytes, and verdicts are rejected. Selected adapters must come from the closed Runner-registered declarative validation set allowed by the approved plan or project policy; unknown or empty/vacuous adapter sets fail closed, and `verification_snapshot_v1` is required. `integrate_task_worktree` requires `managed_worktree_lifecycle_v1`, a `verifying_quiesced` lease, and exact matching immutable verification evidence, snapshot, and ignored policy.
+- **Input waits and cancellation.** `park_agent_task_for_input` and `resume_agent_task_from_input` operate only on the exact latest active/unexpired fenced TaskAttempt and an existing conversation-message link; stale fence/generation, expiry, terminal task, or missing message fails closed. `cancel_agent_task` (Agent Task family) is two-phase: ready tasks cancel atomically; active tasks record cancel intent and become cancelled only after confirmed execution exit, otherwise they remain `outcome_unknown`. Exact replay returns the stored result and changed reuse conflicts.
+- **Console boundary.** `GET /api/runtime-console/control-plane/*` and `/api/runtime-console/events` are read-only principal-scoped Console projections, not model-facing tools, and provide no approval-decision mutation.
+
 ### Stable schemas and optional workflow guidance
 
 Host tool-schema refresh is an integration operation, not a workflow preference.

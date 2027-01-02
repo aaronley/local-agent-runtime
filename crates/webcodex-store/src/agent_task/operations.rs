@@ -416,6 +416,55 @@ impl Database {
         Ok(load_owned_task(&conn, principal, task_id, now)?.detail(now))
     }
 
+    pub fn list_agent_task_attempts(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AgentTaskAttemptRecord>, CommunicationStoreError> {
+        let now = now_unix_ms();
+        validate_communication_principal(principal)?;
+        validate_id(task_id, AGENT_TASK_ID_PREFIX, "invalid_agent_task_id")?;
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let _ = load_owned_task(&conn, principal, task_id, now)?;
+        let limit = limit.clamp(1, 64) as i64;
+        let mut statement = conn
+            .prepare(
+                "SELECT attempt_id, task_id, attempt_number, assignee_agent_id, state,
+                        lease_expires_at_unix_ms, attempt_controller_generation,
+                        created_at_unix_ms, started_at_unix_ms, terminal_at_unix_ms,
+                        terminal_result, terminal_reason
+                 FROM wc_agent_task_attempts
+                 WHERE task_id = ?1
+                 ORDER BY attempt_number DESC, attempt_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map(params![task_id, limit], |row| {
+                let state = AgentTaskAttemptState::from_db(&row.get::<_, String>(4)?, 4)?;
+                let lease_expires_at_unix_ms: i64 = row.get(5)?;
+                Ok(AgentTaskAttemptRecord {
+                    attempt_id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    attempt_number: row.get(2)?,
+                    assignee_agent_id: row.get(3)?,
+                    state,
+                    lease_expires_at_unix_ms,
+                    lease_active: state == AgentTaskAttemptState::Active
+                        && lease_expires_at_unix_ms > now,
+                    attempt_controller_generation: row.get(6)?,
+                    created_at_unix_ms: row.get(7)?,
+                    started_at_unix_ms: row.get(8)?,
+                    terminal_at_unix_ms: row.get(9)?,
+                    terminal_result: row.get(10)?,
+                    terminal_reason: row.get(11)?,
+                })
+            })
+            .map_err(store_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(store_error)
+    }
+
     pub fn assign_agent_task(
         &self,
         principal: &CommunicationPrincipal,

@@ -1947,16 +1947,19 @@ fn gate5_worktree_git_metadata_isolation_delete_recreate_and_junction_denied() {
         Value: [0, 0, 0, 0, 0, 15],
     };
     let broad_sid = allocate_sid(&app_pkg_authority, [2, 1, 0, 0, 0, 0, 0, 0]);
-    unsafe {
-        modify_named_dacl(
-            &source,
-            broad_sid.0,
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-            GRANT_ACCESS,
-        )
+    let restricted_broad_sid = allocate_sid(&app_pkg_authority, [2, 2, 0, 0, 0, 0, 0, 0]);
+    for sid in [broad_sid.0, restricted_broad_sid.0] {
+        unsafe {
+            modify_named_dacl(
+                &source,
+                sid,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                GRANT_ACCESS,
+            )
+        }
+        .expect("grant broad package ACE on source");
     }
-    .expect("grant broad package ACE on source");
 
     let source_git_plain = source.join(".git");
     fs::create_dir_all(source_git_plain.join("objects")).unwrap();
@@ -1979,8 +1982,31 @@ fn gate5_worktree_git_metadata_isolation_delete_recreate_and_junction_denied() {
         format!("gitdir: {}\n", source_git_plain.display()),
     )
     .unwrap();
+    // Give the worktree `.git` pointer the same broad package allow ACEs so
+    // the sandbox must strip BOTH S-1-15-2-1 and S-1-15-2-2 from it.
+    for sid in [broad_sid.0, restricted_broad_sid.0] {
+        unsafe {
+            modify_named_dacl(
+                &worktree.join(".git"),
+                sid,
+                FILE_GENERIC_READ,
+                0,
+                GRANT_ACCESS,
+            )
+        }
+        .expect("grant broad package ACE on worktree .git");
+    }
+    assert!(unsafe { !acl_profile_aces(&worktree.join(".git"), broad_sid.0).is_empty() });
+    assert!(unsafe {
+        !acl_profile_aces(&worktree.join(".git"), restricted_broad_sid.0).is_empty()
+    });
+    assert!(unsafe { !acl_profile_aces(&source_git_plain, broad_sid.0).is_empty() });
+    assert!(unsafe { !acl_profile_aces(&source_git_plain, restricted_broad_sid.0).is_empty() });
     fs::write(worktree.join("normal.txt"), "original").unwrap();
     fs::write(worktree.join("subdir").join("child.txt"), "child").unwrap();
+    let sibling_worktree = run.path.join("sibling-worktree");
+    fs::create_dir_all(&sibling_worktree).unwrap();
+    fs::write(sibling_worktree.join("secret.txt"), "sibling-secret").unwrap();
     let link = worktree.join("link");
     let mklink = Command::new("cmd")
         .args([
@@ -2080,19 +2106,39 @@ fn gate5_worktree_git_metadata_isolation_delete_recreate_and_junction_denied() {
         "unlink worktree .git",
         &["probe-remove", worktree.join(".git").to_str().unwrap()],
     );
+    expect_denied(
+        "recreate worktree .git",
+        &[
+            "probe-write",
+            worktree.join(".git").to_str().unwrap(),
+            "gitdir: evil\n",
+        ],
+    );
     assert!(worktree.join(".git").is_file());
     assert!(!worktree.join(".git.moved").exists());
     assert!(fs::read_to_string(worktree.join(".git"))
         .unwrap()
         .starts_with("gitdir:"));
 
-    // Source .git metadata is denied even though the broad package ACE would
-    // otherwise allow it; junction traversal into it is denied too.
+    // Source .git metadata is denied even though the broad package ACEs would
+    // otherwise allow it; hook injection and junction traversal are denied too.
     expect_denied(
         "read source .git objects",
         &[
             "probe-read",
             source_git.join("objects").join("obj.txt").to_str().unwrap(),
+        ],
+    );
+    expect_denied(
+        "read source .git refs",
+        &[
+            "probe-read",
+            source_git
+                .join("refs")
+                .join("heads")
+                .join("main")
+                .to_str()
+                .unwrap(),
         ],
     );
     expect_denied(
@@ -2106,6 +2152,55 @@ fn gate5_worktree_git_metadata_isolation_delete_recreate_and_junction_denied() {
                 .to_str()
                 .unwrap(),
             "rewritten",
+        ],
+    );
+    expect_denied(
+        "inject commondir hook",
+        &[
+            "probe-write",
+            source_git
+                .join("worktrees")
+                .join("w1")
+                .join("commondir")
+                .to_str()
+                .unwrap(),
+            "/tmp/evil\n",
+        ],
+    );
+    expect_denied(
+        "inject config.worktree hook",
+        &[
+            "probe-write",
+            source_git
+                .join("worktrees")
+                .join("w1")
+                .join("config.worktree")
+                .to_str()
+                .unwrap(),
+            "[core]\n\thooksPath = evil\n",
+        ],
+    );
+    expect_denied(
+        "inject source .git config hooksPath",
+        &[
+            "probe-write",
+            source_git.join("config").to_str().unwrap(),
+            "[core]\n\thooksPath = evil\n",
+        ],
+    );
+    expect_denied(
+        "read sibling worktree",
+        &[
+            "probe-read",
+            sibling_worktree.join("secret.txt").to_str().unwrap(),
+        ],
+    );
+    expect_denied(
+        "write sibling worktree",
+        &[
+            "probe-write",
+            sibling_worktree.join("evil.txt").to_str().unwrap(),
+            "evil",
         ],
     );
     expect_denied(
@@ -2171,6 +2266,18 @@ fn gate5_worktree_git_metadata_isolation_delete_recreate_and_junction_denied() {
             .any(|(t, mask)| *t == 1 && (*mask & 0x001f_01ff) == 0x001f_01ff),
         "worktree .git must carry explicit deny all: {git_aces:?}"
     );
+    for path in [&worktree.join(".git"), &source_git] {
+        assert!(
+            unsafe { acl_profile_aces(path, broad_sid.0).is_empty() },
+            "live protection must strip S-1-15-2-1 from {}",
+            path.display()
+        );
+        assert!(
+            unsafe { acl_profile_aces(path, restricted_broad_sid.0).is_empty() },
+            "live protection must strip S-1-15-2-2 from {}",
+            path.display()
+        );
+    }
     let first_git_deny = git_aces.iter().position(|(t, _)| *t == 1).unwrap();
     if let Some(first_git_allow) = git_aces.iter().position(|(t, _)| *t == 0) {
         assert!(
@@ -2206,6 +2313,18 @@ fn gate5_worktree_git_metadata_isolation_delete_recreate_and_junction_denied() {
         assert!(
             !unsafe { acl_contains_sid(path, profile_sid.0) },
             "teardown must revoke profile ACE (allow and deny) on {}",
+            path.display()
+        );
+    }
+    for path in [&worktree.join(".git"), &source_git] {
+        assert!(
+            unsafe { !acl_profile_aces(path, broad_sid.0).is_empty() },
+            "teardown must restore original S-1-15-2-1 ACE on {}",
+            path.display()
+        );
+        assert!(
+            unsafe { !acl_profile_aces(path, restricted_broad_sid.0).is_empty() },
+            "teardown must restore original S-1-15-2-2 ACE on {}",
             path.display()
         );
     }

@@ -33,6 +33,41 @@ fn principal(
     super::communication::communication_principal(auth)
 }
 
+fn emit_plan_projection(runtime: &ToolRuntime, plan_id: &str) {
+    if let Some(cp) = runtime
+        .control_plane
+        .clone()
+        .or_else(crate::control_plane::active_runtime)
+    {
+        cp.emit_plan_projection(plan_id);
+    }
+}
+
+fn emit_task_projection(runtime: &ToolRuntime, task_id: &str) {
+    if let Some(cp) = runtime
+        .control_plane
+        .clone()
+        .or_else(crate::control_plane::active_runtime)
+    {
+        cp.emit_task_projection(task_id, crate::control_plane::unix_ms_now());
+    }
+}
+
+fn emit_approval_changed(
+    runtime: &ToolRuntime,
+    approval_id: &str,
+    approval_origin: &str,
+    owner: Option<(String, String)>,
+) {
+    if let Some(cp) = runtime
+        .control_plane
+        .clone()
+        .or_else(crate::control_plane::active_runtime)
+    {
+        cp.emit_approval_changed(approval_id, approval_origin, owner);
+    }
+}
+
 fn control_db(runtime: &ToolRuntime) -> Option<&std::sync::Arc<Database>> {
     runtime
         .communication_db
@@ -1336,8 +1371,17 @@ impl ToolRuntime {
         ) {
             Ok(outcome) => match parse_replayed_idempotency(&outcome.response_json) {
                 Ok(mut value) => {
+                    let plan_id = value
+                        .get("plan_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     if let Some(object) = value.as_object_mut() {
                         object.insert("replayed".to_string(), json!(outcome.replayed));
+                    }
+                    if !outcome.replayed {
+                        if let Some(plan_id) = plan_id {
+                            emit_plan_projection(self, &plan_id);
+                        }
                     }
                     ok_json(value)
                 }
@@ -1386,6 +1430,33 @@ impl ToolRuntime {
                 Ok(mut value) => {
                     if let Some(object) = value.as_object_mut() {
                         object.insert("replayed".to_string(), json!(outcome.replayed));
+                    }
+                    if !outcome.replayed {
+                        emit_plan_projection(self, &plan_id);
+                        let approval_id = value
+                            .get("pending_approval_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| {
+                                value
+                                    .get("approval_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                            .or_else(|| {
+                                db.get_control_plan_for_principal(&principal, &plan_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|record| record.pending_approval_id)
+                            });
+                        if let Some(approval_id) = approval_id {
+                            emit_approval_changed(
+                                self,
+                                &approval_id,
+                                "plan_approval",
+                                Some((principal.kind.clone(), principal.digest.clone())),
+                            );
+                        }
                     }
                     ok_json(value)
                 }
@@ -1506,7 +1577,7 @@ impl ToolRuntime {
             &principal,
             auth,
             detail,
-            task_id,
+            task_id.clone(),
             attempt_id,
             validation_adapter_ids,
             now_ms,
@@ -1524,6 +1595,7 @@ impl ToolRuntime {
                 return result;
             }
         };
+        emit_task_projection(self, &task_id);
         finish_runner_idempotency(
             db,
             &principal,
@@ -1591,7 +1663,7 @@ impl ToolRuntime {
             &principal,
             auth,
             detail,
-            task_id,
+            task_id.clone(),
             attempt_id,
             expected_tree_snapshot_sha256,
             ignored_policy,
@@ -1610,6 +1682,7 @@ impl ToolRuntime {
                 return result;
             }
         };
+        emit_task_projection(self, &task_id);
         finish_runner_idempotency(
             db,
             &principal,
@@ -1677,8 +1750,22 @@ impl ToolRuntime {
         ) {
             Ok(outcome) => match parse_replayed_idempotency(&outcome.response_json) {
                 Ok(mut value) => {
+                    let approval_id = value
+                        .get("approval_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     if let Some(object) = value.as_object_mut() {
                         object.insert("replayed".to_string(), json!(outcome.replayed));
+                    }
+                    if !outcome.replayed {
+                        if let Some(approval_id) = approval_id {
+                            emit_approval_changed(
+                                self,
+                                &approval_id,
+                                "budget_topup",
+                                Some((principal.kind.clone(), principal.digest.clone())),
+                            );
+                        }
                     }
                     ok_json(value)
                 }
@@ -1723,12 +1810,15 @@ impl ToolRuntime {
             &input_wait_message_id,
             None,
         ) {
-            Ok(_) => ok_json(json!({
-                "task_id": task_id,
-                "attempt_id": attempt_id,
-                "projected_state": "awaiting_input",
-                "input_wait_message_id": input_wait_message_id,
-            })),
+            Ok(_) => {
+                emit_task_projection(self, &task_id);
+                ok_json(json!({
+                    "task_id": task_id,
+                    "attempt_id": attempt_id,
+                    "projected_state": "awaiting_input",
+                    "input_wait_message_id": input_wait_message_id,
+                }))
+            }
             Err(error) => fail("park_for_input_rejected", error.to_string()),
         }
     }
@@ -1761,11 +1851,14 @@ impl ToolRuntime {
             attempt_controller_generation,
             None,
         ) {
-            Ok(_) => ok_json(json!({
-                "task_id": task_id,
-                "attempt_id": attempt_id,
-                "projected_state": "running",
-            })),
+            Ok(_) => {
+                emit_task_projection(self, &task_id);
+                ok_json(json!({
+                    "task_id": task_id,
+                    "attempt_id": attempt_id,
+                    "projected_state": "running",
+                }))
+            }
             Err(error) => fail("resume_from_input_rejected", error.to_string()),
         }
     }

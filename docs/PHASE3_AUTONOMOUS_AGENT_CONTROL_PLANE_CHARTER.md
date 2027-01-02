@@ -1,11 +1,18 @@
 # Phase 3: Autonomous Agent Control Plane — Engineering Charter & Implementation Plan
 
-- **Charter ID**: `LAR-PHASE3-CHARTER-v4` (finalized after 4 cold-context audits by `opencode-go/deepseek-v4.1-flash#max`: Audit #1 [`6 P0 / 9 P1 / 9 P2`, `ctx_f123120f249c`], Re-Audit #2 [`0 P0 / 8 P1 / 6 P2`, `ctx_fbb07c9833c5`], Re-Audit #3 [`0 P0 / 3 P1 / 8 P2`, `ctx_37de115c006b`], and Re-Audit #4 [`PASS_WITH_P2_NOTES: 0 P0 / 0 P1 / 5 P2`, `ctx_020267309981`] with all 5 P2 precision notes folded in against `0ed88c05`; implements `LAR-07` and `docs/TARGET_ARCHITECTURE_AND_EVOLUTION.md` §6, §10 Phase 3, §11.1)
+- **Charter ID**: `LAR-PHASE3-CHARTER-v4` (finalized after 4 cold-context audits by `opencode-go/deepseek-v4.1-flash#max`: Audit #1 [`6 P0 / 9 P1 / 9 P2`, `ctx_f123120f249c`], Re-Audit #2 [`0 P0 / 8 P1 / 6 P2`, `ctx_fbb07c9833c5`], Re-Audit #3 [`0 P0 / 3 P1 / 8 P2`, `ctx_37de115c006b`], and Re-Audit #4 [`PASS_WITH_P2_NOTES: 0 P0 / 0 P1 / 5 P2`, `ctx_020267309981`] with all 5 P2 precision notes folded in against `0ed88c05`; implements `LAR-07` and `docs/TARGET_ARCHITECTURE_AND_EVOLUTION.md` §6, §10 Phase 3, §11.1; Owner approval 2027-01-01, Waves 0–3A delivered)
 - **Baseline Commit**: `0ed88c0501ef7b0df623aef1d13453e7ce279b59` (`main`, clean working tree, Phase 2 signed off with `workspace warnings=0` and `P2-RES-02` closed)
 - **Governance Standard**: `docs/DEVELOPMENT_GOVERNANCE.md` v2.0, `AGENTS.md`, `docs/agent/multi-model-dev-workflow.md`, `docs/architecture/durable-agent-runtime.md`, `docs/architecture/durable-agent-conversation.md`, `docs/agent/permission-model.md`, `docs/compatibility-policy.md`, `docs/ARCHITECTURE.md`
-- **Status**: `APPROVED BY OWNER (2027-01-01) — EXECUTING WAVE 0 (WS-P3-00)`
+- **Status**: `APPROVED BY OWNER (2027-01-01) — WAVES 0–2 AND WAVE 3A DELIVERED; SEE IMPLEMENTATION STATUS BELOW`
 - **Primary Verified Host**: Windows 10/11 (`x86_64-pc-windows-msvc`, unprivileged local operator user — building directly on Phase 2 Windows AppContainer + Job Limits + DPAPI Vault + `LocalOperatorSession`)
 - **Secondary Platform Posture**: Cross-platform Server/Store/Core/Web control-plane contracts run uniformly on Windows and Unix; OS-sandboxed autonomous execution on Unix remains gated behind honest `os_sandbox_supported: false` fail-closed posture until native Unix OS sandboxing (`P2-DEF-01`) is implemented.
+
+### Implementation Status (Waves 0–3A)
+
+- **Wave 0 (shipped).** ACP `coding_agent_security_context_v1`, outbound `DataEgressGate` and `ExecutionSecurityContext` propagation, and real `HumanApprovalGate` coverage for `start_coding_agent`/`start_agent_task_coding_run`; Windows AppContainer `.git` explicit DENY with parent `FILE_DELETE_CHILD` denial, `<source>/.git` broad-package ACE fail-closed isolation, and `d|`/`p|` journaled teardown; Runner hardened Git plus `RemoveManagedWorktree`/`PruneManagedWorktrees`/`IntegrateManagedWorktree`; raw JSON exact-decimal `/cost/amount` extraction; two-phase `cancel_agent_task`; `0.5.3` migration Step M1 and `audit_cleanup` Preview/Apply compatibility.
+- **Wave 1 (shipped).** Step M2 additive columns/triggers and final fresh-DB DDL; `LocalOperatorSession`-only decide/revoke enforcement, per-origin approval binding hashes, and `tool_gate`-only `consume_approved_execution`; `wc-verify-tree-v1` byte-level snapshots and closed sandboxed validation adapters; typed control-plane contracts and Store tables (`wc_control_plans`, `wc_task_dependencies`, `wc_task_worktree_leases`, `wc_task_budgets`/`wc_task_budget_run_watermarks`, `wc_task_verification_evidence`, `wc_control_transitions`, `wc_control_plane_idempotency`).
+- **Wave 2 (shipped).** Control-plane planner/scheduler/worker/coordinator/budget/recovery/verification runtime; operator `plan_approval` atomic materialization, `budget_topup` application, and `acp_permission` streaming one-shot decisions; eight model-visible control-plane tools with zero approval-decision tools; Store `BEGIN IMMEDIATE` completion/Goal verification gates; total 12-state projection; background Scheduler/Recovery/retention started only after `ServerInstanceGuard::acquire`; kill switch `WEBCODEX_CONTROL_PLANE_SCHEDULER=off|false|0` (explicit APIs remain available).
+- **Wave 3A (shipped, backend-only).** Runtime Console scoped read-only REST `GET /api/runtime-console/control-plane/overview`, `/goals/{goal_id}`, and `/tasks/{task_id}` (principal-scoped, 404 existence-hiding, projected 12-state, pre-emission `DataEgressGate`, no approval-decision mutation on console HTTP); `GET /api/runtime-console/events` SSE with `Authorization` header or HttpOnly cookie only (URL query tokens rejected fail-closed), principal-scoped `Last-Event-ID`/cursor replay with ownership verification, bounded ring buffer plus explicit `event: lagged` notice, heartbeat, bounded concurrent streams, and pre-emission `DataEgressGate`; control-plane event emission with owner-principal filtering; Windows x64 5-gate red-team/chaos acceptance suite shipped without `#[ignore]`. Frontend/Desktop control-plane UI remains separately gated.
 
 ---
 
@@ -112,7 +119,7 @@ Phase 3 **MUST NOT** replace, duplicate, or weaken existing durable stores (`wc_
 
 6. **Fail-Closed Retry, `OutcomeUnknown`, Lease Expiry & Live Bounded Retention**:
    - Extend `blocks_replacement` (`agent_task/models.rs`) to cover `OutcomeUnknown | Bound` coding runs, active/post-fence `AgentEndpoint` executions, and unconfirmed bound `Job`s.
-   - `Database::open` remains strictly storage-only; `Scheduler`, `RecoveryController`, and live bounded retention ticks start **ONLY** after `ServerInstanceGuard::acquire(&db)`. Hard per-Goal/per-Task insertion caps + live bounded sweep (`<= 500` expired terminal rows/tick, never deleting `failure_class`, referenced `wc_task_verification_evidence`, or referenced `human_approvals`).
+   - `Database::open` remains strictly storage-only; `Scheduler`, `RecoveryController`, and live bounded retention ticks start **ONLY** after `ServerInstanceGuard::acquire(&db)`. `WEBCODEX_CONTROL_PLANE_SCHEDULER=off|false|0` disables those background ticks while explicit APIs remain functional and does not bypass authorization, approval, sandbox, or egress gates. Hard per-Goal/per-Task insertion caps + live bounded sweep (`<= 500` expired terminal rows/tick, never deleting `failure_class`, referenced `wc_task_verification_evidence`, or referenced `human_approvals`).
 
 ---
 
@@ -190,7 +197,7 @@ Waves execute **strictly sequentially** (each wave completes tests, zero-warning
 - **Files**:
   - `src/control_plane/{mod.rs, state_projection.rs, planner.rs, scheduler.rs, worker_manager.rs, task_coordinator.rs, worktree_coordinator.rs, budget_manager.rs, recovery_controller.rs, verification_controller.rs}` (new)
   - `crates/webcodex-store/src/{agent_task/operations.rs, agent_task/completion.rs, goal.rs}` (store-level `BEGIN IMMEDIATE` verification gate on `complete_attempt_in_transaction`, `terminalize_agent_task_coding_run`, and `update_goal(Completed)` + plan-approval fence on `start_agent_task_*` + `park_agent_task_for_input`/`resume_agent_task_from_input`)
-  - `src/lib.rs` (post-`ServerInstanceGuard::acquire` Scheduler/Recovery/live-retention startup + `WEBCODEX_CONTROL_PLANE_SCHEDULER=off` kill switch)
+  - `src/lib.rs` (post-`ServerInstanceGuard::acquire` Scheduler/Recovery/live-retention startup + `WEBCODEX_CONTROL_PLANE_SCHEDULER=off|false|0` kill switch)
   - `src/tool_runtime/{dispatch.rs, dispatch/governance.rs, agent_task.rs, goal.rs, coding_agent.rs, permissions/approval_gate.rs, kernel.rs}` (`pub(crate) dispatch_control_plane_operation`)
   - `src/security_plane_http.rs` (atomic `plan_approval` materialization, `budget_topup` cap update, `acp_permission` one-shot decision push + idempotent `RecoveryController` wake)
   - `crates/webcodex-runner/src/webcodex_runner/{coding_agent/run.rs, session.rs}` + `src/runner_session.rs` (authenticated streaming `AcpPermissionRequest` / `AcpPermissionDecision` replacing busy-sleep at `coding_agent/run.rs:446-532`)
@@ -221,7 +228,7 @@ All Windows x64 Gate tests run **without `#[ignore]`** under unprivileged AppCon
 
 ## 6. Independent Audits, Delivery Rules & Stop Conditions
 
-1. **Charter Cold-Context Audit Gate (CLOSED — `0 P0 / 0 P1`)**: Completed 4 cold-context audits by `opencode-go/deepseek-v4.1-flash#max` against `0ed88c05` (Audit #1: `6 P0 / 9 P1 / 9 P2` → Re-Audit #2: `0 P0 / 8 P1 / 6 P2` → Re-Audit #3: `0 P0 / 3 P1 / 8 P2` → Re-Audit #4: **`PASS_WITH_P2_NOTES: 0 P0 / 0 P1 / 5 P2`**), with all 5 P2 precision notes folded into `LAR-PHASE3-CHARTER-v4`; awaiting Owner approval before Wave 0.
+1. **Charter Cold-Context Audit Gate (CLOSED — `0 P0 / 0 P1`)**: Completed 4 cold-context audits by `opencode-go/deepseek-v4.1-flash#max` against `0ed88c05` (Audit #1: `6 P0 / 9 P1 / 9 P2` → Re-Audit #2: `0 P0 / 8 P1 / 6 P2` → Re-Audit #3: `0 P0 / 3 P1 / 8 P2` → Re-Audit #4: **`PASS_WITH_P2_NOTES: 0 P0 / 0 P1 / 5 P2`**), with all 5 P2 precision notes folded into `LAR-PHASE3-CHARTER-v4`. Owner approved 2027-01-01; Waves 0–3A delivered per Implementation Status.
 2. **Per-Wave Quality Gates**: `py scripts/check_production_warnings.py --profile dogfood` (`workspace warnings=0`), `cargo fmt --all -- --check`, `git diff --check`, Desktop `npm run typecheck` + `npm test` (Wave 3), `py scripts/check_markdown_links.py` (`missing=0`), zero new third-party crates.
 3. **Two-Way Parallel Cold-Context Implementation Audits (Post-Waves 0–3)**:
    - **Audit Lane A (`#max`, read-only)**: *Wave 0 ACP Security & Worktree AppContainer `.git` DENY / Parent `FILE_DELETE_CHILD` / Runner Hardened Git, Worktree Leases & Integration, Scheduler/TaskCoordinator Concurrency, Cancellation & Crash/Restart `OutcomeUnknown` Safety* (Gates 1–4).
@@ -229,4 +236,4 @@ All Windows x64 Gate tests run **without `#[ignore]`** under unprivileged AppCon
 4. **Stop Conditions & Rollback**:
    - Any regression to `0.5.3` compatibility, Phase 2 Security Execution Plane invariants, `Database::open` storage-only contract, or existing `Goal`/`AgentTask`/`Wake` semantics;
    - Any attempt to touch live installs (`D:\WebCodex Desktop`, `%APPDATA%\webcodex`) or execute `git push` without explicit Owner confirmation;
-   - Zero-code operational kill switch (`WEBCODEX_CONTROL_PLANE_SCHEDULER=off`) + per-wave revert path.
+   - Zero-code operational kill switch (`WEBCODEX_CONTROL_PLANE_SCHEDULER=off|false|0`; disables background scheduler/recovery/retention ticks while explicit APIs remain) + per-wave revert path.

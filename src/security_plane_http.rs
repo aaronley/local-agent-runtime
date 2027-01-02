@@ -530,9 +530,13 @@ async fn decide(req: &mut Request, depot: &mut Depot, approve: bool) -> ApiResul
             if !crate::runner_session::acp_permission_decision_session_live(&approval_id, &binding)
             {
                 let now_secs = chrono::Utc::now().timestamp();
-                let _ = op
+                let expired = op
                     .db
-                    .expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs);
+                    .expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs)
+                    .unwrap_or(false);
+                if expired {
+                    emit_approval_changed(&approval_id, origin);
+                }
                 enqueue_control_plane_wake();
                 return Err(JsonApiError::new(
                     StatusCode::CONFLICT,
@@ -556,9 +560,13 @@ async fn decide(req: &mut Request, depot: &mut Depot, approve: bool) -> ApiResul
             let delivered = push_acp_permission_decision(&op, &outcome, approve);
             if delivered == 0 {
                 let now_secs = chrono::Utc::now().timestamp();
-                let _ = op
+                let revoked = op
                     .db
-                    .revoke_control_plane_acp_approval_on_delivery_failure(&approval_id, now_secs);
+                    .revoke_control_plane_acp_approval_on_delivery_failure(&approval_id, now_secs)
+                    .unwrap_or(false);
+                if revoked {
+                    emit_approval_changed(&approval_id, origin);
+                }
                 enqueue_control_plane_wake();
                 return Err(JsonApiError::new(
                     StatusCode::CONFLICT,
@@ -568,6 +576,7 @@ async fn decide(req: &mut Request, depot: &mut Depot, approve: bool) -> ApiResul
             outcome
         }
     };
+    emit_approval_changed(&approval_id, origin);
     let mut value = enriched_stored_approval(envelope);
     value["decision"] = json!(if approve { "approved" } else { "denied" });
     Ok(Json(value))
@@ -655,12 +664,47 @@ async fn revoke_approval(req: &mut Request, depot: &mut Depot) -> ApiResult {
             outcome
         }
     };
+    emit_approval_changed(&approval_id, origin);
     Ok(Json(enriched_stored_approval(envelope)))
 }
 
 fn enqueue_control_plane_wake() {
     if let Some(runtime) = crate::control_plane::active_runtime() {
         runtime.wake_scheduler();
+    }
+}
+
+fn emit_approval_changed(approval_id: &str, origin: webcodex_core::control_plane::ApprovalOrigin) {
+    if let Some(runtime) = crate::control_plane::active_runtime() {
+        let owner = runtime.approval_owner_principal(approval_id);
+        runtime.emit_approval_changed(approval_id, origin.as_str(), owner);
+        if origin == webcodex_core::control_plane::ApprovalOrigin::PlanApproval {
+            let plan_id = runtime
+                .db()
+                .get_approval_stored(approval_id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.control_plan_id);
+            if let Some(plan_id) = plan_id {
+                runtime.emit_plan_projection(&plan_id);
+                if let Ok(Some((kind, digest))) =
+                    runtime.db().control_plane_plan_owner_principal(&plan_id)
+                {
+                    let principal = webcodex_store::CommunicationPrincipal { kind, digest };
+                    if let Ok(task_ids) = runtime
+                        .db()
+                        .list_control_plane_task_ids_for_plan(&plan_id, &principal, 200)
+                    {
+                        for task_id in task_ids {
+                            runtime.emit_task_projection(
+                                &task_id,
+                                crate::control_plane::unix_ms_now(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

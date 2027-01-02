@@ -61,6 +61,9 @@ pub(crate) mod validation;
 mod wave2_security_tests;
 
 #[cfg(test)]
+mod wave3_control_plane_tests;
+
+#[cfg(test)]
 pub(crate) use artifacts::is_artifact_request_kind;
 pub(crate) use browser::handle_browser_operation;
 pub(crate) use computer::handle_computer_operation;

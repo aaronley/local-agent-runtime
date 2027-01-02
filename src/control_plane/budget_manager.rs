@@ -90,7 +90,10 @@ pub fn request_budget_topup(
         workflow_session_id: None,
         agent_task_id: (budget.scope_kind == webcodex_core::control_plane::BudgetScopeKind::Task)
             .then(|| budget.scope_id.clone()),
-        agent_task_attempt_id: budget.attempt_id.clone(),
+        agent_task_attempt_id: budget.attempt_id.clone().or_else(|| {
+            (budget.scope_kind == webcodex_core::control_plane::BudgetScopeKind::Attempt)
+                .then(|| budget.scope_id.clone())
+        }),
         control_plan_id: None,
         expires_at: expires_at_unix_secs,
     };
@@ -141,7 +144,10 @@ pub fn request_budget_topup_idempotent(
         workflow_session_id: None,
         agent_task_id: (budget.scope_kind == webcodex_core::control_plane::BudgetScopeKind::Task)
             .then(|| budget.scope_id.clone()),
-        agent_task_attempt_id: budget.attempt_id.clone(),
+        agent_task_attempt_id: budget.attempt_id.clone().or_else(|| {
+            (budget.scope_kind == webcodex_core::control_plane::BudgetScopeKind::Attempt)
+                .then(|| budget.scope_id.clone())
+        }),
         control_plan_id: None,
         expires_at: expires_at_unix_secs,
     };

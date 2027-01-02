@@ -61,6 +61,7 @@ mod pdf_document;
 mod peer_collaboration;
 mod permission_gate;
 mod phase2_security_redteam;
+mod phase3_control_plane_redteam;
 mod process;
 mod project_build_handoff;
 mod project_format_handoff;

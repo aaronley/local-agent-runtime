@@ -35,6 +35,8 @@ use webcodex_core::runner_job_lifecycle::RunnerJobLifecycle;
 use webcodex_tool_contracts::tool_call::BrowserObserveToolCall;
 
 mod communication;
+mod control_plane;
+mod events_sse;
 mod goals;
 mod job_projection;
 mod overview_primary;
@@ -217,6 +219,22 @@ pub(crate) fn routes() -> Router {
         .push(
             Router::with_path(api_path(RouteId::RuntimeConsoleCommunicationInboxConsume))
                 .post(communication_inbox_consume),
+        )
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleControlPlaneOverview))
+                .get(control_plane::overview),
+        )
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleControlPlaneGoal))
+                .get(control_plane::goal),
+        )
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleControlPlaneTask))
+                .get(control_plane::task),
+        )
+        .push(
+            Router::with_path(api_path(RouteId::RuntimeConsoleControlPlaneEvents))
+                .get(events_sse::stream),
         )
 }
 
@@ -957,6 +975,23 @@ async fn prepared(
     depot: &Depot,
 ) -> Result<(Arc<ToolRuntime>, AuthContext), RuntimeConsoleError> {
     crate::auth::require_json_same_origin(req)
+        .map_err(|(status, _code, message)| RuntimeConsoleError::Request { status, message })?;
+    let runtime = depot
+        .obtain::<Arc<ToolRuntime>>()
+        .cloned()
+        .map_err(|_| RuntimeConsoleError::Internal)?;
+    let auth = depot
+        .obtain::<AuthContext>()
+        .cloned()
+        .map_err(|_| RuntimeConsoleError::Internal)?;
+    Ok((runtime, auth))
+}
+
+async fn prepared_read(
+    req: &Request,
+    depot: &Depot,
+) -> Result<(Arc<ToolRuntime>, AuthContext), RuntimeConsoleError> {
+    crate::auth::middleware::require_same_origin(req)
         .map_err(|(status, _code, message)| RuntimeConsoleError::Request { status, message })?;
     let runtime = depot
         .obtain::<Arc<ToolRuntime>>()

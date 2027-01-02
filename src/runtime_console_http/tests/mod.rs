@@ -19,6 +19,7 @@ use salvo::Service;
 use serde_json::json;
 
 mod communication;
+mod control_plane;
 mod goals;
 mod http_responses;
 mod overview;

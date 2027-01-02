@@ -21,6 +21,7 @@ preserving the explicit authority boundaries below.
 | [`architecture-decisions.md`](architecture-decisions.md) | Standing authority / observation / API-evolution decisions |
 | [`DEPLOYMENT.md`](../DEPLOYMENT.md) | Operator-facing authority configuration and smoke checks |
 | [`AUTH_MODEL.md`](../AUTH_MODEL.md) | Authn / tokens / scopes (orthogonal to this decision layer) |
+| [`PHASE3_AUTONOMOUS_AGENT_CONTROL_PLANE_CHARTER.md`](../PHASE3_AUTONOMOUS_AGENT_CONTROL_PLANE_CHARTER.md) | Phase 3 control-plane authority, approval-origin, and worktree/verification boundaries |
 
 ---
 
@@ -243,6 +244,16 @@ connected Runner does not advertise `sandbox_policy_v1`, `egress_policy_v1`, or
 navigation item with a live pending count badge; it obtains the local operator
 token for owned-local runtimes through the native desktop bridge and sends
 `X-WebCodex-Operator-Confirm: 1` on every approvals API request.
+
+### Phase 3 autonomous control-plane authority boundaries
+
+Phase 3 adds no new model-visible approval authority and reuses the Phase 2 security plane:
+
+- **Operator-only decisions across approval origins.** `human_approvals.approval_origin` is closed over `tool_gate | plan_approval | acp_permission | budget_topup`. Both decide and revoke paths enforce `approver_kind == "local_operator_session"` at the Store boundary and recompute the domain-separated origin binding hash from `origin_binding_json`; non-`tool_gate` origins reject missing bindings fail-closed. `consume_approved_execution` remains the single one-shot CAS path and requires `approval_origin == 'tool_gate'`, so control-plane approvals can never be consumed as tool-execution approval. `plan_approval` binds `{plan_id, goal_id, goal_revision, plan_spec_sha256, project_bindings}`; approval atomically rechecks active Goal revision and current project `policy_epoch` values before materializing tasks; deny/expire leaves the plan planned; revoke or `revise_goal_plan` cancels unstarted tasks and marks active tasks for cancellation. `acp_permission` binds the exact run/provider/session/RPC request/tool-call/option/attempt fence, never permits `allow_always`, and expire/late-approval/disconnect fails closed `cancelled`. `budget_topup` binds budget/scope/attempt/delta and expected exhausted status, and applies only on operator approval.
+- **No model-visible decision tool.** Model tools may call `submit_control_plan`, `request_control_plan_approval`, and `request_budget_topup` only to create Draft/Planned plans or pending approval rows; they can never approve, deny, or revoke. Runtime Console control-plane HTTP is read-only and has no approval-decision mutation route; decisions remain on `LocalOperatorSession`-authenticated `/api/admin/approvals*` routes.
+- **ControlPlan is not execution authorization.** Draft/Planned task nodes live only inside `wc_control_plans.plan_spec_json` and are invisible to AgentTask APIs. Materialized `wc_agent_tasks` with `plan_id` still pass the ordinary Project/Runner policy, `ProjectSecurityPolicy`, `DataEgressGate`, secret lease, and applicable `HumanApprovalGate` checks; task-node `role` never participates in authorization. Approval/revocation is rechecked on every attempt, endpoint-continuation, and coding-run start; `policy_epoch` drift fails closed. Model-facing and Console lookups are principal-scoped and existence-hiding.
+- **Autonomous execution isolation and verification.** Autonomous workers dispatch only into managed worktrees under durable write leases. Windows AppContainer denies `.git` access (with fail-closed `<source>/.git` broad-package ACE isolation) and denies parent `FILE_DELETE_CHILD`; Runner Git runs with `env_clear()` and hardened flags. `verify_agent_task` accepts only closed declarative validation adapters within the same OS sandbox/Job, propagates `ExecutionSecurityContext`, applies `DataEgressGate`, and fails closed when `verification_snapshot_v1`, `managed_worktree_lifecycle_v1`, or required sandbox capability is missing. Immutable `wc_task_verification_evidence` requires matching complete `wc-verify-tree-v1` snapshots under a `verifying_quiesced` lease, plus independent-reviewer inequality when required; Store gates block `Completed` and verification-gated Goal completion otherwise. Budget caps and exact-decimal USD / cumulative-token telemetry fail closed when unsupported.
+- **Kill switch is not an authority bypass.** `WEBCODEX_CONTROL_PLANE_SCHEDULER=off`, `false`, or `0` disables background Scheduler, recovery, and retention ticks only; explicit APIs, approvals, sandbox, egress, and capability gates remain enforced.
 
 ---
 

@@ -447,7 +447,7 @@ impl CodingAgentManager {
     }
 
     #[cfg(test)]
-    fn with_store(config: &AcpConfig, root: PathBuf) -> Result<Arc<Self>, String> {
+    pub(crate) fn with_store(config: &AcpConfig, root: PathBuf) -> Result<Arc<Self>, String> {
         let mut providers = BTreeMap::new();
         for provider in &config.agents {
             providers.insert(

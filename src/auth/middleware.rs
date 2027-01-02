@@ -33,6 +33,110 @@ pub(crate) fn bearer_token(req: &Request) -> Option<String> {
         .map(|v| v.to_string())
 }
 
+pub(crate) const RUNTIME_CONSOLE_EVENTS_PATH: &str = "/api/runtime-console/events";
+pub(crate) const RUNTIME_CONSOLE_SSE_COOKIE: &str = "webcodex_runtime_console_session";
+
+fn is_runtime_console_events_path(path: &str) -> bool {
+    path.trim_end_matches('/') == RUNTIME_CONSOLE_EVENTS_PATH
+}
+
+fn percent_decode_query_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(value) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                decoded.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).to_ascii_lowercase()
+}
+
+fn query_key_is_credential(key: &str) -> bool {
+    if key == "cursor" {
+        return false;
+    }
+    matches!(
+        key,
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "auth"
+            | "authorization"
+            | "session"
+            | "secret"
+            | "bearer"
+            | "operator_token"
+            | "local_operator_token"
+            | "password"
+            | "credential"
+            | "credentials"
+            | "sig"
+            | "signature"
+    ) || key.contains("token")
+        || key.contains("secret")
+        || key.contains("api_key")
+        || key.ends_with("_key")
+}
+
+fn runtime_console_query_credential_present(req: &Request) -> bool {
+    if !is_runtime_console_events_path(req.uri().path()) {
+        return false;
+    }
+    let Some(query) = req.uri().query() else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let raw_key = pair.split('=').next().unwrap_or(pair).trim();
+        if raw_key.is_empty() {
+            return false;
+        }
+        let key = percent_decode_query_key(raw_key);
+        query_key_is_credential(&key)
+    })
+}
+
+fn runtime_console_sse_cookie_token(req: &Request) -> Option<String> {
+    if !is_runtime_console_events_path(req.uri().path()) {
+        return None;
+    }
+    for header in req.headers().get_all("cookie") {
+        let Ok(raw) = header.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((name, value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name.trim() != RUNTIME_CONSOLE_SSE_COOKIE {
+                continue;
+            }
+            let value = value.trim();
+            if value.is_empty()
+                || value.len() > 8192
+                || value
+                    .bytes()
+                    .any(|byte| byte < 0x21 || byte == 0x7f || byte == b';' || byte == b',')
+            {
+                continue;
+            }
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 const PROJECT_SHARE_MCP_QUERY_TOKEN_ENV: &str = "WEBCODEX_PROJECT_SHARE_MCP_QUERY_TOKEN_ENABLED";
 
 fn allow_project_share_mcp_query_token(path: &str, project_mode: bool, enabled: bool) -> bool {
@@ -300,6 +404,15 @@ impl Handler for AuthMiddleware {
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
+        if runtime_console_query_credential_present(req) {
+            reject(
+                res,
+                ctrl,
+                StatusCode::BAD_REQUEST,
+                "runtime console event streams reject URL query credentials",
+            );
+            return;
+        }
         let Some(config) = get_config(depot) else {
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
             res.render(Json(serde_json::json!({"error": "No config"})));
@@ -371,7 +484,9 @@ impl Handler for AuthMiddleware {
             ctrl.call_next(req, depot, res).await;
             return;
         }
-        let token = project_share_query_token.or_else(|| bearer_token(req));
+        let token = project_share_query_token
+            .or_else(|| bearer_token(req))
+            .or_else(|| runtime_console_sse_cookie_token(req));
 
         // Explicit --open grants a non-admin open-group context.
         let token = match token {

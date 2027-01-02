@@ -407,6 +407,10 @@ fn persist_inbound_acp_permission_request(
             runtime.emit_task_projection(&task_id, now_ms);
         }
     }
+    if let Some(runtime) = crate::control_plane::active_runtime() {
+        let owner = runtime.approval_owner_principal(&approval_id);
+        runtime.emit_approval_changed(&approval_id, "acp_permission", owner);
+    }
     tracing::debug!(client_id, approval_id = %approval_id, "persisted ACP permission request");
 }
 
@@ -520,6 +524,11 @@ fn expire_missing_acp_owner(db: Option<&Arc<crate::Database>>, approval_id: &str
     if expired {
         if let Some(runtime) = crate::control_plane::active_runtime() {
             runtime.wake_scheduler();
+            runtime.emit_approval_changed(
+                approval_id,
+                "acp_permission",
+                runtime.approval_owner_principal(approval_id),
+            );
         }
     }
 }
@@ -557,6 +566,13 @@ fn expire_acp_permissions_for_disconnected_connection(
                 .unwrap_or(false)
             {
                 expired_any = true;
+                if let Some(runtime) = crate::control_plane::active_runtime() {
+                    runtime.emit_approval_changed(
+                        &approval_id,
+                        "acp_permission",
+                        runtime.approval_owner_principal(&approval_id),
+                    );
+                }
             }
         }
     }
@@ -582,7 +598,18 @@ pub(crate) fn sweep_acp_permission_owners_for_shutdown(db: Option<&Arc<crate::Da
     let now_secs = chrono::Utc::now().timestamp();
     if let Some(db) = db {
         for approval_id in removed {
-            let _ = db.expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs);
+            if db
+                .expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs)
+                .unwrap_or(false)
+            {
+                if let Some(runtime) = crate::control_plane::active_runtime() {
+                    runtime.emit_approval_changed(
+                        &approval_id,
+                        "acp_permission",
+                        runtime.approval_owner_principal(&approval_id),
+                    );
+                }
+            }
         }
     }
 }
@@ -1528,10 +1555,21 @@ async fn dispatch_inbound(
                 if let Some(owner) = owner {
                     if let Some(db) = db {
                         let now_secs = chrono::Utc::now().timestamp();
-                        let _ = db.expire_control_plane_acp_approval_for_session_loss(
-                            &owner.approval_id,
-                            now_secs,
-                        );
+                        if db
+                            .expire_control_plane_acp_approval_for_session_loss(
+                                &owner.approval_id,
+                                now_secs,
+                            )
+                            .unwrap_or(false)
+                        {
+                            if let Some(runtime) = crate::control_plane::active_runtime() {
+                                runtime.emit_approval_changed(
+                                    &owner.approval_id,
+                                    "acp_permission",
+                                    runtime.approval_owner_principal(&owner.approval_id),
+                                );
+                            }
+                        }
                     }
                 }
             }
