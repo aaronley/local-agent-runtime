@@ -78,7 +78,10 @@ export type WorkspaceRequest =
   | { kind: "session"; project: string; session_id: string }
   | { kind: "window"; client_window_key: string }
   | { kind: "instruction"; project: string; source_scope: string; path: string; fingerprint: string }
-  | { kind: "plugin_reload"; project: string; plugin: string };
+  | { kind: "plugin_reload"; project: string; plugin: string }
+  | { kind: "control_plane_overview"; limit?: number; cursor?: string }
+  | { kind: "control_plane_goal"; goal_id: string }
+  | { kind: "control_plane_task"; task_id: string };
 
 export interface WindowCall {
   server_trace_id?: string;

@@ -1,5 +1,5 @@
 import type { Navigation } from "./Sidebar";
-import { Activity, Blocks, Cable, FolderKanban, House, Monitor, Settings2, ShieldCheck } from "lucide-react";
+import { Activity, Blocks, Cable, FolderKanban, House, Monitor, Settings2, ShieldCheck, Workflow } from "lucide-react";
 
 const icons = {
   home: House,
@@ -10,6 +10,7 @@ const icons = {
   approvals: ShieldCheck,
   settings: Settings2,
   console: Monitor,
+  control_plane: Workflow,
 } satisfies Record<Navigation, typeof House>;
 
 export function NavigationIcon({ name }: { name: Navigation }) {

@@ -20,6 +20,7 @@ import { ConnectionPanel } from "./features/connection/ConnectionPanel";
 import { ActivityPanel } from "./features/activity/ActivityPanel";
 import { SettingsPanel } from "./features/settings/SettingsPanel";
 import { RuntimeConsolePanel } from "./features/console/RuntimeConsolePanel";
+import { ControlPlanePanel } from "./features/control-plane/ControlPlanePanel";
 import { ApprovalsPanel } from "./features/approvals/ApprovalsPanel";
 import { listPendingApprovals } from "./features/approvals/approvals-api";
 import { useLocale } from "./i18n/locale";
@@ -223,6 +224,7 @@ function DesktopApp() {
         {navigation === "activity" && <ActivityPanel target={activityTarget} activity={activity} />}
         {navigation === "extensions" && <ExtensionsPanel state={state} onState={commitState} initialTab={extensionTab} />}
         {navigation === "console" && <RuntimeConsolePanel state={state} onSettings={() => openSettings("runtime")} />}
+        {navigation === "control_plane" && <ControlPlanePanel baseUrl={approvalAccess?.base_url} operatorToken={approvalAccess?.operator_token} onPendingCount={setPendingApprovalCount} />}
         {navigation === "approvals" && (approvalAccess
           ? <ApprovalsPanel baseUrl={approvalAccess.base_url} operatorToken={approvalAccess.operator_token} onPendingCount={setPendingApprovalCount} />
           : <p className="approvals-unavailable">{t("approvals.localOnly")}</p>)}

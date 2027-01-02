@@ -2,7 +2,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { desktopApi } from "../../lib/desktop-api";
 import type { ApprovalDecision, HumanApproval } from "../../models/approvals";
 
-export type { ApprovalDecision, ApprovalRiskClass, HumanApproval } from "../../models/approvals";
+export type { ApprovalDecision, ApprovalOrigin, ApprovalRiskClass, HumanApproval } from "../../models/approvals";
 
 export interface ApprovalsApiOptions {
   baseUrl: string;

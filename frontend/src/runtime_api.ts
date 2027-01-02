@@ -75,4 +75,30 @@ export class RuntimeApiClient {
       return { ok: false, status: 0, data: null };
     }
   }
+
+  async get<T = any>(
+    path: string,
+    signal?: AbortSignal
+  ): Promise<RuntimeApiResponse<T>> {
+    try {
+      const headers: Record<string, string> = { Accept: "application/json" };
+      if (this.token) headers.Authorization = "Bearer " + this.token;
+      const response = await fetch(this.apiBase + path, {
+        method: "GET",
+        headers,
+        credentials: "same-origin",
+        signal,
+      });
+      let data: any = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      return { ok: response.ok, status: response.status, data };
+    } catch (error) {
+      if (isAbortError(error)) return null;
+      return { ok: false, status: 0, data: null };
+    }
+  }
 }

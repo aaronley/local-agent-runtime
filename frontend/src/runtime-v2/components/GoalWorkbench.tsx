@@ -30,8 +30,8 @@ import { useGoalWorkspace } from "../state/useGoalWorkspace.js";
 import { IconButton } from "./ui/IconButton.js";
 import type { SessionLocation } from "../state/useSessionWorkspace.js";
 
-export type WorkSurface = "goals" | "windows" | "session";
-type WorkSurfaceTab = "goals" | "windows";
+export type WorkSurface = "goals" | "windows" | "session" | "control_plane";
+type WorkSurfaceTab = "goals" | "windows" | "control_plane";
 
 type Props = {
   client: RuntimeV2Client;
@@ -86,11 +86,12 @@ function WorkSurfaceSwitch({
     styles={{ indicator: { display: "none" } }}
     className="work-surface-control"
     aria-label={t("Work level")}
-    value={surface === "goals" ? "goals" : "windows"}
+    value={surface === "goals" ? "goals" : surface === "control_plane" ? "control_plane" : "windows"}
     onChange={(value) => onSurfaceChange(value)}
     data={[
       { value: "goals", label: <span className="work-surface-label"><Flag size={13} />{t("Goals")}</span> },
       { value: "windows", label: <span className="work-surface-label"><Activity size={13} />{t("Activity")}</span> },
+      { value: "control_plane", label: <span className="work-surface-label"><GitMerge size={13} />{t("Control Plane")}</span> },
     ]}
     size="xs"
     radius="md"

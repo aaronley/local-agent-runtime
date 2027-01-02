@@ -99,3 +99,15 @@ input:not([type="radio"]):not([type="checkbox"]):not(.mantine-Input-input), sele
 .desktop-error-guard { font-size: 13px; opacity: 0.88; }
 .desktop-error-actions { margin-top: 4px; }
 .desktop-error-details { margin-top: 4px; }
+.approvals-origin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.approvals-origin { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-pill); background: var(--ui-surface-secondary); color: var(--ui-text-secondary); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.approvals-origin[data-origin="plan_approval"], .approvals-origin-plan_approval { border-color: color-mix(in srgb, var(--ui-accent) 32%, var(--ui-border)); background: var(--ui-accent-soft); color: var(--ui-accent-hover); }
+.approvals-origin[data-origin="acp_permission"], .approvals-origin-acp_permission { border-color: color-mix(in srgb, var(--ui-warning) 34%, var(--ui-border)); background: var(--ui-warning-soft); color: var(--ui-warning); }
+.approvals-origin[data-origin="budget_topup"], .approvals-origin-budget_topup { border-color: color-mix(in srgb, var(--ui-success) 32%, var(--ui-border)); background: var(--ui-success-soft); color: var(--ui-success); }
+.approvals-identifiers, .approvals-bindings { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 2px 0 0; }
+.approvals-identifiers > div, .approvals-bindings > div { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 12px; }
+.approvals-identifiers dt, .approvals-bindings dt { color: var(--ui-text-tertiary); }
+.approvals-identifiers dd, .approvals-bindings dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.approvals-identifiers code, .approvals-bindings code { color: var(--ui-text-secondary); font-size: 12px; }
+.approvals-revoke-button { color: var(--ui-error); }
+.approvals-revoke-button:hover { color: color-mix(in srgb, var(--ui-error) 82%, var(--ui-text-primary)); }

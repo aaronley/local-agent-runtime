@@ -49,6 +49,18 @@ pub enum WorkspaceRequest {
         project: String,
         plugin: String,
     },
+    ControlPlaneOverview {
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        cursor: Option<String>,
+    },
+    ControlPlaneGoal {
+        goal_id: String,
+    },
+    ControlPlaneTask {
+        task_id: String,
+    },
 }
 
 fn route_stage(route: &str) -> &'static str {
@@ -67,6 +79,13 @@ fn route_stage(route: &str) -> &'static str {
         "/api/runtime-console/project-git" => "workspace_project_git",
         "/api/runtime-console/instruction" => "workspace_instruction",
         "/api/runtime-console/plugin-reload" => "workspace_plugin_reload",
+        "/api/runtime-console/control-plane/overview" => "workspace_control_plane_overview",
+        path if path.starts_with("/api/runtime-console/control-plane/goals/") => {
+            "workspace_control_plane_goal"
+        }
+        path if path.starts_with("/api/runtime-console/control-plane/tasks/") => {
+            "workspace_control_plane_task"
+        }
         APPROVALS_ROUTE => "approvals_list",
         path if path.starts_with("/api/admin/approvals/") => "approvals_decide",
         _ => "workspace_request",
@@ -178,6 +197,70 @@ fn request_body(
         }
         _ => return Err(unavailable()),
     })
+}
+
+const MAX_CONTROL_PLANE_ID_BYTES: usize = 256;
+const MAX_CONTROL_PLANE_CURSOR_BYTES: usize = 20;
+const MAX_CONTROL_PLANE_LIMIT: u32 = 50;
+const MAX_CONTROL_PLANE_CURSOR: usize = 1_000_000;
+
+fn valid_control_plane_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CONTROL_PLANE_ID_BYTES
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn valid_control_plane_cursor(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CONTROL_PLANE_CURSOR_BYTES
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value
+            .parse::<usize>()
+            .map_or(false, |cursor| cursor <= MAX_CONTROL_PLANE_CURSOR)
+}
+
+fn control_plane_overview_route(
+    limit: Option<u32>,
+    cursor: Option<String>,
+) -> DesktopResult<String> {
+    let stage = "workspace_control_plane_overview";
+    let mut params = Vec::new();
+    if let Some(limit) = limit {
+        if limit == 0 {
+            return Err(unavailable().with_stage(stage));
+        }
+        params.push(format!("limit={}", limit.min(MAX_CONTROL_PLANE_LIMIT)));
+    }
+    if let Some(cursor) = cursor {
+        if !valid_control_plane_cursor(&cursor) {
+            return Err(unavailable().with_stage(stage));
+        }
+        params.push(format!("cursor={cursor}"));
+    }
+    let base = "/api/runtime-console/control-plane/overview";
+    Ok(if params.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", params.join("&"))
+    })
+}
+
+fn control_plane_goal_route(goal_id: &str) -> DesktopResult<String> {
+    if !valid_control_plane_id(goal_id) {
+        return Err(unavailable().with_stage("workspace_control_plane_goal"));
+    }
+    Ok(format!("/api/runtime-console/control-plane/goals/{goal_id}"))
+}
+
+fn control_plane_task_route(task_id: &str) -> DesktopResult<String> {
+    if !valid_control_plane_id(task_id) {
+        return Err(unavailable().with_stage("workspace_control_plane_task"));
+    }
+    Ok(format!("/api/runtime-console/control-plane/tasks/{task_id}"))
 }
 
 pub(crate) async fn observe_runner(
@@ -422,14 +505,30 @@ async fn local_operator_request(
 }
 
 pub async fn query(runtime: &StoredRuntime, request: WorkspaceRequest) -> DesktopResult<Value> {
-    let (route, body) = request_body(request, runtime.runner_client_id.as_deref())?;
-    post(
-        runtime,
-        &format!("/api/runtime-console/{route}"),
-        body,
-        Duration::from_secs(12),
-    )
-    .await
+    match request {
+        WorkspaceRequest::ControlPlaneOverview { limit, cursor } => {
+            let route = control_plane_overview_route(limit, cursor)?;
+            get(runtime, &route, Duration::from_secs(12)).await
+        }
+        WorkspaceRequest::ControlPlaneGoal { goal_id } => {
+            let route = control_plane_goal_route(&goal_id)?;
+            get(runtime, &route, Duration::from_secs(12)).await
+        }
+        WorkspaceRequest::ControlPlaneTask { task_id } => {
+            let route = control_plane_task_route(&task_id)?;
+            get(runtime, &route, Duration::from_secs(12)).await
+        }
+        request => {
+            let (route, body) = request_body(request, runtime.runner_client_id.as_deref())?;
+            post(
+                runtime,
+                &format!("/api/runtime-console/{route}"),
+                body,
+                Duration::from_secs(12),
+            )
+            .await
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -496,6 +595,58 @@ pub(crate) async fn post(
 ) -> DesktopResult<Value> {
     let token = read_user_token(runtime, route_stage(route)).await?;
     post_authorized(runtime, route, body, timeout, token).await
+}
+
+async fn get(runtime: &StoredRuntime, route: &str, timeout: Duration) -> DesktopResult<Value> {
+    let token = read_user_token(runtime, route_stage(route)).await?;
+    get_authorized(runtime, route, timeout, token).await
+}
+
+async fn get_authorized<T: DeserializeOwned>(
+    runtime: &StoredRuntime,
+    route: &str,
+    timeout: Duration,
+    token: String,
+) -> DesktopResult<T> {
+    let stage = route_stage(route);
+    let mut url =
+        url::Url::parse(&runtime.server_url).map_err(|_| unavailable().with_stage(stage))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(unavailable().with_stage(stage));
+    }
+    let (path, query) = route
+        .split_once('?')
+        .map_or((route, None), |(path, query)| (path, Some(query)));
+    url.set_path(path);
+    url.set_query(query);
+    url.set_fragment(None);
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    ) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|_| unavailable().with_stage(stage))?;
+    let mut response = client
+        .get(url)
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .map_err(|_| unreachable().with_stage(stage))?;
+    drop(token);
+    if !response.status().is_success() {
+        return Err(response_error(response.status()).with_stage(stage));
+    }
+    read_bounded_json(&mut response, stage).await
 }
 
 async fn read_user_token(runtime: &StoredRuntime, stage: &'static str) -> DesktopResult<String> {
@@ -727,6 +878,85 @@ mod tests {
                 .unwrap()
                 .1,
             json!({})
+        );
+    }
+
+    #[test]
+    fn control_plane_request_variants_validate_paths_and_build_get_routes() {
+        let empty_overview: WorkspaceRequest =
+            serde_json::from_value(json!({"kind":"control_plane_overview"})).unwrap();
+        assert!(matches!(
+            empty_overview,
+            WorkspaceRequest::ControlPlaneOverview {
+                limit: None,
+                cursor: None
+            }
+        ));
+        let request: WorkspaceRequest = serde_json::from_value(
+            json!({"kind":"control_plane_overview","limit":20,"cursor":"40"}),
+        )
+        .unwrap();
+        match request {
+            WorkspaceRequest::ControlPlaneOverview { limit, cursor } => {
+                assert_eq!(limit, Some(20));
+                assert_eq!(cursor.as_deref(), Some("40"));
+            }
+            _ => panic!("expected control plane overview"),
+        }
+        let goal: WorkspaceRequest =
+            serde_json::from_value(json!({"kind":"control_plane_goal","goal_id":"wc_goal_abc123"}))
+                .unwrap();
+        assert!(matches!(goal, WorkspaceRequest::ControlPlaneGoal { .. }));
+        let task: WorkspaceRequest =
+            serde_json::from_value(json!({"kind":"control_plane_task","task_id":"wc_task_abc123"}))
+                .unwrap();
+        assert!(matches!(task, WorkspaceRequest::ControlPlaneTask { .. }));
+        assert!(serde_json::from_value::<WorkspaceRequest>(
+            json!({"kind":"control_plane_goal","goal_id":"wc_goal_abc","url":"https://evil.example"})
+        )
+        .is_err());
+
+        assert_eq!(
+            control_plane_overview_route(None, None).unwrap(),
+            "/api/runtime-console/control-plane/overview"
+        );
+        assert_eq!(
+            control_plane_overview_route(Some(20), Some("40".into())).unwrap(),
+            "/api/runtime-console/control-plane/overview?limit=20&cursor=40"
+        );
+        assert_eq!(
+            control_plane_overview_route(Some(99), None).unwrap(),
+            "/api/runtime-console/control-plane/overview?limit=50"
+        );
+        assert!(control_plane_overview_route(Some(0), None).is_err());
+        assert!(control_plane_overview_route(None, Some("../../etc".into())).is_err());
+        assert!(control_plane_overview_route(None, Some("1000001".into())).is_err());
+
+        assert_eq!(
+            control_plane_goal_route("wc_goal_abc123").unwrap(),
+            "/api/runtime-console/control-plane/goals/wc_goal_abc123"
+        );
+        assert_eq!(
+            control_plane_task_route("wc_task_abc123").unwrap(),
+            "/api/runtime-console/control-plane/tasks/wc_task_abc123"
+        );
+        for rejected in ["", "../escape", "goal/other", "goal?x=1", "goal#frag", ".", ".."] {
+            assert!(control_plane_goal_route(rejected).is_err());
+            assert!(control_plane_task_route(rejected).is_err());
+        }
+        assert!(control_plane_goal_route(&"a".repeat(257)).is_err());
+
+        assert_eq!(
+            route_stage("/api/runtime-console/control-plane/overview?limit=20"),
+            "workspace_control_plane_overview"
+        );
+        assert_eq!(
+            route_stage("/api/runtime-console/control-plane/goals/wc_goal_abc123"),
+            "workspace_control_plane_goal"
+        );
+        assert_eq!(
+            route_stage("/api/runtime-console/control-plane/tasks/wc_task_abc123"),
+            "workspace_control_plane_task"
         );
     }
 }

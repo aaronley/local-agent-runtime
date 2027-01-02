@@ -11,10 +11,10 @@ import { AppearanceControls } from "../../../../frontend/src/ui/AppearanceContro
 import { BrandMark } from "../../../../frontend/src/ui/BrandMark";
 import { ActionIcon, Menu, Tooltip } from "@mantine/core";
 import { Languages } from "lucide-react";
-export type Navigation = "home" | "projects" | "connection" | "extensions" | "activity" | "approvals" | "settings" | "console";
-export const NAVIGATION: Navigation[] = ["home", "projects", "activity", "connection", "extensions", "settings", "console", "approvals"];
+export type Navigation = "home" | "projects" | "connection" | "extensions" | "activity" | "approvals" | "settings" | "console" | "control_plane";
+export const NAVIGATION: Navigation[] = ["home", "projects", "activity", "connection", "extensions", "settings", "console", "approvals", "control_plane"];
 const NAVIGATION_GROUPS: Array<{ label: "nav.work" | "nav.configure"; items: Navigation[] }> = [
-  { label: "nav.work", items: ["home", "projects", "activity"] },
+  { label: "nav.work", items: ["home", "projects", "activity", "control_plane"] },
   { label: "nav.configure", items: ["connection", "extensions", "settings", "console", "approvals"] },
 ];
 export function Sidebar({ state, navigation, setNavigation, pendingApprovalCount = 0 }: { state: DesktopState; navigation: Navigation; setNavigation: (page: Navigation) => void; pendingApprovalCount?: number }) {
@@ -38,7 +38,7 @@ export function Sidebar({ state, navigation, setNavigation, pendingApprovalCount
               <span className="nav-group-label">{t(group.label)}</span>
               {group.items.map((item) => {
                 const index = NAVIGATION.indexOf(item);
-                const label = item === "connection" ? c("connections") : item === "console" ? p("runtimeConsole") : t(`nav.${item}`);
+                const label = item === "connection" ? c("connections") : item === "console" ? p("runtimeConsole") : item === "control_plane" ? t("nav.controlPlane") : t(`nav.${item}`);
                 return <button
                   key={item}
                   className={navigation === item ? "active" : ""}

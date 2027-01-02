@@ -4,6 +4,7 @@ import type { RuntimeLanguage } from "../../runtime_i18n.js";
 import { translate } from "../../runtime_i18n.js";
 import type { RuntimeV2Client } from "../api/client.js";
 import { SessionExecution } from "../components/SessionExecution.js";
+import { ControlPlaneWorkbench } from "../components/ControlPlaneWorkbench.js";
 import { GoalWorkbench, WorkSurfaceSwitch, type WorkSurface } from "../components/GoalWorkbench.js";
 import { SessionInspector } from "../components/SessionInspector.js";
 import { WorkList } from "../components/WorkList.js";
@@ -78,6 +79,16 @@ export function WorkView({
         onOpenSession={onOpenSession}
         onOpenAgent={onOpenAgent}
         onOpenWindow={onOpenWindow}
+        onUnauthorized={onUnauthorized}
+      />
+    );
+  }
+
+  if (surface === "control_plane") {
+    return withNavigation(
+      <ControlPlaneWorkbench
+        client={client}
+        language={language}
         onUnauthorized={onUnauthorized}
       />
     );

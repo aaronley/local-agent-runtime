@@ -94,6 +94,8 @@ export const desktopApi = {
       decision,
       reason: reason ?? null,
     }),
+  workspaceQuery: (request: import("../models/workspace").WorkspaceRequest) =>
+    invoke<unknown>("workspace_query", { request }),
   getState: () => invoke<DesktopState>("get_desktop_state"),
   openPowerShellInstallGuide: () => invoke<void>("open_powershell_install_guide"),
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),

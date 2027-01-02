@@ -65,6 +65,15 @@ it("shows all seven languages as selected radios and persists the chosen locale"
   expect(await screen.findByRole("menuitemradio", { name: "日本語" })).toHaveAttribute("aria-checked", "true");
 });
 
+it("exposes the Control Plane destination in the work group with stable shortcut numbering", () => {
+  const { setNavigation } = show();
+  const controlPlane = screen.getByRole("button", { name: /^Control Plane/ });
+  expect(controlPlane).toHaveAttribute("aria-keyshortcuts", "Control+9 Meta+9");
+  expect(controlPlane.closest("section")).toHaveAttribute("aria-label", messages["en-US"]["nav.work"]);
+  fireEvent.click(controlPlane);
+  expect(setNavigation).toHaveBeenCalledWith("control_plane");
+});
+
 it("preserves navigation callbacks, active state and shortcut numbering", () => {
   const { setNavigation } = show();
   const home = screen.getByRole("button", { name: /^Home/ });

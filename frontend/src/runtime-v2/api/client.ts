@@ -37,6 +37,19 @@ export class RuntimeV2Client {
     this.client.clearToken();
   }
 
+  getToken(): string {
+    return this.client.getToken();
+  }
+
+  async get<T>(
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<ApiResponse<T>> {
+    const revision = this.credentialRevision;
+    const response = await this.client.get<T>(path, signal);
+    return revision === this.credentialRevision ? response : null;
+  }
+
   async post<T>(
     path: string,
     payload: unknown,
