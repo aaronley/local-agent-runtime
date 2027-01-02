@@ -37,6 +37,19 @@ pub struct ControlPlaneIdempotencyOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlPlaneIdempotencyClaim {
+    Claimed,
+    Replayed {
+        resource_id: String,
+        response_json: String,
+    },
+    InProgress,
+}
+
+const IN_PROGRESS_RESPONSE_JSON: &str = r#"{"__idempotency_in_progress":true}"#;
+const IN_PROGRESS_RESOURCE_ID: &str = "__in_progress__";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlPlaneIdempotentResponse {
     pub resource_id: String,
     pub response_json: String,
@@ -201,6 +214,193 @@ impl Database {
             state_changed: true,
             resource_id: response.resource_id,
             response_json: response.response_json,
+        })
+    }
+
+    /// Atomically claim an external-Runner keyed operation (e.g. verify or
+    /// integrate) before calling the Runner. Exact replay returns stored
+    /// response; concurrent duplicate returns InProgress; payload mismatch
+    /// fails closed with `idempotency_key_conflict`.
+    pub fn claim_control_plane_idempotent_operation(
+        &self,
+        principal_digest: &str,
+        operation: &str,
+        idempotency_key: &str,
+        request: &Value,
+        now: i64,
+    ) -> anyhow::Result<ControlPlaneIdempotencyClaim> {
+        validate_scope(principal_digest, operation)?;
+        let key_hash = control_plane_idempotency_key_hash(idempotency_key)?;
+        let request_hash = control_plane_request_hash(request)?;
+        let mut conn = self.lock_connection(StoreDomain::Core);
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(outcome) = lookup_control_plane_idempotency_in_tx(
+            &transaction,
+            principal_digest,
+            operation,
+            &key_hash,
+            &request_hash,
+        )? {
+            transaction.commit()?;
+            if outcome.resource_id == IN_PROGRESS_RESOURCE_ID {
+                return Ok(ControlPlaneIdempotencyClaim::InProgress);
+            }
+            return Ok(ControlPlaneIdempotencyClaim::Replayed {
+                resource_id: outcome.resource_id,
+                response_json: outcome.response_json,
+            });
+        }
+        record_control_plane_idempotency_in_tx(
+            &transaction,
+            principal_digest,
+            operation,
+            &key_hash,
+            &request_hash,
+            IN_PROGRESS_RESOURCE_ID,
+            IN_PROGRESS_RESPONSE_JSON,
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(ControlPlaneIdempotencyClaim::Claimed)
+    }
+
+    /// Finalize a previously claimed external-Runner operation response.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_control_plane_idempotent_claim(
+        &self,
+        principal_digest: &str,
+        operation: &str,
+        idempotency_key: &str,
+        request: &Value,
+        resource_id: &str,
+        response_json: &str,
+        now: i64,
+    ) -> anyhow::Result<ControlPlaneIdempotencyOutcome> {
+        if resource_id.trim().is_empty() || resource_id == IN_PROGRESS_RESOURCE_ID {
+            anyhow::bail!("invalid_idempotency_resource_id");
+        }
+        if response_json.is_empty()
+            || response_json.chars().count() > MAX_CONTROL_PLANE_IDEMPOTENCY_RESPONSE_CHARS
+        {
+            anyhow::bail!("invalid_idempotency_response_json");
+        }
+        validate_scope(principal_digest, operation)?;
+        let key_hash = control_plane_idempotency_key_hash(idempotency_key)?;
+        let request_hash = control_plane_request_hash(request)?;
+        let mut conn = self.lock_connection(StoreDomain::Core);
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(outcome) = lookup_control_plane_idempotency_in_tx(
+            &transaction,
+            principal_digest,
+            operation,
+            &key_hash,
+            &request_hash,
+        )? {
+            if outcome.resource_id != IN_PROGRESS_RESOURCE_ID {
+                transaction.commit()?;
+                return Ok(outcome);
+            }
+        } else {
+            anyhow::bail!("idempotency_claim_missing");
+        }
+        let changed = transaction.execute(
+            "UPDATE wc_control_plane_idempotency
+             SET resource_id = ?4, response_json = ?5, created_at_unix_ms = MAX(created_at_unix_ms, ?6)
+             WHERE principal_digest = ?1 AND operation = ?2 AND key_hash = ?3
+               AND request_hash = ?7",
+            params![
+                principal_digest,
+                operation,
+                key_hash,
+                resource_id,
+                response_json,
+                now,
+                request_hash,
+            ],
+        )?;
+        if changed != 1 {
+            anyhow::bail!("idempotency_claim_update_conflict");
+        }
+        transaction.commit()?;
+        Ok(ControlPlaneIdempotencyOutcome {
+            replayed: false,
+            state_changed: true,
+            resource_id: resource_id.to_string(),
+            response_json: response_json.to_string(),
+        })
+    }
+
+    /// Abort an in-progress claim on failure so a later retry can run again.
+    pub fn abort_control_plane_idempotent_claim(
+        &self,
+        principal_digest: &str,
+        operation: &str,
+        idempotency_key: &str,
+        request: &Value,
+    ) -> anyhow::Result<bool> {
+        validate_scope(principal_digest, operation)?;
+        let key_hash = control_plane_idempotency_key_hash(idempotency_key)?;
+        let request_hash = control_plane_request_hash(request)?;
+        let conn = self.lock_connection(StoreDomain::Core);
+        let changed = conn.execute(
+            "DELETE FROM wc_control_plane_idempotency
+             WHERE principal_digest = ?1 AND operation = ?2 AND key_hash = ?3
+               AND request_hash = ?4 AND resource_id = ?5",
+            params![
+                principal_digest,
+                operation,
+                key_hash,
+                request_hash,
+                IN_PROGRESS_RESOURCE_ID
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically record a completed control-plane mutation result under a
+    /// caller key, returning the stored replay outcome when an identical keyed
+    /// request was already recorded and failing closed on payload conflict.
+    pub fn record_control_plane_idempotency_result(
+        &self,
+        principal_digest: &str,
+        operation: &str,
+        idempotency_key: &str,
+        request: &Value,
+        resource_id: &str,
+        response_json: &str,
+        now: i64,
+    ) -> anyhow::Result<ControlPlaneIdempotencyOutcome> {
+        validate_scope(principal_digest, operation)?;
+        let key_hash = control_plane_idempotency_key_hash(idempotency_key)?;
+        let request_hash = control_plane_request_hash(request)?;
+        let mut conn = self.lock_connection(StoreDomain::Core);
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(outcome) = lookup_control_plane_idempotency_in_tx(
+            &transaction,
+            principal_digest,
+            operation,
+            &key_hash,
+            &request_hash,
+        )? {
+            transaction.commit()?;
+            return Ok(outcome);
+        }
+        record_control_plane_idempotency_in_tx(
+            &transaction,
+            principal_digest,
+            operation,
+            &key_hash,
+            &request_hash,
+            resource_id,
+            response_json,
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(ControlPlaneIdempotencyOutcome {
+            replayed: false,
+            state_changed: true,
+            resource_id: resource_id.to_string(),
+            response_json: response_json.to_string(),
         })
     }
 

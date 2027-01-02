@@ -370,6 +370,7 @@ impl VerificationVerdict {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewerVerdict {
     None,
+    Pending,
     Approved,
     ChangesRequested,
     Blocked,
@@ -379,6 +380,7 @@ impl ReviewerVerdict {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Pending => "pending",
             Self::Approved => "approved",
             Self::ChangesRequested => "changes_requested",
             Self::Blocked => "blocked",

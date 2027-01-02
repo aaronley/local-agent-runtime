@@ -217,8 +217,8 @@ impl Database {
                     assignee_agent_id, title, instruction, source_conversation_id,
                     source_message_id, referenced_project_id, state, latest_attempt_id,
                     terminal_attempt_id, created_at_unix_ms, updated_at_unix_ms,
-                    terminal_at_unix_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ready', NULL, NULL, ?10, ?10, NULL)",
+                    terminal_at_unix_ms, max_attempts
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ready', NULL, NULL, ?10, ?10, NULL, 16)",
                 params![
                     task_id,
                     principal.kind,
@@ -647,12 +647,18 @@ impl Database {
                 "AgentTask already has an unexpired authoritative Attempt",
             ));
         }
-
+        require_plan_fence_in_tx(&transaction, &task, now)?;
         let attempt_number = task
             .latest_attempt
             .as_ref()
             .map(|attempt| attempt.attempt_number.saturating_add(1))
             .unwrap_or(1);
+        if attempt_number > task.max_attempts {
+            return Err(CommunicationStoreError::new(
+                "agent_task_attempt_limit_exceeded",
+                "AgentTaskAttempt would exceed the task max_attempts bound",
+            ));
+        }
         let attempt_id = allocate_identity(
             &transaction,
             AGENT_TASK_ATTEMPT_ID_PREFIX,
@@ -860,6 +866,7 @@ impl Database {
             });
         }
 
+        require_plan_fence_in_tx(&transaction, &task, now)?;
         let _attempt = require_current_attempt(&transaction, &task, authority, now)?;
         if let Some((endpoint_id, generation)) = pinned_endpoint {
             let endpoint = require_current_endpoint(
@@ -1249,6 +1256,44 @@ impl Database {
             terminal_reason,
             completion_key,
             None,
+            None,
+        )
+    }
+
+    /// Atomically attach one immutable verification evidence id and complete
+    /// the Attempt inside a single BEGIN IMMEDIATE transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_agent_task_attempt_with_verification_evidence(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        attempt_id: &str,
+        assignee_agent_id: &str,
+        attempt_fence: &str,
+        attempt_controller_generation: i64,
+        verification_evidence_id: &str,
+        outcome: AgentTaskState,
+        terminal_result: Option<&str>,
+        terminal_reason: Option<&str>,
+        completion_key: &str,
+    ) -> Result<AgentTaskAttemptCompletionMutation, CommunicationStoreError> {
+        let authority = AttemptAuthority::validated(
+            principal,
+            task_id,
+            attempt_id,
+            assignee_agent_id,
+            attempt_fence,
+            attempt_controller_generation,
+        )?;
+        self.complete_agent_task_attempt_with_now(
+            principal,
+            authority,
+            outcome,
+            terminal_result,
+            terminal_reason,
+            completion_key,
+            Some(verification_evidence_id),
+            None,
         )
     }
 
@@ -1283,6 +1328,7 @@ impl Database {
             terminal_result,
             terminal_reason,
             completion_key,
+            None,
             Some(now),
         )
     }
@@ -1296,6 +1342,7 @@ impl Database {
         terminal_result: Option<&str>,
         terminal_reason: Option<&str>,
         completion_key: &str,
+        verification_evidence_id: Option<&str>,
         now: Option<i64>,
     ) -> Result<AgentTaskAttemptCompletionMutation, CommunicationStoreError> {
         let task_id = authority.task_id;
@@ -1318,13 +1365,14 @@ impl Database {
             "outcome": outcome.as_str(),
             "terminal_result": terminal_result,
             "terminal_reason": terminal_reason,
+            "verification_evidence_id": verification_evidence_id,
         }));
         let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;
         let now = now.unwrap_or_else(now_unix_ms);
-        let task = load_owned_task(&transaction, principal, task_id, now)?;
+        let mut task = load_owned_task(&transaction, principal, task_id, now)?;
 
         if let Some(replayed_attempt_id) = lookup_idempotent_resource(
             &transaction,
@@ -1356,6 +1404,46 @@ impl Database {
                 attention_target_agent_ids: Vec::new(),
                 wait_target_agent_ids: Vec::new(),
             });
+        }
+
+        if let Some(evidence_id) = verification_evidence_id {
+            if outcome != AgentTaskState::Succeeded {
+                return Err(CommunicationStoreError::new(
+                    "invalid_agent_task_completion_evidence",
+                    "verification_evidence_id is only valid for a succeeded AgentTaskAttempt",
+                ));
+            }
+            let bound: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM wc_task_verification_evidence
+                     WHERE evidence_id = ?1 AND task_id = ?2 AND attempt_id = ?3
+                       AND attempt_fence = ?4 AND verdict = 'passed'
+                       AND completeness = 'complete'",
+                    params![
+                        evidence_id,
+                        task_id,
+                        attempt_id,
+                        authority.attempt_fence,
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(store_error)?;
+            if bound == 0 {
+                return Err(CommunicationStoreError::new(
+                    "verification_evidence_unmet",
+                    "verification_evidence_id does not bind to this AgentTaskAttempt",
+                ));
+            }
+            transaction
+                .execute(
+                    "UPDATE wc_agent_tasks
+                     SET verification_evidence_id = ?2,
+                         updated_at_unix_ms = MAX(updated_at_unix_ms, ?3)
+                     WHERE task_id = ?1",
+                    params![task_id, evidence_id, now],
+                )
+                .map_err(store_error)?;
+            task.verification_evidence_id = Some(evidence_id.to_string());
         }
 
         let effects = completion::complete_attempt_in_transaction(
@@ -1471,6 +1559,7 @@ impl Database {
                 "Requested Project does not match AgentTask referenced_project_id",
             ));
         }
+        require_plan_fence_in_tx(&conn, &task, now)?;
         let attempt = require_current_attempt(&conn, &task, authority, now)?;
         if load_endpoint_execution_for_attempt(&conn, task_id, attempt_id)?.is_some() {
             return Err(CommunicationStoreError::new(
@@ -1566,6 +1655,7 @@ impl Database {
                 "CodingAgentRun Project does not match AgentTask referenced_project_id",
             ));
         }
+        require_plan_fence_in_tx(&transaction, &task, now)?;
         let _attempt = require_current_attempt(&transaction, &task, authority, now)?;
         if load_endpoint_execution_for_attempt(&transaction, task_id, attempt_id)?.is_some() {
             return Err(CommunicationStoreError::new(
@@ -1728,6 +1818,7 @@ impl Database {
             .map_err(store_error)?;
         let now = now_unix_ms();
         let task = load_owned_task(&transaction, principal, task_id, now)?;
+        require_plan_fence_in_tx(&transaction, &task, now)?;
         let _attempt = require_current_attempt(&transaction, &task, authority, now)?;
         let binding = load_coding_run_binding_for_attempt(&transaction, task_id, attempt_id)?
             .ok_or_else(|| {
@@ -1984,6 +2075,14 @@ impl Database {
                 attention_target_agent_ids: Vec::new(),
                 wait_target_agent_ids: Vec::new(),
             });
+        }
+        if desired_task_state == AgentTaskState::Succeeded {
+            require_verification_gate_for_completion(
+                &transaction,
+                &task,
+                attempt_id,
+                &attempt.attempt_fence,
+            )?;
         }
         let attempt_state = match desired_task_state {
             AgentTaskState::Succeeded => AgentTaskAttemptState::Succeeded,

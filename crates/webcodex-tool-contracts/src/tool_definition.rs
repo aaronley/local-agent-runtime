@@ -16,6 +16,7 @@ mod code_mode;
 mod coding_agents;
 mod communication;
 mod computer;
+mod control_plane;
 mod diagnostics;
 mod discovery;
 mod documents;
@@ -172,6 +173,10 @@ pub enum RunnerCapabilityRequirement {
     RunnerConfigControl,
     /// Runner-global managed Skill lifecycle and revision management.
     SkillManagement,
+    /// Runner-owned managed worktree lifecycle operations.
+    ManagedWorktreeLifecycleV1,
+    /// Runner-owned immutable verification tree snapshot support.
+    VerificationSnapshotV1,
 }
 
 impl RunnerCapabilityRequirement {
@@ -211,6 +216,8 @@ impl RunnerCapabilityRequirement {
             Self::CodingAgentRuns => RUNNER_CAPABILITY_CODING_AGENT_RUNS,
             Self::RunnerConfigControl => RUNNER_CAPABILITY_RUNNER_CONFIG_CONTROL,
             Self::SkillManagement => RUNNER_CAPABILITY_SKILL_MANAGEMENT,
+            Self::ManagedWorktreeLifecycleV1 => "managed_worktree_lifecycle_v1",
+            Self::VerificationSnapshotV1 => "verification_snapshot_v1",
         }
     }
 
@@ -257,6 +264,8 @@ impl RunnerCapabilityRequirement {
             Self::CodingAgentRuns => &[RUNNER_CAPABILITY_CODING_AGENT_RUNS],
             Self::RunnerConfigControl => &[RUNNER_CAPABILITY_RUNNER_CONFIG_CONTROL],
             Self::SkillManagement => &[RUNNER_CAPABILITY_SKILL_MANAGEMENT],
+            Self::ManagedWorktreeLifecycleV1 => &["managed_worktree_lifecycle_v1"],
+            Self::VerificationSnapshotV1 => &["verification_snapshot_v1"],
         }
     }
 
@@ -1104,6 +1113,7 @@ pub const TOOL_CATEGORY_AGENT_WAIT: &str = "agent_wait";
 pub const TOOL_CATEGORY_ARTIFACT: &str = "artifact";
 pub const TOOL_CATEGORY_CHECKPOINT: &str = "checkpoint";
 pub const TOOL_CATEGORY_CODING_AGENT: &str = "coding_agent";
+pub const TOOL_CATEGORY_CONTROL_PLANE: &str = "control_plane";
 pub const TOOL_CATEGORY_BROWSER: &str = "browser";
 pub const TOOL_CATEGORY_COMPUTER: &str = "computer";
 pub const TOOL_CATEGORY_COMMUNICATION: &str = "communication";
@@ -1404,6 +1414,7 @@ const TOOL_DEFINITION_GROUPS: &[&[ToolDefinition]] = &[
     communication::DEFINITIONS,
     goals::DEFINITIONS,
     agent_tasks::DEFINITIONS,
+    control_plane::DEFINITIONS,
     agent_waits::DEFINITIONS,
     memory::DEFINITIONS,
     skills::DEFINITIONS,

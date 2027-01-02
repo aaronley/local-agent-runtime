@@ -185,6 +185,58 @@ pub fn sample_tool_args_for_spec(spec: &ToolSpec) -> Value {
     // The edit DTO has conditional required/excluded fields. A concrete semantic
     // fixture is validated by the full schema; the bounded generic generator
     // deliberately does not solve arbitrary JSON Schema conditionals.
+    if spec.name == "submit_control_plan" {
+        let value = json!({
+            "goal_id": "wc_goal_AAAAAAAAAAAAAAAA",
+            "goal_revision": 1,
+            "spec": {
+                "steps": [{
+                    "step_id": "step-1",
+                    "title": "Implement",
+                    "instructions": "Implement change",
+                    "role": "implementer",
+                    "input_whitelist": ["src/lib.rs"],
+                    "depends_on": [],
+                    "require_independent_review": false,
+                    "verification_required": true,
+                    "validation_adapter_ids": ["cargo_test"]
+                }],
+                "project_bindings": [{"project_id": "agent:oe:private-drop", "policy_epoch": 1}],
+                "stopping_conditions": {
+                    "stop_on_failure": true,
+                    "require_all_steps": true,
+                    "max_total_failed_steps": 0
+                }
+            },
+            "save_as_draft": false,
+            "idempotency_key": "sample-submit-plan"
+        });
+        validate_schema_instance(&value, &spec.input_schema).expect("control plan fixture");
+        return value;
+    }
+    if spec.name == "park_agent_task_for_input" {
+        let value = json!({
+            "task_id": "wc_agent_task_ERERERERERERERER",
+            "attempt_id": "wc_agent_task_attempt_IiIiIiIiIiIiIiIi",
+            "assignee_agent_id": "wc_dagent_qqqqqqqqqqqqqqqq",
+            "attempt_fence": "wc_agent_task_fence_MzMzMzMzMzMzMzMzMzMzMw",
+            "attempt_controller_generation": 1,
+            "input_wait_message_id": "wc_cmsg_AAAAAAAAAAAAAAAA"
+        });
+        validate_schema_instance(&value, &spec.input_schema).expect("park input fixture");
+        return value;
+    }
+    if spec.name == "resume_agent_task_from_input" {
+        let value = json!({
+            "task_id": "wc_agent_task_ERERERERERERERER",
+            "attempt_id": "wc_agent_task_attempt_IiIiIiIiIiIiIiIi",
+            "assignee_agent_id": "wc_dagent_qqqqqqqqqqqqqqqq",
+            "attempt_fence": "wc_agent_task_fence_MzMzMzMzMzMzMzMzMzMzMw",
+            "attempt_controller_generation": 1
+        });
+        validate_schema_instance(&value, &spec.input_schema).expect("resume input fixture");
+        return value;
+    }
     if spec.name == "edit_project_files" {
         let value = json!({"project":"agent:oe:private-drop", "changes":[{
             "path":"src/lib.rs", "edits":[{"old_text":"old", "new_text":"new"}]
@@ -231,6 +283,8 @@ fn generate_field(
             "handle" => Some(json!("reviewer")),
             "session_id" => Some(json!(format!("wc_sess_{}", "1".repeat(32)))),
             "message_id" => Some(json!(format!("wc_msg_{}", "1".repeat(32)))),
+            "input_wait_message_id" => Some(json!("wc_cmsg_AAAAAAAAAAAAAAAA")),
+            "expected_tree_snapshot_sha256" => Some(json!("a".repeat(64))),
             "peer_id" => Some(json!(format!("wc_peer_{}", "a".repeat(32)))),
             "expected_assignment_fence" => Some(json!(format!("wsa2_{}", "A".repeat(22)))),
             "agent_id" | "assignee_agent_id" => Some(json!("wc_dagent_qqqqqqqqqqqqqqqq")),

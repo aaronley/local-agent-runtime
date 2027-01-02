@@ -111,6 +111,34 @@ pub enum RunnerEnvelope {
     ProjectInventoryStatus { status: ShellProjectInventoryStatus },
     /// Either direction. Reply to `Ping`.
     Pong { ts: i64 },
+    /// Runner -> Server. Streaming ACP permission request requiring a
+    /// one-shot LocalOperatorSession decision.
+    AcpPermissionRequest {
+        run_id: String,
+        provider_instance_id: String,
+        session_id: String,
+        rpc_request_id: String,
+        tool_call_hash: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_fence: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_unix_secs: Option<i64>,
+    },
+    /// Server -> Runner. One-shot permission decision (`allow_once` or
+    /// `deny_once`); `allow_always` is never permitted.
+    AcpPermissionDecision {
+        run_id: String,
+        session_id: String,
+        rpc_request_id: String,
+        tool_call_hash: String,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+    },
     /// Runner -> server. Best-effort graceful shutdown notice. Older Runners do
     /// not send this frame; transports still reconcile on observed disconnect.
     Goodbye {
@@ -139,6 +167,8 @@ impl RunnerEnvelope {
             RunnerEnvelope::ProjectInventoryPage { .. } => "project_inventory_page",
             RunnerEnvelope::ProjectInventoryStatus { .. } => "project_inventory_status",
             RunnerEnvelope::Pong { .. } => "pong",
+            RunnerEnvelope::AcpPermissionRequest { .. } => "acp_permission_request",
+            RunnerEnvelope::AcpPermissionDecision { .. } => "acp_permission_decision",
             RunnerEnvelope::Goodbye { .. } => "goodbye",
             RunnerEnvelope::Error { .. } => "error",
         }

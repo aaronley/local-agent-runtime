@@ -211,6 +211,17 @@ for line in sys.stdin:
    assert response['result']['outcome']['outcome']=='cancelled'
    cancel=json.loads(sys.stdin.readline()); log({'recv':cancel}); assert cancel.get('method')=='session/cancel'
    send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'cancelled'}})
+  elif scenario=='permission_decide':
+   send({'jsonrpc':'2.0','id':99,'method':'session/request_permission','params':{'sessionId':'s1','toolCall':{'toolCallId':'t1','title':'permission','status':'pending'},'options':[{'optionId':'allow','name':'Allow','kind':'allow_once'},{'optionId':'always','name':'Always','kind':'allow_always'}]}})
+   response=json.loads(sys.stdin.readline()); log({'recv':response})
+   assert response['result']['outcome']['outcome']=='selected'
+   assert response['result']['outcome']['optionId']=='allow'
+   send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})
+  elif scenario=='permission_deny':
+   send({'jsonrpc':'2.0','id':99,'method':'session/request_permission','params':{'sessionId':'s1','toolCall':{'toolCallId':'t1','title':'permission','status':'pending'},'options':[{'optionId':'allow','name':'Allow','kind':'allow_once'}]}})
+   response=json.loads(sys.stdin.readline()); log({'recv':response})
+   assert response['result']['outcome']['outcome']=='cancelled'
+   send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'cancelled'}})
   elif scenario=='unsupported_callback':
    send({'jsonrpc':'2.0','id':98,'method':'fs/read_text_file','params':{'path':'private'}})
    response=json.loads(sys.stdin.readline()); log({'recv':response}); assert response['error']['code']==-32601

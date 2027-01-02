@@ -249,41 +249,7 @@ impl Database {
     /// requires verification, carries valid passing immutable evidence.
     pub fn dependencies_satisfied(&self, task_id: &str) -> anyhow::Result<bool> {
         let conn = self.lock_connection(StoreDomain::AgentTask);
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM wc_task_dependencies WHERE task_id = ?1",
-            [task_id],
-            |row| row.get(0),
-        )?;
-        if total == 0 {
-            return Ok(true);
-        }
-        let satisfied: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM wc_task_dependencies d
-             JOIN wc_agent_tasks t ON t.task_id = d.depends_on_task_id
-             WHERE d.task_id = ?1
-               AND t.state = 'succeeded'
-               AND (
-                   t.verification_required = 0
-                   OR EXISTS (
-                       SELECT 1 FROM wc_task_verification_evidence e
-                       WHERE e.evidence_id = t.verification_evidence_id
-                         AND e.task_id = t.task_id
-                         AND e.verdict = 'passed'
-                         AND e.completeness = 'complete'
-                         AND (
-                             t.require_independent_review = 0
-                             OR (
-                                 e.reviewer_agent_id IS NOT NULL
-                                 AND e.reviewer_agent_id != t.assignee_agent_id
-                                 AND e.reviewer_verdict = 'approved'
-                             )
-                         )
-                   )
-               )",
-            [task_id],
-            |row| row.get(0),
-        )?;
-        Ok(satisfied == total)
+        dependencies_satisfied_in_tx(&conn, task_id)
     }
 
     pub fn list_task_dependencies(
@@ -295,6 +261,51 @@ impl Database {
         let conn = self.lock_connection(StoreDomain::AgentTask);
         load_task_dependencies(&conn, task_id, limit)
     }
+}
+
+pub(crate) fn dependencies_satisfied_in_tx(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+) -> anyhow::Result<bool> {
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM wc_task_dependencies WHERE task_id = ?1",
+        [task_id],
+        |row| row.get(0),
+    )?;
+    if total == 0 {
+        return Ok(true);
+    }
+    let satisfied: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM wc_task_dependencies d
+         JOIN wc_agent_tasks t ON t.task_id = d.depends_on_task_id
+         WHERE d.task_id = ?1
+           AND t.state = 'succeeded'
+           AND (
+               (t.verification_required = 0 AND t.require_independent_review = 0)
+               OR EXISTS (
+                   SELECT 1 FROM wc_task_verification_evidence e
+                   WHERE e.evidence_id = t.verification_evidence_id
+                     AND e.task_id = t.task_id
+                     AND e.snapshot_algorithm = 'wc-verify-tree-v1'
+                     AND e.pre_head_sha = e.post_head_sha
+                     AND e.pre_tree_snapshot_sha256 = e.post_tree_snapshot_sha256
+                     AND (e.live_head_sha IS NULL OR e.live_head_sha = e.post_head_sha)
+                     AND (e.live_tree_snapshot_sha256 IS NULL OR e.live_tree_snapshot_sha256 = e.post_tree_snapshot_sha256)
+                     AND (t.verification_required = 0 OR (e.verdict = 'passed' AND e.completeness = 'complete'))
+                     AND (
+                         t.require_independent_review = 0
+                         OR (
+                             e.reviewer_agent_id IS NOT NULL
+                             AND e.reviewer_agent_id != t.assignee_agent_id
+                             AND e.reviewer_verdict = 'approved'
+                         )
+                     )
+               )
+           )",
+        [task_id],
+        |row| row.get(0),
+    )?;
+    Ok(satisfied == total)
 }
 
 #[cfg(test)]

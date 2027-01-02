@@ -352,3 +352,230 @@ async fn stale_writer_failure_cannot_reconcile_replacement_connection() {
     assert!(replacement.connected);
     assert_eq!(replacement.transport, TRANSPORT_WEBSOCKET);
 }
+
+fn seed_acp_coding_run(db: &crate::Database, run_id: &str, fence: &str, now_secs: i64) {
+    let conn = db.conn_for_tests();
+    let suffix: String = run_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let task_id = format!("wc_agent_task_{suffix:0<16}");
+    let attempt_id = format!("wc_agent_task_attempt_{suffix:0<16}");
+    let agent_id = "wc_dagent_acpseed000000000001";
+    conn.execute(
+        "INSERT OR IGNORE INTO wc_agent_identities (
+            agent_id, owner_principal_kind, owner_principal_digest, handle,
+            display_name, description, specialty_labels_json, profile_revision,
+            created_at_unix_ms, updated_at_unix_ms, current_controller_generation
+         ) VALUES (?1, 'user', 'digest', ?1, ?1, '', '[]', 1, 1, 1, 0)",
+        rusqlite::params![agent_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO wc_agent_tasks (
+            task_id, owner_principal_kind, owner_principal_digest, assignee_agent_id,
+            title, instruction, state, created_at_unix_ms, updated_at_unix_ms
+         ) VALUES (?1, 'user', 'digest', ?2, 'title', 'instruction', 'active', 1, 1)",
+        rusqlite::params![task_id, agent_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO wc_agent_task_attempts (
+            attempt_id, task_id, attempt_number, assignee_agent_id, state,
+            lease_expires_at_unix_ms, attempt_fence, attempt_controller_generation,
+            created_at_unix_ms, started_at_unix_ms
+         ) VALUES (?1, ?2, 1, ?3, 'active', ?4, ?5, 1, 1, 1)",
+        rusqlite::params![
+            attempt_id,
+            task_id,
+            agent_id,
+            (now_secs + 600).saturating_mul(1000),
+            fence,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO wc_agent_task_coding_runs (
+            task_id, attempt_id, run_id, runtime_project_id, provider_id,
+            provider_instance_id, authority_fingerprint, coding_agent_intent_fingerprint,
+            binding_intent_fingerprint, dispatch_state, last_observed_run_state,
+            created_at_unix_ms, updated_at_unix_ms
+         ) VALUES (?1, ?2, ?3, 'agent:client-a:demo', 'provider-1', 'provider-instance-1',
+                   ?4, ?4, ?4, 'bound', 'waiting_permission', 1, 1)",
+        rusqlite::params![task_id, attempt_id, run_id, "a".repeat(64)],
+    )
+    .unwrap();
+}
+
+#[test]
+fn acp_permission_requests_route_exactly_and_disconnect_expires_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::Database::open(&dir.path().join("acp-routing.db")).unwrap());
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let connection_a = format!("conn-a-{nonce}");
+    let connection_b = format!("conn-b-{nonce}");
+    let (tx_a, mut rx_a) = mpsc::channel(8);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
+    register_control_channel(&connection_a, tx_a);
+    register_control_channel(&connection_b, tx_b);
+    let hash = "a".repeat(64);
+    let options = vec![
+        serde_json::json!({"optionId": "allow", "kind": "allow_once"}),
+        serde_json::json!({"optionId": "always", "kind": "allow_always"}),
+    ];
+    let run_id = format!("run-{nonce}");
+    let now_secs = chrono::Utc::now().timestamp();
+    seed_acp_coding_run(&db, &run_id, "42", now_secs);
+    persist_inbound_acp_permission_request(
+        &db,
+        &connection_a,
+        "client-a",
+        run_id.clone(),
+        "provider-1".to_string(),
+        "session-1".to_string(),
+        "99".to_string(),
+        hash.clone(),
+        options.clone(),
+        Some("allow".to_string()),
+        Some("1".to_string()),
+        Some(now_secs + 60),
+    );
+    let approval_ids = db.list_pending_acp_permission_approval_ids(8).unwrap();
+    let approval_id = approval_ids
+        .iter()
+        .find(|id| {
+            db.get_approval_stored(id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.origin_binding_json)
+                .and_then(|json| serde_json::from_str::<AcpPermissionOriginBinding>(&json).ok())
+                .is_some_and(|binding| binding.run_id == run_id)
+        })
+        .expect("persisted acp approval")
+        .clone();
+    let stored = db.get_approval_stored(&approval_id).unwrap().unwrap();
+    let binding: AcpPermissionOriginBinding =
+        serde_json::from_str(stored.origin_binding_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        route_acp_permission_decision(Some(&db), &approval_id, &binding, "allow_once"),
+        1
+    );
+    let delivered = rx_a
+        .try_recv()
+        .expect("owning connection receives decision");
+    match delivered {
+        RunnerEnvelope::AcpPermissionDecision {
+            decision,
+            option_id,
+            ..
+        } => {
+            assert_eq!(decision, "allow_once");
+            assert_eq!(option_id.as_deref(), Some("allow"));
+        }
+        other => panic!("unexpected envelope: {}", other.kind()),
+    }
+    assert!(rx_b.try_recv().is_err());
+
+    let forbidden_run = format!("run-forbidden-{nonce}");
+    seed_acp_coding_run(&db, &forbidden_run, "44", now_secs);
+    persist_inbound_acp_permission_request(
+        &db,
+        &connection_a,
+        "client-a",
+        forbidden_run.clone(),
+        "provider-1".to_string(),
+        "session-1".to_string(),
+        "101".to_string(),
+        hash.clone(),
+        options.clone(),
+        Some("allow".to_string()),
+        Some("1".to_string()),
+        Some(now_secs + 60),
+    );
+    let forbidden_approval_id = db
+        .list_pending_acp_permission_approval_ids(8)
+        .unwrap()
+        .into_iter()
+        .find(|id| {
+            db.get_approval_stored(id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.origin_binding_json)
+                .and_then(|json| serde_json::from_str::<AcpPermissionOriginBinding>(&json).ok())
+                .is_some_and(|binding| binding.run_id == forbidden_run)
+        })
+        .expect("forbidden approval");
+    let mut forbidden_binding = db
+        .get_approval_stored(&forbidden_approval_id)
+        .unwrap()
+        .unwrap();
+    let mut binding_json: serde_json::Value =
+        serde_json::from_str(forbidden_binding.origin_binding_json.as_deref().unwrap()).unwrap();
+    binding_json["option_id"] = serde_json::json!("allow_always");
+    forbidden_binding.origin_binding_json = Some(binding_json.to_string());
+    let forbidden_binding: AcpPermissionOriginBinding =
+        serde_json::from_str(forbidden_binding.origin_binding_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        route_acp_permission_decision(
+            Some(&db),
+            &forbidden_approval_id,
+            &forbidden_binding,
+            "allow_once"
+        ),
+        0
+    );
+    assert_eq!(
+        db.get_approval_stored(&forbidden_approval_id)
+            .unwrap()
+            .unwrap()
+            .record
+            .status,
+        webcodex_core::security_plane::ApprovalStatus::Expired
+    );
+
+    let disconnect_run = format!("run-disconnect-{nonce}");
+    seed_acp_coding_run(&db, &disconnect_run, "43", now_secs);
+    persist_inbound_acp_permission_request(
+        &db,
+        &connection_a,
+        "client-a",
+        disconnect_run,
+        "provider-1".to_string(),
+        "session-1".to_string(),
+        "100".to_string(),
+        hash,
+        options,
+        Some("allow".to_string()),
+        Some("1".to_string()),
+        Some(chrono::Utc::now().timestamp() + 60),
+    );
+    let disconnect_approval = db
+        .list_pending_acp_permission_approval_ids(8)
+        .unwrap()
+        .into_iter()
+        .find(|id| {
+            db.get_approval_stored(id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.origin_binding_json)
+                .and_then(|json| serde_json::from_str::<AcpPermissionOriginBinding>(&json).ok())
+                .is_some_and(|binding| binding.rpc_request_id == "100")
+        })
+        .expect("disconnect approval");
+    expire_acp_permissions_for_disconnected_connection(Some(&db), &connection_a);
+    let expired = db
+        .get_approval_stored(&disconnect_approval)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        expired.record.status,
+        webcodex_core::security_plane::ApprovalStatus::Expired
+    );
+    unregister_control_channel(&connection_a);
+    unregister_control_channel(&connection_b);
+}

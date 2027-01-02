@@ -115,6 +115,26 @@ pub(super) fn handle_stream_envelope(
             let _ = try_send_runner_stream_control(transport, out_tx, RunnerEnvelope::Pong { ts });
             None
         }
+        RunnerEnvelope::AcpPermissionDecision {
+            run_id,
+            session_id,
+            rpc_request_id,
+            tool_call_hash,
+            decision,
+            option_id,
+        } => {
+            if let Some(manager) = runtime.config.coding_agents() {
+                manager.handle_acp_permission_decision(
+                    &run_id,
+                    &session_id,
+                    &rpc_request_id,
+                    &tool_call_hash,
+                    &decision,
+                    option_id.as_deref(),
+                );
+            }
+            None
+        }
         RunnerEnvelope::RevokeSecretLease { .. } => None,
         RunnerEnvelope::RevokeSecretLeaseAck { .. } => None,
         RunnerEnvelope::Pong { .. } => None,

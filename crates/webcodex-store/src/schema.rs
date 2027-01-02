@@ -1645,7 +1645,7 @@ impl Database {
                 validation_summary_json TEXT CHECK(validation_summary_json IS NULL OR length(validation_summary_json) <= 65536),
                 verdict TEXT NOT NULL CHECK(verdict IN ('passed', 'failed', 'stale', 'unproven')),
                 reviewer_agent_id TEXT,
-                reviewer_verdict TEXT NOT NULL DEFAULT 'none' CHECK(reviewer_verdict IN ('none', 'approved', 'changes_requested', 'blocked')),
+                reviewer_verdict TEXT NOT NULL DEFAULT 'none' CHECK(reviewer_verdict IN ('none', 'pending', 'approved', 'changes_requested', 'blocked')),
                 created_at_unix_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_wc_task_verification_evidence_task

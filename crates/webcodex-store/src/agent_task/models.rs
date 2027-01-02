@@ -454,6 +454,7 @@ struct StoredAttempt {
     terminal_at_unix_ms: Option<i64>,
     terminal_result: Option<String>,
     terminal_reason: Option<String>,
+    input_wait_message_id: Option<String>,
 }
 
 impl StoredAttempt {
@@ -501,6 +502,12 @@ struct StoredTask {
     updated_at_unix_ms: i64,
     terminal_at_unix_ms: Option<i64>,
     cancel_requested_at_unix_ms: Option<i64>,
+    plan_id: Option<String>,
+    verification_required: bool,
+    require_independent_review: bool,
+    verification_evidence_id: Option<String>,
+    dispatch_reconciled_generation: i64,
+    max_attempts: i64,
     latest_attempt: Option<StoredAttempt>,
     latest_coding_run: Option<AgentTaskCodingRunBindingRecord>,
     latest_endpoint_execution: Option<AgentTaskEndpointExecutionRecord>,

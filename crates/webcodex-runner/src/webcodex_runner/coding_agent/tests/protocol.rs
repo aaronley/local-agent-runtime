@@ -197,6 +197,78 @@ fn explicit_config_is_ordered_and_invalid_config_never_prompts() {
 
 #[test]
 #[cfg(unix)]
+fn streaming_permission_decisions_select_once_deny_and_clear_session() {
+    fn run_permission_case(
+        scenario: &str,
+        decision: &str,
+        option_id: Option<&str>,
+        clear_session: bool,
+    ) {
+        let temp = crate::tests::executable_tempdir();
+        let (exe, args) = fake_agent(&temp, scenario);
+        let cfg = fake_config(exe, args);
+        let projects = project_fixture(&temp);
+        let root = temp.path().join("repo");
+        let manager = CodingAgentManager::with_store(&cfg, temp.path().join("store")).unwrap();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<RunnerEnvelope>(16);
+        manager.set_permission_outbound(Some(out_tx));
+        let run = "wc_agent_run_permission1";
+        assert!(manager
+            .handle(
+                start_request(&manager, &root, run, BTreeMap::new()),
+                &projects
+            )
+            .error
+            .is_none());
+        wait_for_snapshot(&manager, run, |snapshot| {
+            snapshot.state == CodingAgentRunState::WaitingPermission
+        });
+        let envelope = out_rx.blocking_recv().expect("permission request envelope");
+        let (session_id, rpc_request_id, tool_call_hash) = match envelope {
+            RunnerEnvelope::AcpPermissionRequest {
+                session_id,
+                rpc_request_id,
+                tool_call_hash,
+                option_id: Some(selected),
+                ..
+            } => {
+                assert_eq!(selected, "allow");
+                (session_id, rpc_request_id, tool_call_hash)
+            }
+            other => panic!("unexpected envelope: {}", other.kind()),
+        };
+        if clear_session {
+            manager.clear_permission_session();
+        } else {
+            assert!(manager.handle_acp_permission_decision(
+                run,
+                &session_id,
+                &rpc_request_id,
+                &tool_call_hash,
+                decision,
+                option_id,
+            ));
+        }
+        let terminal = wait_for_snapshot(&manager, run, |snapshot| snapshot.state.terminal());
+        if decision == "allow_once" && !clear_session {
+            assert_eq!(terminal.state, CodingAgentRunState::Completed);
+        } else {
+            assert_eq!(terminal.state, CodingAgentRunState::Cancelled);
+        }
+        let log = wire_log(&temp);
+        assert!(log
+            .iter()
+            .any(|entry| entry.pointer("/recv/id").and_then(Value::as_u64) == Some(99)));
+    }
+
+    run_permission_case("permission_decide", "allow_once", Some("allow"), false);
+    run_permission_case("permission_deny", "deny_once", None, false);
+    run_permission_case("permission_deny", "allow_always", Some("always"), false);
+    run_permission_case("permission_deny", "allow_once", Some("allow"), true);
+}
+
+#[test]
+#[cfg(unix)]
 fn cancel_permission_and_unsupported_requests_are_fail_closed() {
     let temp = crate::tests::executable_tempdir();
     let (exe, args) = fake_agent(&temp, "permission_hold");
@@ -204,6 +276,8 @@ fn cancel_permission_and_unsupported_requests_are_fail_closed() {
     let projects = project_fixture(&temp);
     let root = temp.path().join("repo");
     let manager = CodingAgentManager::with_store(&cfg, temp.path().join("store")).unwrap();
+    let (out_tx, _out_rx) = tokio::sync::mpsc::channel::<RunnerEnvelope>(8);
+    manager.set_permission_outbound(Some(out_tx));
     let run = "wc_agent_run_permcancel01";
     assert!(manager
         .handle(

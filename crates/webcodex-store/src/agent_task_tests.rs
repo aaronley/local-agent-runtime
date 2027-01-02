@@ -5823,3 +5823,216 @@ fn finalize_cancelled_attempt_never_overwrites_terminal_truth_and_completion_rac
         AgentTaskAttemptState::Succeeded
     );
 }
+
+fn verification_evidence_fixture(
+    task_id: &str,
+    attempt_id: &str,
+    attempt_fence: &str,
+) -> crate::NewVerificationEvidence {
+    crate::NewVerificationEvidence {
+        task_id: task_id.to_string(),
+        attempt_id: attempt_id.to_string(),
+        attempt_fence: attempt_fence.to_string(),
+        run_id: None,
+        lease_id: None,
+        runner_id: "runner-gate".to_string(),
+        snapshot_algorithm:
+            webcodex_core::control_plane::VerificationSnapshotAlgorithm::WcVerifyTreeV1,
+        completeness: webcodex_core::control_plane::VerificationSnapshotCompleteness::Complete,
+        ignored_policy:
+            webcodex_core::control_plane::VerificationIgnoredPolicy::ExcludeBuildCachesOnly,
+        pre_head_sha: "a".repeat(40),
+        post_head_sha: "a".repeat(40),
+        live_head_sha: None,
+        pre_tree_snapshot_sha256: "b".repeat(64),
+        post_tree_snapshot_sha256: "b".repeat(64),
+        live_tree_snapshot_sha256: None,
+        pre_snapshot_json: Some("{}".to_string()),
+        post_snapshot_json: Some("{}".to_string()),
+        live_snapshot_json: None,
+        diff_sha256: None,
+        validation_summary_json: Some("{}".to_string()),
+        verdict: webcodex_core::control_plane::VerificationVerdict::Passed,
+        reviewer_agent_id: None,
+        reviewer_verdict: webcodex_core::control_plane::ReviewerVerdict::None,
+    }
+}
+
+#[test]
+fn verification_gate_blocks_active_coding_run_even_without_evidence_run_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("gate-run.db")).unwrap();
+    let owner = principal('a');
+    let assignee = agent(&db, &owner, "gate-worker");
+    let task_id = create_assigned_task(&db, &owner, &assignee, "gate-active-run-task");
+    let started = start(
+        &db,
+        &owner,
+        &task_id,
+        &assignee,
+        "gate-active-run-attempt",
+        T0 + 1,
+    );
+    let attempt_id = started.attempt.attempt_id.clone();
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_tasks SET verification_required = 1 WHERE task_id = ?1",
+            params![task_id],
+        )
+        .unwrap();
+    let evidence = db
+        .record_verification_evidence(
+            &verification_evidence_fixture(&task_id, &attempt_id, &started.attempt_fence),
+            T0 + 2,
+        )
+        .unwrap();
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_tasks SET verification_evidence_id = ?2 WHERE task_id = ?1",
+            params![task_id, evidence.evidence_id],
+        )
+        .unwrap();
+    db.conn_for_tests()
+        .execute(
+            "INSERT INTO wc_agent_task_coding_runs (
+                task_id, attempt_id, run_id, runtime_project_id, provider_id,
+                provider_instance_id, authority_fingerprint, coding_agent_intent_fingerprint,
+                binding_intent_fingerprint, dispatch_state, last_observed_run_state,
+                created_at_unix_ms, updated_at_unix_ms
+             ) VALUES (?1, ?2, 'run-gate-active', 'agent:c:demo', 'p', 'i', ?3, ?3, ?3,
+                       'bound', 'running', ?4, ?4)",
+            params![task_id, attempt_id, "c".repeat(64), T0 + 3],
+        )
+        .unwrap();
+    let error = db
+        .complete_agent_task_attempt_at(
+            &owner,
+            &task_id,
+            &attempt_id,
+            &assignee,
+            &started.attempt_fence,
+            started.attempt.attempt_controller_generation,
+            AgentTaskState::Succeeded,
+            Some("done"),
+            Some("completed"),
+            "gate-active-run-complete",
+            T0 + 4,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "agent_task_execution_active");
+}
+
+#[test]
+fn atomic_evidence_completion_replay_is_non_mutating_and_failed_rejects_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("complete-evidence.db")).unwrap();
+    let owner = principal('b');
+    let assignee = agent(&db, &owner, "complete-worker");
+    let now = wall_now_ms();
+    let task_id = create_assigned_task(&db, &owner, &assignee, "complete-evidence-task");
+    let started = start(
+        &db,
+        &owner,
+        &task_id,
+        &assignee,
+        "complete-evidence-attempt",
+        now,
+    );
+    let attempt_id = started.attempt.attempt_id.clone();
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_tasks SET verification_required = 1 WHERE task_id = ?1",
+            params![task_id],
+        )
+        .unwrap();
+    let evidence = db
+        .record_verification_evidence(
+            &verification_evidence_fixture(&task_id, &attempt_id, &started.attempt_fence),
+            now + 1,
+        )
+        .unwrap();
+    let first = db
+        .complete_agent_task_attempt_with_verification_evidence(
+            &owner,
+            &task_id,
+            &attempt_id,
+            &assignee,
+            &started.attempt_fence,
+            started.attempt.attempt_controller_generation,
+            &evidence.evidence_id,
+            AgentTaskState::Succeeded,
+            Some("done"),
+            Some("completed"),
+            "complete-evidence-replay",
+        )
+        .unwrap();
+    assert!(!first.replayed);
+    db.conn_for_tests()
+        .execute(
+            "UPDATE wc_agent_tasks SET updated_at_unix_ms = 123 WHERE task_id = ?1",
+            params![task_id],
+        )
+        .unwrap();
+    let replay = db
+        .complete_agent_task_attempt_with_verification_evidence(
+            &owner,
+            &task_id,
+            &attempt_id,
+            &assignee,
+            &started.attempt_fence,
+            started.attempt.attempt_controller_generation,
+            &evidence.evidence_id,
+            AgentTaskState::Succeeded,
+            Some("done"),
+            Some("completed"),
+            "complete-evidence-replay",
+        )
+        .unwrap();
+    assert!(replay.replayed);
+    assert!(!replay.state_changed);
+    let updated_at: i64 = db
+        .conn_for_tests()
+        .query_row(
+            "SELECT updated_at_unix_ms FROM wc_agent_tasks WHERE task_id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(updated_at, 123);
+
+    let failed_task = create_assigned_task(&db, &owner, &assignee, "failed-evidence-task");
+    let failed_start = start(
+        &db,
+        &owner,
+        &failed_task,
+        &assignee,
+        "failed-evidence-attempt",
+        now + 2,
+    );
+    let failed_evidence = db
+        .record_verification_evidence(
+            &verification_evidence_fixture(
+                &failed_task,
+                &failed_start.attempt.attempt_id,
+                &failed_start.attempt_fence,
+            ),
+            now + 3,
+        )
+        .unwrap();
+    let error = db
+        .complete_agent_task_attempt_with_verification_evidence(
+            &owner,
+            &failed_task,
+            &failed_start.attempt.attempt_id,
+            &assignee,
+            &failed_start.attempt_fence,
+            failed_start.attempt.attempt_controller_generation,
+            &failed_evidence.evidence_id,
+            AgentTaskState::Failed,
+            Some("failed"),
+            Some("failed"),
+            "failed-with-evidence",
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "invalid_agent_task_completion_evidence");
+}

@@ -280,6 +280,17 @@ impl AuthorizedDispatch<'_, '_> {
                 runtime.dispatch_agent_work_authorized(call, auth).await
             }
 
+            call @ (ToolCall::SubmitControlPlan { .. }
+            | ToolCall::RequestControlPlanApproval { .. }
+            | ToolCall::GetControlPlaneStatus { .. }
+            | ToolCall::VerifyAgentTask { .. }
+            | ToolCall::IntegrateTaskWorktree { .. }
+            | ToolCall::RequestBudgetTopup { .. }
+            | ToolCall::ParkAgentTaskForInput { .. }
+            | ToolCall::ResumeAgentTaskFromInput { .. }) => {
+                runtime.dispatch_control_plane_tool(call, auth).await
+            }
+
             call @ (ToolCall::CreateAgentIdentity(_)
             | ToolCall::ListAgentIdentities(_)
             | ToolCall::UpdateAgentIdentity(_)

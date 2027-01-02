@@ -205,6 +205,8 @@ pub struct ToolRuntime {
     /// AgentTask, and Goal state share this Server SQLite handle while remaining
     /// independent tables, lifecycles, and authority domains.
     pub(crate) communication_db: Option<Arc<crate::Database>>,
+    /// Optional control-plane runtime shared with server startup and approval bridge.
+    pub(crate) control_plane: Option<Arc<crate::control_plane::ControlPlaneRuntime>>,
     /// Dedicated generic Job-terminal-attention store. This is intentionally
     /// independent of Durable Agent communication identity.
     pub(crate) job_terminal_db: Option<Arc<crate::Database>>,
@@ -290,6 +292,7 @@ impl ToolRuntime {
             memory_db: None,
             project_reference_db: None,
             communication_db: None,
+            control_plane: None,
             job_terminal_db: None,
             job_terminal_continuations: None,
             #[cfg(test)]
@@ -381,6 +384,14 @@ impl ToolRuntime {
                 .with_mcp_app_resume_mode(self.model_workflow_policy.mcp_app_resume),
         );
         self.communication_db = Some(db);
+        self
+    }
+
+    pub fn with_control_plane_runtime(
+        mut self,
+        runtime: Arc<crate::control_plane::ControlPlaneRuntime>,
+    ) -> Self {
+        self.control_plane = Some(runtime);
         self
     }
 

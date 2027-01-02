@@ -166,8 +166,8 @@ fn count_goal_tasks(conn: &rusqlite::Connection, goal_id: &str) -> anyhow::Resul
     Ok(count)
 }
 
-fn create_plan_with_status(
-    db: &Database,
+fn create_plan_with_status_in_tx(
+    transaction: &Transaction<'_>,
     principal: &CommunicationPrincipal,
     input: &NewControlPlan,
     initial_status: ControlPlanApprovalStatus,
@@ -186,8 +186,6 @@ fn create_plan_with_status(
     }
     let (plan_spec_json, plan_spec_sha256, project_bindings_json) =
         validated_spec_json(&input.spec)?;
-    let mut conn = db.lock_connection(StoreDomain::Core);
-    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let goal: Option<(String, String, String, i64)> = transaction
         .query_row(
             "SELECT owner_principal_kind, owner_principal_digest, lifecycle, revision
@@ -238,8 +236,23 @@ fn create_plan_with_status(
             now,
         ],
     )?;
-    let record = load_control_plan(&transaction, &plan_id)?
-        .ok_or_else(|| anyhow::anyhow!("control_plan_not_found"))?;
+    load_control_plan(transaction, &plan_id)?
+        .ok_or_else(|| anyhow::anyhow!("control_plan_not_found"))
+}
+
+fn create_plan_with_status(
+    db: &Database,
+    principal: &CommunicationPrincipal,
+    input: &NewControlPlan,
+    initial_status: ControlPlanApprovalStatus,
+    now: i64,
+) -> anyhow::Result<ControlPlanRecord> {
+    validate_communication_principal(principal)
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.code(), error.message()))?;
+    let mut conn = db.lock_connection(StoreDomain::Core);
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let record =
+        create_plan_with_status_in_tx(&transaction, principal, input, initial_status, now)?;
     transaction.commit()?;
     Ok(record)
 }
@@ -342,6 +355,50 @@ impl Database {
         now: i64,
     ) -> anyhow::Result<ControlPlanRecord> {
         create_plan_with_status(self, principal, input, initial_status, now)
+    }
+
+    /// Atomically submit a keyed control plan inside one BEGIN IMMEDIATE
+    /// idempotency transaction.
+    pub fn submit_control_plan_idempotent(
+        &self,
+        principal: &CommunicationPrincipal,
+        input: &NewControlPlan,
+        initial_status: ControlPlanApprovalStatus,
+        idempotency_key: &str,
+        request: &serde_json::Value,
+        now: i64,
+    ) -> anyhow::Result<crate::ControlPlaneIdempotencyOutcome> {
+        validate_communication_principal(principal)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code(), error.message()))?;
+        self.run_control_plane_idempotent_operation(
+            &principal.digest,
+            "submit_control_plan",
+            idempotency_key,
+            request,
+            now,
+            |tx| {
+                let record =
+                    create_plan_with_status_in_tx(tx, principal, input, initial_status, now)?;
+                let projected = if record.approval_status == ControlPlanApprovalStatus::Draft {
+                    "draft"
+                } else {
+                    "planned"
+                };
+                let response_json = serde_json::json!({
+                    "plan_id": record.plan_id,
+                    "goal_id": record.goal_id,
+                    "goal_revision": record.goal_revision,
+                    "approval_status": record.approval_status.as_str(),
+                    "projected_state": projected,
+                    "replayed": false,
+                })
+                .to_string();
+                Ok(crate::ControlPlaneIdempotentResponse {
+                    resource_id: record.plan_id,
+                    response_json,
+                })
+            },
+        )
     }
 
     pub fn get_control_plan(&self, plan_id: &str) -> anyhow::Result<Option<ControlPlanRecord>> {
@@ -615,6 +672,88 @@ impl Database {
         self.create_plan_approval(&input, &binding, now)
     }
 
+    /// Atomically create a keyed plan approval row in one BEGIN IMMEDIATE
+    /// idempotency transaction (replay/conflict never double-execute).
+    pub fn request_control_plan_approval_idempotent(
+        &self,
+        principal: &CommunicationPrincipal,
+        plan_id: &str,
+        expires_at: i64,
+        idempotency_key: &str,
+        request: &serde_json::Value,
+        now: i64,
+    ) -> anyhow::Result<crate::ControlPlaneIdempotencyOutcome> {
+        validate_communication_principal(principal)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code(), error.message()))?;
+        self.run_control_plane_idempotent_operation(
+            &principal.digest,
+            "request_control_plan_approval",
+            idempotency_key,
+            request,
+            now.saturating_mul(1000),
+            |tx| {
+                let plan = load_control_plan(tx, plan_id)?
+                    .ok_or_else(|| anyhow::anyhow!("control_plan_not_found"))?;
+                if plan.owner_principal_kind != principal.kind
+                    || plan.owner_principal_digest != principal.digest
+                {
+                    anyhow::bail!("control_plan_not_found");
+                }
+                if plan.approval_status != ControlPlanApprovalStatus::Planned {
+                    anyhow::bail!("control_plan_not_planned");
+                }
+                let project_bindings = parse_project_bindings(&plan.project_bindings_json)?;
+                let binding = PlanApprovalOriginBinding {
+                    plan_id: plan.plan_id.clone(),
+                    goal_id: plan.goal_id.clone(),
+                    goal_revision: plan.goal_revision as u64,
+                    plan_spec_sha256: plan.plan_spec_sha256.clone(),
+                    project_bindings: project_bindings.clone(),
+                };
+                let recomputed = sha256_hex(plan.plan_spec_json.as_bytes());
+                if recomputed != plan.plan_spec_sha256 {
+                    anyhow::bail!("control_plan_spec_hash_mismatch");
+                }
+                let input = NewOriginApproval {
+                    requester_principal: format!("{}:{}", principal.kind, principal.digest),
+                    project: project_bindings
+                        .first()
+                        .map(|binding| binding.project_id.clone()),
+                    tool_name: "control_plan_approval".to_string(),
+                    risk_class: HighRiskClass::SecurityPolicyMutation,
+                    action_summary: format!(
+                        "Approve control plan {} for goal {} revision {}",
+                        plan.plan_id, plan.goal_id, plan.goal_revision
+                    ),
+                    execution_binding_hash: plan.plan_spec_sha256.clone(),
+                    policy_epoch: project_bindings
+                        .first()
+                        .map(|binding| binding.policy_epoch)
+                        .unwrap_or(0),
+                    workflow_session_id: None,
+                    agent_task_id: None,
+                    agent_task_attempt_id: None,
+                    control_plan_id: Some(plan.plan_id.clone()),
+                    expires_at,
+                };
+                let stored = Database::create_plan_approval_in_tx(tx, &input, &binding, now)?;
+                let response_json = serde_json::json!({
+                    "plan_id": plan_id,
+                    "approval_id": stored.record.approval_id,
+                    "approval_origin": stored.approval_origin.as_str(),
+                    "status": "pending",
+                    "expires_at": stored.record.expires_at,
+                    "projected_state": "awaiting_approval",
+                    "replayed": false,
+                })
+                .to_string();
+                Ok(crate::ControlPlaneIdempotentResponse {
+                    resource_id: stored.record.approval_id,
+                    response_json,
+                })
+            },
+        )
+    }
     /// Approves and atomically materializes a Planned ControlPlan inside the
     /// caller's `BEGIN IMMEDIATE` transaction. Re-verifies the stored plan spec
     /// hash, goal lifecycle/revision, and every bound project's policy epoch.
@@ -1342,5 +1481,132 @@ mod tests {
         let planned = db2.get_control_plan(&plan2.plan_id).unwrap().unwrap();
         assert_eq!(planned.approval_status, ControlPlanApprovalStatus::Planned);
         assert_eq!(planned.pending_approval_id, None);
+    }
+
+    #[test]
+    fn legacy_goal_without_plans_or_tasks_still_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("legacy-goal.db")).unwrap();
+        let owner = principal();
+        let goal_id = create_goal(&db, &owner);
+        let completed = db
+            .update_goal_at(
+                &owner,
+                &goal_id,
+                1,
+                crate::goal::GoalPatch {
+                    lifecycle: Some(crate::goal::GoalLifecycle::Completed),
+                    ..Default::default()
+                },
+                "legacy-complete",
+                500,
+            )
+            .unwrap()
+            .goal;
+        assert_eq!(
+            completed.summary.lifecycle,
+            crate::goal::GoalLifecycle::Completed
+        );
+    }
+
+    #[test]
+    fn draft_or_planned_control_plan_blocks_goal_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("goal-plan-gate.db")).unwrap();
+        let owner = principal();
+        let goal_id = create_goal(&db, &owner);
+        let draft = db
+            .submit_control_plan(
+                &owner,
+                &new_plan(&goal_id, 1),
+                ControlPlanApprovalStatus::Draft,
+                20,
+            )
+            .unwrap();
+        let error = db
+            .update_goal_at(
+                &owner,
+                &goal_id,
+                1,
+                crate::goal::GoalPatch {
+                    lifecycle: Some(crate::goal::GoalLifecycle::Completed),
+                    ..Default::default()
+                },
+                "complete-with-draft",
+                30,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "goal_control_plan_incomplete");
+        db.cancel_control_plan(&draft.plan_id, "cancelled", 40)
+            .unwrap();
+        let completed = db
+            .update_goal_at(
+                &owner,
+                &goal_id,
+                1,
+                crate::goal::GoalPatch {
+                    lifecycle: Some(crate::goal::GoalLifecycle::Completed),
+                    ..Default::default()
+                },
+                "complete-after-cancel",
+                50,
+            )
+            .unwrap();
+        assert_eq!(
+            completed.goal.summary.lifecycle,
+            crate::goal::GoalLifecycle::Completed
+        );
+    }
+
+    #[test]
+    fn active_materialized_control_tasks_block_goal_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("goal-task-gate.db")).unwrap();
+        let owner = principal();
+        let goal_id = create_goal(&db, &owner);
+        db.upsert_project_security_policy(
+            "demo",
+            &webcodex_core::security_plane::ProjectSecurityPolicy::default(),
+            "operator",
+            20,
+        )
+        .unwrap();
+        let plan = db
+            .submit_control_plan(
+                &owner,
+                &new_plan(&goal_id, 1),
+                ControlPlanApprovalStatus::Planned,
+                30,
+            )
+            .unwrap();
+        let approval = db
+            .request_control_plan_approval(&owner, &plan.plan_id, 1000, 31)
+            .unwrap();
+        db.decide_plan_approval(
+            &approval.record.approval_id,
+            true,
+            "local_operator:local",
+            "local_operator_session",
+            "desktop_local",
+            Some("127.0.0.1"),
+            Some("approved"),
+            32,
+        )
+        .unwrap()
+        .unwrap();
+        let error = db
+            .update_goal_at(
+                &owner,
+                &goal_id,
+                1,
+                crate::goal::GoalPatch {
+                    lifecycle: Some(crate::goal::GoalLifecycle::Completed),
+                    ..Default::default()
+                },
+                "complete-with-ready-tasks",
+                40,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "goal_control_tasks_incomplete");
     }
 }

@@ -395,7 +395,9 @@ fn load_owned_task(
             "SELECT task_id, assignee_agent_id, title, instruction,
                     source_conversation_id, source_message_id, referenced_project_id,
                     state, latest_attempt_id, created_at_unix_ms, updated_at_unix_ms,
-                    terminal_at_unix_ms, cancel_requested_at_unix_ms
+                    terminal_at_unix_ms, cancel_requested_at_unix_ms,
+                    plan_id, verification_required, require_independent_review,
+                    verification_evidence_id, dispatch_reconciled_generation, max_attempts
              FROM wc_agent_tasks
              WHERE task_id = ?1 AND owner_principal_kind = ?2 AND owner_principal_digest = ?3",
             params![task_id, principal.kind, principal.digest],
@@ -414,6 +416,12 @@ fn load_owned_task(
                     row.get::<_, i64>(10)?,
                     row.get::<_, Option<i64>>(11)?,
                     row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, i64>(14)? != 0,
+                    row.get::<_, i64>(15)? != 0,
+                    row.get::<_, Option<String>>(16)?,
+                    row.get::<_, i64>(17)?,
+                    row.get::<_, i64>(18)?,
                 ))
             },
         )
@@ -445,6 +453,12 @@ fn load_owned_task(
                 updated_at_unix_ms: row.10,
                 terminal_at_unix_ms: row.11,
                 cancel_requested_at_unix_ms: row.12,
+                plan_id: row.13.clone(),
+                verification_required: row.14,
+                require_independent_review: row.15,
+                verification_evidence_id: row.16.clone(),
+                dispatch_reconciled_generation: row.17,
+                max_attempts: row.18,
                 latest_attempt: None,
                 latest_coding_run: None,
                 latest_endpoint_execution: None,
@@ -468,6 +482,12 @@ fn load_owned_task(
         updated_at_unix_ms: row.10,
         terminal_at_unix_ms: row.11,
         cancel_requested_at_unix_ms: row.12,
+        plan_id: row.13,
+        verification_required: row.14,
+        require_independent_review: row.15,
+        verification_evidence_id: row.16,
+        dispatch_reconciled_generation: row.17,
+        max_attempts: row.18,
         latest_attempt: Some(latest_attempt),
         latest_coding_run,
         latest_endpoint_execution,
@@ -489,7 +509,7 @@ fn load_attempt_for_task(
         "SELECT attempt_id, task_id, attempt_number, assignee_agent_id, state,
                 lease_expires_at_unix_ms, attempt_fence, attempt_controller_generation,
                 created_at_unix_ms, started_at_unix_ms, terminal_at_unix_ms,
-                terminal_result, terminal_reason
+                terminal_result, terminal_reason, input_wait_message_id
          FROM wc_agent_task_attempts
          WHERE attempt_id = ?1 AND task_id = ?2",
         params![attempt_id, task_id],
@@ -508,6 +528,7 @@ fn load_attempt_for_task(
                 terminal_at_unix_ms: row.get(10)?,
                 terminal_result: row.get(11)?,
                 terminal_reason: row.get(12)?,
+                input_wait_message_id: row.get(13)?,
             })
         },
     )
@@ -898,6 +919,539 @@ pub(crate) fn replace_agent_task_attempt_controller_in_transaction(
             )
         })?;
     Ok(attempt.record(now))
+}
+
+fn require_plan_fence_in_tx(
+    conn: &Connection,
+    task: &StoredTask,
+    _now: i64,
+) -> Result<(), CommunicationStoreError> {
+    // Recovery resets dispatch_reconciled_generation to 0 after lease expiry
+    // for EVERY task (including legacy plan_id IS NULL rows). No dispatch or
+    // completion fence may proceed until the pre-fence reconciliation proof
+    // increments it again.
+    if task.dispatch_reconciled_generation <= 0 {
+        return Err(CommunicationStoreError::new(
+            "plan_dispatch_unreconciled",
+            "AgentTask dispatch generation has not been reconciled",
+        ));
+    }
+    let Some(plan_id) = task.plan_id.as_deref() else {
+        return Ok(());
+    };
+    let row = conn
+        .query_row(
+            "SELECT p.approval_status, p.goal_revision, p.project_bindings_json,
+                    g.lifecycle, g.revision
+             FROM wc_control_plans p
+             JOIN wc_goals g ON g.goal_id = p.goal_id
+             WHERE p.plan_id = ?1",
+            [plan_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(store_error)?;
+    let Some((approval_status, plan_goal_revision, bindings_json, lifecycle, goal_revision)) = row
+    else {
+        return Err(CommunicationStoreError::new(
+            "plan_approval_unmet",
+            "AgentTask control plan no longer exists",
+        ));
+    };
+    if approval_status != "approved" {
+        return Err(CommunicationStoreError::new(
+            "plan_approval_unmet",
+            "AgentTask control plan is not approved",
+        ));
+    }
+    if lifecycle != "active" || goal_revision != plan_goal_revision {
+        return Err(CommunicationStoreError::new(
+            "plan_approval_unmet",
+            "AgentTask control plan Goal revision or lifecycle no longer matches",
+        ));
+    }
+    let bindings: Vec<webcodex_core::control_plane::ControlPlanProjectBinding> =
+        serde_json::from_str(&bindings_json).map_err(|error| {
+            CommunicationStoreError::new(
+                "plan_approval_unmet",
+                format!("Control plan project bindings are corrupt: {error}"),
+            )
+        })?;
+    for binding in bindings {
+        let epoch: Option<i64> = conn
+            .query_row(
+                "SELECT policy_epoch FROM project_security_policies WHERE project = ?1",
+                [binding.project_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        let Some(epoch) = epoch else {
+            return Err(CommunicationStoreError::new(
+                "plan_approval_unmet",
+                "Control plan Project security policy epoch is missing",
+            ));
+        };
+        if epoch < 0 || epoch as u64 != binding.policy_epoch {
+            return Err(CommunicationStoreError::new(
+                "plan_approval_unmet",
+                "Control plan Project security policy epoch changed",
+            ));
+        }
+    }
+    if !crate::task_dependencies::dependencies_satisfied_in_tx(conn, &task.task_id)
+        .map_err(|error| CommunicationStoreError::new("task_dependencies_unmet", error.to_string()))?
+    {
+        return Err(CommunicationStoreError::new(
+            "task_dependencies_unmet",
+            "AgentTask dependencies are not satisfied",
+        ));
+    }
+    Ok(())
+}
+
+fn require_verification_gate_for_completion(
+    conn: &Connection,
+    task: &StoredTask,
+    attempt_id: &str,
+    attempt_fence: &str,
+) -> Result<(), CommunicationStoreError> {
+    if !task.verification_required && !task.require_independent_review {
+        return Ok(());
+    }
+    let Some(evidence_id) = task.verification_evidence_id.as_deref() else {
+        return Err(CommunicationStoreError::new(
+            if task.require_independent_review && !task.verification_required {
+                "independent_review_required_unmet"
+            } else {
+                "verification_required_unmet"
+            },
+            "AgentTask requires passing verification evidence before completion",
+        ));
+    };
+    let evidence = conn
+        .query_row(
+            "SELECT snapshot_algorithm, completeness, verdict,
+                    pre_head_sha, post_head_sha,
+                    pre_tree_snapshot_sha256, post_tree_snapshot_sha256,
+                    live_head_sha, live_tree_snapshot_sha256,
+                    run_id, lease_id, reviewer_agent_id, reviewer_verdict
+             FROM wc_task_verification_evidence
+             WHERE evidence_id = ?1 AND task_id = ?2 AND attempt_id = ?3
+               AND attempt_fence = ?4",
+            params![evidence_id, task.task_id, attempt_id, attempt_fence],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, String>(12)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(store_error)?;
+    let Some((
+        algorithm,
+        completeness,
+        verdict,
+        pre_head_sha,
+        post_head_sha,
+        pre_tree_sha,
+        post_tree_sha,
+        live_head_sha,
+        live_tree_sha,
+        run_id,
+        evidence_lease_id,
+        reviewer_agent_id,
+        reviewer_verdict,
+    )) = evidence
+    else {
+        return Err(CommunicationStoreError::new(
+            "verification_required_unmet",
+            "AgentTask requires passing complete verification evidence bound to this attempt",
+        ));
+    };
+    if algorithm != "wc-verify-tree-v1"
+        || completeness != "complete"
+        || verdict != "passed"
+        || pre_head_sha != post_head_sha
+        || pre_tree_sha != post_tree_sha
+        || live_head_sha
+            .as_deref()
+            .is_some_and(|live| live != post_head_sha)
+        || live_tree_sha
+            .as_deref()
+            .is_some_and(|live| live != post_tree_sha)
+    {
+        return Err(CommunicationStoreError::new(
+            "verification_required_unmet",
+            "AgentTask verification evidence is incomplete, stale, or not bound to the current tree",
+        ));
+    }
+    let lease: Option<(String, String)> = conn
+        .query_row(
+            "SELECT lease_id, state FROM wc_task_worktree_leases
+             WHERE attempt_id = ?1 ORDER BY created_at_unix_ms DESC, lease_id DESC LIMIT 1",
+            [attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(store_error)?;
+    if let Some((lease_id, state)) = lease {
+        if !matches!(
+            state.as_str(),
+            "verifying_quiesced" | "integrating" | "released" | "removed"
+        ) || evidence_lease_id.as_deref() != Some(lease_id.as_str())
+            || live_head_sha.as_deref() != Some(post_head_sha.as_str())
+            || live_tree_sha.as_deref() != Some(post_tree_sha.as_str())
+        {
+            return Err(CommunicationStoreError::new(
+                "verification_required_unmet",
+                "Managed worktree verification evidence must bind the quiesced lease and live snapshot",
+            ));
+        }
+    } else if live_head_sha
+        .as_deref()
+        .is_some_and(|live| live != post_head_sha)
+        || live_tree_sha
+            .as_deref()
+            .is_some_and(|live| live != post_tree_sha)
+    {
+        return Err(CommunicationStoreError::new(
+            "verification_required_unmet",
+            "Verification live snapshot does not match the post snapshot",
+        ));
+    }
+    if let Some(run_id) = run_id.as_deref() {
+        let bound: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM wc_agent_task_coding_runs
+                 WHERE run_id = ?1 AND task_id = ?2 AND attempt_id = ?3",
+                params![run_id, task.task_id, attempt_id],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if bound == 0 {
+            return Err(CommunicationStoreError::new(
+                "verification_required_unmet",
+                "Verification run does not belong to this AgentTaskAttempt",
+            ));
+        }
+    }
+    let active_runs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM wc_agent_task_coding_runs
+             WHERE task_id = ?1 AND attempt_id = ?2
+               AND dispatch_state != 'terminal'
+               AND (last_observed_run_state IS NULL
+                    OR last_observed_run_state NOT IN ('completed', 'failed', 'cancelled'))",
+            params![task.task_id, attempt_id],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    if active_runs > 0 {
+        return Err(CommunicationStoreError::new(
+            "agent_task_execution_active",
+            "An active non-terminal CodingAgentRun is still running for this attempt",
+        ));
+    }
+    if task.require_independent_review {
+        let reviewer_valid = reviewer_agent_id
+            .as_deref()
+            .is_some_and(|reviewer| {
+                !reviewer.trim().is_empty() && reviewer != task.assignee_agent_id.as_deref().unwrap_or("")
+            })
+            && reviewer_verdict == "approved";
+        if !reviewer_valid {
+            return Err(CommunicationStoreError::new(
+                "independent_review_required_unmet",
+                "AgentTask requires an independent reviewer approval before completion",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Database {
+    pub fn attach_agent_task_verification_evidence(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        attempt_id: &str,
+        assignee_agent_id: &str,
+        attempt_fence: &str,
+        attempt_controller_generation: i64,
+        evidence_id: &str,
+        now: Option<i64>,
+    ) -> Result<AgentTaskDetail, CommunicationStoreError> {
+        let authority = AttemptAuthority::validated(
+            principal,
+            task_id,
+            attempt_id,
+            assignee_agent_id,
+            attempt_fence,
+            attempt_controller_generation,
+        )?;
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let now = now.unwrap_or_else(now_unix_ms);
+        let mut task = load_owned_task(&transaction, principal, task_id, now)?;
+        let _attempt = require_current_attempt(&transaction, &task, authority, now)?;
+        let evidence_ok: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM wc_task_verification_evidence
+                 WHERE evidence_id = ?1 AND task_id = ?2 AND attempt_id = ?3
+                   AND attempt_fence = ?4
+                   AND verdict = 'passed' AND completeness = 'complete'
+                   AND snapshot_algorithm = 'wc-verify-tree-v1'
+                   AND pre_head_sha = post_head_sha
+                   AND pre_tree_snapshot_sha256 = post_tree_snapshot_sha256
+                   AND (live_head_sha IS NULL OR live_head_sha = post_head_sha)
+                   AND (live_tree_snapshot_sha256 IS NULL OR live_tree_snapshot_sha256 = post_tree_snapshot_sha256)
+                   AND (?5 = 0 OR (reviewer_agent_id IS NOT NULL AND reviewer_agent_id != ?6 AND reviewer_verdict = 'approved'))",
+                params![
+                    evidence_id,
+                    task_id,
+                    attempt_id,
+                    attempt_fence,
+                    if task.require_independent_review { 1 } else { 0 },
+                    task.assignee_agent_id
+                ],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if evidence_ok == 0 {
+            return Err(CommunicationStoreError::new(
+                "verification_evidence_unmet",
+                "Verification evidence is missing or does not bind to this attempt",
+            ));
+        }
+        transaction
+            .execute(
+                "UPDATE wc_agent_tasks
+                 SET verification_evidence_id = ?2, updated_at_unix_ms = MAX(updated_at_unix_ms, ?3)
+                 WHERE task_id = ?1",
+                params![task_id, evidence_id, now],
+            )
+            .map_err(store_error)?;
+        task.verification_evidence_id = Some(evidence_id.to_string());
+        task.updated_at_unix_ms = task.updated_at_unix_ms.max(now);
+        let detail = task.detail(now);
+        transaction.commit().map_err(store_error)?;
+        Ok(detail)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn park_agent_task_for_input(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        attempt_id: &str,
+        assignee_agent_id: &str,
+        attempt_fence: &str,
+        attempt_controller_generation: i64,
+        input_wait_message_id: &str,
+        now: Option<i64>,
+    ) -> Result<AgentTaskDetail, CommunicationStoreError> {
+        let authority = AttemptAuthority::validated(
+            principal,
+            task_id,
+            attempt_id,
+            assignee_agent_id,
+            attempt_fence,
+            attempt_controller_generation,
+        )?;
+        if input_wait_message_id.trim().is_empty() {
+            return Err(CommunicationStoreError::new(
+                "invalid_input_wait_message_id",
+                "input_wait_message_id must not be empty",
+            ));
+        }
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let now = now.unwrap_or_else(now_unix_ms);
+        let mut task = load_owned_task(&transaction, principal, task_id, now)?;
+        let _attempt = require_current_attempt(&transaction, &task, authority, now)?;
+        let message_exists: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM wc_conversation_messages m
+                 JOIN wc_conversations c ON c.conversation_id = m.conversation_id
+                 WHERE m.message_id = ?1
+                   AND c.created_by_principal_kind = ?2
+                   AND c.created_by_principal_digest = ?3",
+                params![input_wait_message_id, principal.kind, principal.digest],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if message_exists == 0 {
+            return Err(CommunicationStoreError::new(
+                "input_wait_message_not_found",
+                "input_wait_message_id does not reference a Conversation Message",
+            ));
+        }
+        transaction
+            .execute(
+                "UPDATE wc_agent_task_attempts SET input_wait_message_id = ?2 WHERE attempt_id = ?1",
+                params![attempt_id, input_wait_message_id],
+            )
+            .map_err(store_error)?;
+        transaction
+            .execute(
+                "INSERT INTO wc_control_transitions
+                 (task_id, attempt_id, attempt_fence, from_state, to_state, current_phase, actor, created_at_unix_ms)
+                 VALUES (?1, ?2, ?3, 'running', 'awaiting_input', 'input_wait', 'control_plane', ?4)",
+                params![task_id, attempt_id, attempt_fence, now],
+            )
+            .map_err(store_error)?;
+        transaction
+            .execute(
+                "UPDATE wc_agent_tasks SET updated_at_unix_ms = MAX(updated_at_unix_ms, ?2) WHERE task_id = ?1",
+                params![task_id, now],
+            )
+            .map_err(store_error)?;
+        if let Some(attempt) = task.latest_attempt.as_mut() {
+            attempt.input_wait_message_id = Some(input_wait_message_id.to_string());
+        }
+        task.updated_at_unix_ms = task.updated_at_unix_ms.max(now);
+        let detail = task.detail(now);
+        transaction.commit().map_err(store_error)?;
+        Ok(detail)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_agent_task_from_input(
+        &self,
+        principal: &CommunicationPrincipal,
+        task_id: &str,
+        attempt_id: &str,
+        assignee_agent_id: &str,
+        attempt_fence: &str,
+        attempt_controller_generation: i64,
+        now: Option<i64>,
+    ) -> Result<AgentTaskDetail, CommunicationStoreError> {
+        let authority = AttemptAuthority::validated(
+            principal,
+            task_id,
+            attempt_id,
+            assignee_agent_id,
+            attempt_fence,
+            attempt_controller_generation,
+        )?;
+        let mut conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let now = now.unwrap_or_else(now_unix_ms);
+        let mut task = load_owned_task(&transaction, principal, task_id, now)?;
+        let attempt = require_current_attempt(&transaction, &task, authority, now)?;
+        if attempt.input_wait_message_id.is_none() {
+            return Err(CommunicationStoreError::new(
+                "agent_task_not_awaiting_input",
+                "AgentTaskAttempt is not parked awaiting input",
+            ));
+        }
+        transaction
+            .execute(
+                "UPDATE wc_agent_task_attempts SET input_wait_message_id = NULL WHERE attempt_id = ?1",
+                [attempt_id],
+            )
+            .map_err(store_error)?;
+        transaction
+            .execute(
+                "INSERT INTO wc_control_transitions
+                 (task_id, attempt_id, attempt_fence, from_state, to_state, current_phase, actor, created_at_unix_ms)
+                 VALUES (?1, ?2, ?3, 'awaiting_input', 'running', 'resume', 'control_plane', ?4)",
+                params![task_id, attempt_id, attempt_fence, now],
+            )
+            .map_err(store_error)?;
+        transaction
+            .execute(
+                "UPDATE wc_agent_tasks SET updated_at_unix_ms = MAX(updated_at_unix_ms, ?2) WHERE task_id = ?1",
+                params![task_id, now],
+            )
+            .map_err(store_error)?;
+        if let Some(attempt) = task.latest_attempt.as_mut() {
+            attempt.input_wait_message_id = None;
+        }
+        task.updated_at_unix_ms = task.updated_at_unix_ms.max(now);
+        let detail = task.detail(now);
+        transaction.commit().map_err(store_error)?;
+        Ok(detail)
+    }
+
+    pub fn enqueue_ready_task(&self, task_id: &str, now: i64) -> anyhow::Result<bool> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let updated = conn.execute(
+            "UPDATE wc_agent_tasks SET queued_at_unix_ms = ?2, updated_at_unix_ms = MAX(updated_at_unix_ms, ?2)
+             WHERE task_id = ?1 AND state = 'ready' AND queued_at_unix_ms IS NULL",
+            params![task_id, now],
+        )?;
+        Ok(updated == 1)
+    }
+
+    pub fn dequeue_task(&self, task_id: &str, now: i64) -> anyhow::Result<bool> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let updated = conn.execute(
+            "UPDATE wc_agent_tasks SET queued_at_unix_ms = NULL, updated_at_unix_ms = MAX(updated_at_unix_ms, ?2)
+             WHERE task_id = ?1 AND queued_at_unix_ms IS NOT NULL",
+            params![task_id, now],
+        )?;
+        Ok(updated == 1)
+    }
+
+    pub fn reset_dispatch_reconciled_generation(
+        &self,
+        task_id: &str,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let updated = conn.execute(
+            "UPDATE wc_agent_tasks SET dispatch_reconciled_generation = 0,
+                    updated_at_unix_ms = MAX(updated_at_unix_ms, ?2)
+             WHERE task_id = ?1",
+            params![task_id, now],
+        )?;
+        Ok(updated == 1)
+    }
+
+    pub fn increment_dispatch_reconciled_generation(
+        &self,
+        task_id: &str,
+        expected_generation: i64,
+        now: i64,
+    ) -> anyhow::Result<bool> {
+        let conn = self.lock_connection(crate::StoreDomain::AgentTask);
+        let updated = conn.execute(
+            "UPDATE wc_agent_tasks
+             SET dispatch_reconciled_generation = dispatch_reconciled_generation + 1,
+                 updated_at_unix_ms = MAX(updated_at_unix_ms, ?3)
+             WHERE task_id = ?1 AND dispatch_reconciled_generation = ?2",
+            params![task_id, expected_generation, now],
+        )?;
+        Ok(updated == 1)
+    }
 }
 
 fn task_terminal_error() -> CommunicationStoreError {

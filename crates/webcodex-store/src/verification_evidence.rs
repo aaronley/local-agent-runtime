@@ -128,6 +128,7 @@ fn parse_verdict(value: &str, index: usize) -> rusqlite::Result<VerificationVerd
 fn parse_reviewer_verdict(value: &str, index: usize) -> rusqlite::Result<ReviewerVerdict> {
     match value {
         "none" => Ok(ReviewerVerdict::None),
+        "pending" => Ok(ReviewerVerdict::Pending),
         "approved" => Ok(ReviewerVerdict::Approved),
         "changes_requested" => Ok(ReviewerVerdict::ChangesRequested),
         "blocked" => Ok(ReviewerVerdict::Blocked),
@@ -243,6 +244,26 @@ impl Database {
             "validation_summary_json",
             65_536,
         )?;
+        if input.verdict == webcodex_core::control_plane::VerificationVerdict::Passed {
+            if input.completeness
+                != webcodex_core::control_plane::VerificationSnapshotCompleteness::Complete
+                || input.pre_head_sha != input.post_head_sha
+                || input.pre_tree_snapshot_sha256 != input.post_tree_snapshot_sha256
+            {
+                anyhow::bail!("verification_evidence_passed_requires_complete_matching_snapshots");
+            }
+            if input
+                .live_head_sha
+                .as_deref()
+                .is_some_and(|live| live != input.post_head_sha)
+                || input
+                    .live_tree_snapshot_sha256
+                    .as_deref()
+                    .is_some_and(|live| live != input.post_tree_snapshot_sha256)
+            {
+                anyhow::bail!("verification_evidence_live_snapshot_mismatch");
+            }
+        }
         let mut conn = self.lock_connection(StoreDomain::Core);
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt_binding: Option<(String, String)> = transaction
@@ -428,6 +449,46 @@ mod tests {
             reviewer_agent_id: reviewer.map(str::to_string),
             reviewer_verdict: ReviewerVerdict::None,
         }
+    }
+
+    #[test]
+    fn passed_evidence_requires_complete_matching_live_snapshots_and_pending_review_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("evidence-passed.db")).unwrap();
+        seed_task(&db, "task-passed", Some("agent-owner"));
+        let mut incomplete = evidence("task-passed", None);
+        incomplete.completeness = VerificationSnapshotCompleteness::Incomplete;
+        assert!(db
+            .record_verification_evidence(&incomplete, 100)
+            .unwrap_err()
+            .to_string()
+            .contains("verification_evidence_passed_requires_complete_matching_snapshots"));
+
+        let mut mismatched = evidence("task-passed", None);
+        mismatched.post_tree_snapshot_sha256 = "c".repeat(64);
+        assert!(db
+            .record_verification_evidence(&mismatched, 101)
+            .unwrap_err()
+            .to_string()
+            .contains("verification_evidence_passed_requires_complete_matching_snapshots"));
+
+        let mut live_mismatch = evidence("task-passed", None);
+        live_mismatch.live_head_sha = Some("d".repeat(40));
+        assert!(db
+            .record_verification_evidence(&live_mismatch, 102)
+            .unwrap_err()
+            .to_string()
+            .contains("verification_evidence_live_snapshot_mismatch"));
+
+        let mut pending_review = evidence("task-passed", None);
+        pending_review.reviewer_verdict = ReviewerVerdict::Pending;
+        pending_review.live_head_sha = Some("a".repeat(40));
+        pending_review.live_tree_snapshot_sha256 = Some("b".repeat(64));
+        let stored = db
+            .record_verification_evidence(&pending_review, 103)
+            .unwrap();
+        assert_eq!(stored.reviewer_verdict, ReviewerVerdict::Pending);
+        assert_eq!(stored.verdict, VerificationVerdict::Passed);
     }
 
     #[test]

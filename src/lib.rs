@@ -21,6 +21,7 @@ mod audit_http;
 mod auth;
 mod client_window;
 mod config;
+pub mod control_plane;
 mod project_quality_policy;
 
 mod console_web;
@@ -390,6 +391,13 @@ explicitly allow remote shared-key auth."
     );
     let config = Arc::new(config);
     let db = Arc::new(db);
+    // Autonomous control-plane runtime starts ONLY after this process owns
+    // the single-server durable guard. `open` alone never starts background
+    // dispatch or recovery; the kill switch keeps explicit APIs available.
+    let control_plane_runtime = crate::control_plane::ControlPlaneRuntime::new(
+        db.clone(),
+        crate::control_plane::ControlPlaneConfig::from_env(),
+    );
     if config::env_flag("WEBCODEX_MCP_EVENTS_ENABLED") == Some(true) {
         db.enable_events();
     }
@@ -435,6 +443,7 @@ explicitly allow remote shared-key auth."
             .with_memory_database(db.clone())
             .with_project_reference_database(db.clone())
             .with_communication_database(db.clone())
+            .with_control_plane_runtime(control_plane_runtime.clone())
             .with_job_terminal_attention(db.clone(), job_terminal_continuations)
             .with_session_database(config.db_path(), &config.session_ledger_path())?
             .with_persistent_coding_agent_observation_state(&runtime_state_dir)
@@ -449,6 +458,7 @@ explicitly allow remote shared-key auth."
             tool_runtime_builder.with_activity_recorder(Arc::new(activity_store));
     }
     let tool_runtime = Arc::new(tool_runtime_builder);
+    let _control_plane_tasks = control_plane_runtime.spawn_background();
     if db.events_enabled() {
         mcp::events::start(Arc::downgrade(&tool_runtime), config.oauth2.clone());
     }
@@ -911,7 +921,7 @@ explicitly allow remote shared-key auth."
         )
         .map_err(std::io::Error::other)?;
     }
-    server_shutdown::serve_until_termination(
+    let serve_result = server_shutdown::serve_until_termination(
         Server::new(acceptor),
         router,
         shutdown_coordinator,
@@ -920,7 +930,12 @@ explicitly allow remote shared-key auth."
         service_stop,
         tunnels,
     )
-    .await?;
+    .await;
+    control_plane_runtime.shutdown();
+    for task in _control_plane_tasks {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    }
+    serve_result?;
     #[cfg(target_os = "macos")]
     if let Some(log) = service_log.as_mut() {
         log.stopped().map_err(std::io::Error::other)?;

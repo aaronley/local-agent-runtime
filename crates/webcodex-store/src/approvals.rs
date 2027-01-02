@@ -1235,6 +1235,20 @@ impl Database {
         now: i64,
     ) -> anyhow::Result<StoredApprovalRecord> {
         validate_new_origin_input(input, now)?;
+        let mut conn = self.lock_connection(StoreDomain::Core);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stored = Self::create_plan_approval_in_tx(&tx, input, binding, now)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    pub(crate) fn create_plan_approval_in_tx(
+        tx: &Transaction<'_>,
+        input: &NewOriginApproval,
+        binding: &PlanApprovalOriginBinding,
+        now: i64,
+    ) -> anyhow::Result<StoredApprovalRecord> {
+        validate_new_origin_input(input, now)?;
         if binding.plan_id.trim().is_empty()
             || binding.goal_id.trim().is_empty()
             || binding.goal_revision == 0
@@ -1249,8 +1263,6 @@ impl Database {
         }
         let (binding_json, binding_sha256) =
             serialize_origin_binding(ApprovalOrigin::PlanApproval, binding)?;
-        let mut conn = self.lock_connection(StoreDomain::Core);
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let plan: Option<(String, i64, String, String, Option<String>)> = tx
             .query_row(
                 "SELECT goal_id, goal_revision, plan_spec_sha256, approval_status, pending_approval_id
@@ -1282,10 +1294,10 @@ impl Database {
             anyhow::bail!("control_plan_not_awaiting_approval");
         }
         if let Some(existing_id) = pending_approval_id.as_deref() {
-            handle_existing_pending_approval_in_tx(&tx, existing_id, now)?;
+            handle_existing_pending_approval_in_tx(tx, existing_id, now)?;
         }
         let approval_id = insert_origin_approval_row(
-            &tx,
+            tx,
             input,
             ApprovalOrigin::PlanApproval,
             Some(binding.plan_id.clone()),
@@ -1294,15 +1306,12 @@ impl Database {
             now,
         )?;
         Database::link_control_plan_pending_approval_in_tx(
-            &tx,
+            tx,
             &binding.plan_id,
             &approval_id,
             now.saturating_mul(1000),
         )?;
-        let stored = load_stored_approval(&tx, &approval_id)?
-            .ok_or_else(|| anyhow::anyhow!("approval_not_found"))?;
-        tx.commit()?;
-        Ok(stored)
+        load_stored_approval(tx, &approval_id)?.ok_or_else(|| anyhow::anyhow!("approval_not_found"))
     }
 
     pub fn create_acp_permission_approval(
@@ -1373,6 +1382,20 @@ impl Database {
         now: i64,
     ) -> anyhow::Result<StoredApprovalRecord> {
         validate_new_origin_input(input, now)?;
+        let mut conn = self.lock_connection(StoreDomain::Core);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stored = Self::create_budget_topup_approval_in_tx(&tx, input, binding, now)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    pub(crate) fn create_budget_topup_approval_in_tx(
+        tx: &Transaction<'_>,
+        input: &NewOriginApproval,
+        binding: &BudgetTopupOriginBinding,
+        now: i64,
+    ) -> anyhow::Result<StoredApprovalRecord> {
+        validate_new_origin_input(input, now)?;
         if binding.budget_id.trim().is_empty()
             || binding.scope_id.trim().is_empty()
             || binding.cap_delta == 0
@@ -1384,8 +1407,6 @@ impl Database {
         }
         let (binding_json, binding_sha256) =
             serialize_origin_binding(ApprovalOrigin::BudgetTopup, binding)?;
-        let mut conn = self.lock_connection(StoreDomain::Core);
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let budget: Option<(String, String, Option<String>, String, Option<String>)> = tx
             .query_row(
                 "SELECT scope_kind, scope_id, attempt_id, status, pending_topup_approval_id
@@ -1418,10 +1439,10 @@ impl Database {
             anyhow::bail!("budget_not_exhausted");
         }
         if let Some(existing_id) = pending_topup_approval_id.as_deref() {
-            handle_existing_pending_approval_in_tx(&tx, existing_id, now)?;
+            handle_existing_pending_approval_in_tx(tx, existing_id, now)?;
         }
         let approval_id = insert_origin_approval_row(
-            &tx,
+            tx,
             input,
             ApprovalOrigin::BudgetTopup,
             input.control_plan_id.clone(),
@@ -1438,10 +1459,42 @@ impl Database {
         if changed != 1 {
             anyhow::bail!("budget_not_exhausted");
         }
-        let stored = load_stored_approval(&tx, &approval_id)?
-            .ok_or_else(|| anyhow::anyhow!("approval_not_found"))?;
-        tx.commit()?;
-        Ok(stored)
+        load_stored_approval(tx, &approval_id)?.ok_or_else(|| anyhow::anyhow!("approval_not_found"))
+    }
+
+    /// Atomically create one keyed pending budget-topup approval inside one
+    /// BEGIN IMMEDIATE idempotency transaction.
+    pub fn create_budget_topup_approval_idempotent(
+        &self,
+        input: &NewOriginApproval,
+        binding: &BudgetTopupOriginBinding,
+        idempotency_key: &str,
+        request: &serde_json::Value,
+        now: i64,
+    ) -> anyhow::Result<crate::ControlPlaneIdempotencyOutcome> {
+        self.run_control_plane_idempotent_operation(
+            &input.requester_principal,
+            "request_budget_topup",
+            idempotency_key,
+            request,
+            now.saturating_mul(1000),
+            |tx| {
+                let stored = Self::create_budget_topup_approval_in_tx(tx, input, binding, now)?;
+                let response_json = serde_json::json!({
+                    "budget_id": binding.budget_id,
+                    "approval_id": stored.record.approval_id,
+                    "approval_origin": stored.approval_origin.as_str(),
+                    "status": "pending",
+                    "projected_state": "awaiting_approval",
+                    "replayed": false,
+                })
+                .to_string();
+                Ok(crate::ControlPlaneIdempotentResponse {
+                    resource_id: stored.record.approval_id,
+                    response_json,
+                })
+            },
+        )
     }
 
     /// Atomically consume an approved one-shot `tool_gate` approval before

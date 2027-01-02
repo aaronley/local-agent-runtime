@@ -18,8 +18,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use webcodex_core::security_plane::{ApprovalStatus, ProjectSecurityPolicy, SecretLeaseTargetKind};
+use webcodex_core::control_plane::ApprovalOrigin;
+use webcodex_core::security_plane::{
+    ApprovalStatus, HumanApprovalRecord, ProjectSecurityPolicy, SecretLeaseTargetKind,
+};
 use webcodex_environment::secret_vault::ProtectedSecretVault;
+use webcodex_store::StoredApprovalRecord;
 
 static VAULT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<ProtectedSecretVault>>>> = OnceLock::new();
 
@@ -343,7 +347,95 @@ async fn list_approvals(req: &mut Request, depot: &mut Depot) -> ApiResult {
         .db
         .list_approvals(status, project.as_deref(), limit)
         .map_err(JsonApiError::internal)?;
-    Ok(Json(json!(approvals)))
+    let enriched: Vec<Value> = approvals
+        .into_iter()
+        .map(|record| {
+            let stored = op
+                .db
+                .get_approval_stored(&record.approval_id)
+                .ok()
+                .flatten();
+            let mut value = approval_record_json(record);
+            if let Some(stored) = stored {
+                enrich_approval_json(&mut value, &stored);
+            }
+            value
+        })
+        .collect();
+    Ok(Json(json!(enriched)))
+}
+
+fn approval_record_json(record: HumanApprovalRecord) -> Value {
+    serde_json::to_value(record).unwrap_or_else(|_| json!({}))
+}
+
+fn redacted_binding_summary(origin: ApprovalOrigin, raw: Option<&str>) -> Option<Value> {
+    let raw = raw?;
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let mut summary = serde_json::Map::new();
+    summary.insert("approval_origin".to_string(), json!(origin.as_str()));
+    let fields: &[&str] = match origin {
+        ApprovalOrigin::ToolGate => &[],
+        ApprovalOrigin::PlanApproval => {
+            &["plan_id", "goal_id", "goal_revision", "plan_spec_sha256"]
+        }
+        ApprovalOrigin::AcpPermission => &[
+            "run_id",
+            "provider_instance_id",
+            "session_id",
+            "rpc_request_id",
+            "option_id",
+            "attempt_fence",
+        ],
+        ApprovalOrigin::BudgetTopup => &[
+            "budget_id",
+            "scope_kind",
+            "scope_id",
+            "attempt_id",
+            "cap_delta",
+            "expected_status",
+            "dimension",
+        ],
+    };
+    for field in fields {
+        if let Some(value) = parsed.get(*field) {
+            let rendered = match value {
+                Value::String(text) => webcodex_store::bound_redacted_action_summary(text),
+                other => webcodex_store::bound_redacted_action_summary(&other.to_string()),
+            };
+            summary.insert((*field).to_string(), Value::String(rendered));
+        }
+    }
+    Some(Value::Object(summary))
+}
+
+fn enrich_approval_json(value: &mut Value, stored: &StoredApprovalRecord) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    object.insert(
+        "approval_origin".to_string(),
+        json!(stored.approval_origin.as_str()),
+    );
+    object.insert("agent_task_id".to_string(), json!(stored.agent_task_id));
+    object.insert(
+        "agent_task_attempt_id".to_string(),
+        json!(stored.agent_task_attempt_id),
+    );
+    object.insert("control_plan_id".to_string(), json!(stored.control_plan_id));
+    object.insert(
+        "origin_binding_redacted".to_string(),
+        json!(redacted_binding_summary(
+            stored.approval_origin,
+            stored.origin_binding_json.as_deref()
+        )),
+    );
+}
+
+fn enriched_stored_approval(stored: StoredApprovalRecord) -> Value {
+    let mut value = approval_record_json(stored.record.clone());
+    enrich_approval_json(&mut value, &stored);
+    value
 }
 
 #[handler]
@@ -361,21 +453,124 @@ async fn decide(req: &mut Request, depot: &mut Depot, approve: bool) -> ApiResul
     let approval_id = required_param(req, "approval_id")?;
     let body: ReasonRequest = parse_json(req).await.unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
-    let record = op
+    let stored = op
         .db
-        .decide_approval(
-            &approval_id,
-            approve,
-            &op.identity.principal,
-            op.identity.kind,
-            op.identity.channel,
-            Some(&op.identity.peer_ip),
-            body.reason.as_deref(),
-            now,
-        )
+        .get_approval_stored(&approval_id)
         .map_err(JsonApiError::internal)?
-        .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
-    Ok(Json(json!(record)))
+        .ok_or_else(|| JsonApiError::new(StatusCode::NOT_FOUND, "approval_not_found"))?;
+    let origin = stored.approval_origin;
+    let envelope = match origin {
+        ApprovalOrigin::ToolGate => {
+            let record = op
+                .db
+                .decide_approval(
+                    &approval_id,
+                    approve,
+                    &op.identity.principal,
+                    op.identity.kind,
+                    op.identity.channel,
+                    Some(&op.identity.peer_ip),
+                    body.reason.as_deref(),
+                    now,
+                )
+                .map_err(JsonApiError::internal)?
+                .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
+            let mut refreshed = op
+                .db
+                .get_approval_stored(&approval_id)
+                .map_err(JsonApiError::internal)?
+                .ok_or_else(|| JsonApiError::new(StatusCode::NOT_FOUND, "approval_not_found"))?;
+            refreshed.record = record;
+            refreshed
+        }
+        ApprovalOrigin::PlanApproval => {
+            let outcome = op
+                .db
+                .decide_plan_approval(
+                    &approval_id,
+                    approve,
+                    &op.identity.principal,
+                    op.identity.kind,
+                    op.identity.channel,
+                    Some(&op.identity.peer_ip),
+                    body.reason.as_deref(),
+                    now,
+                )
+                .map_err(JsonApiError::internal)?
+                .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
+            enqueue_control_plane_wake();
+            outcome
+        }
+        ApprovalOrigin::BudgetTopup => {
+            let outcome = op
+                .db
+                .decide_budget_topup_approval(
+                    &approval_id,
+                    approve,
+                    &op.identity.principal,
+                    op.identity.kind,
+                    op.identity.channel,
+                    Some(&op.identity.peer_ip),
+                    body.reason.as_deref(),
+                    now,
+                )
+                .map_err(JsonApiError::internal)?
+                .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
+            enqueue_control_plane_wake();
+            outcome
+        }
+        ApprovalOrigin::AcpPermission => {
+            let binding_json = stored.origin_binding_json.as_deref().unwrap_or("");
+            let binding = serde_json::from_str::<
+                webcodex_core::control_plane::AcpPermissionOriginBinding,
+            >(binding_json)
+            .map_err(|_| {
+                JsonApiError::new(StatusCode::CONFLICT, "approval_origin_binding_mismatch")
+            })?;
+            if !crate::runner_session::acp_permission_decision_session_live(&approval_id, &binding)
+            {
+                let now_secs = chrono::Utc::now().timestamp();
+                let _ = op
+                    .db
+                    .expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs);
+                enqueue_control_plane_wake();
+                return Err(JsonApiError::new(
+                    StatusCode::CONFLICT,
+                    "acp_permission_session_unavailable",
+                ));
+            }
+            let outcome = op
+                .db
+                .decide_acp_permission_approval(
+                    &approval_id,
+                    approve,
+                    &op.identity.principal,
+                    op.identity.kind,
+                    op.identity.channel,
+                    Some(&op.identity.peer_ip),
+                    body.reason.as_deref(),
+                    now,
+                )
+                .map_err(JsonApiError::internal)?
+                .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
+            let delivered = push_acp_permission_decision(&op, &outcome, approve);
+            if delivered == 0 {
+                let now_secs = chrono::Utc::now().timestamp();
+                let _ = op
+                    .db
+                    .revoke_control_plane_acp_approval_on_delivery_failure(&approval_id, now_secs);
+                enqueue_control_plane_wake();
+                return Err(JsonApiError::new(
+                    StatusCode::CONFLICT,
+                    "acp_permission_session_disconnected",
+                ));
+            }
+            outcome
+        }
+    };
+    let mut value = enriched_stored_approval(envelope);
+    value["decision"] = json!(if approve { "approved" } else { "denied" });
+    Ok(Json(value))
 }
 
 #[handler]
@@ -387,20 +582,111 @@ async fn revoke_approval(req: &mut Request, depot: &mut Depot) -> ApiResult {
         .reason
         .unwrap_or_else(|| "operator_revoked".to_string());
     let now = chrono::Utc::now().timestamp();
-    let record = op
+    let stored = op
         .db
-        .revoke_approval(
-            &approval_id,
-            &op.identity.principal,
-            op.identity.kind,
-            op.identity.channel,
-            Some(op.identity.peer_ip.as_str()),
-            &reason,
-            now,
-        )
+        .get_approval_stored(&approval_id)
         .map_err(JsonApiError::internal)?
-        .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
-    Ok(Json(json!(record)))
+        .ok_or_else(|| JsonApiError::new(StatusCode::NOT_FOUND, "approval_not_found"))?;
+    let origin = stored.approval_origin;
+    let envelope = match origin {
+        ApprovalOrigin::ToolGate => {
+            let record = op
+                .db
+                .revoke_approval(
+                    &approval_id,
+                    &op.identity.principal,
+                    op.identity.kind,
+                    op.identity.channel,
+                    Some(op.identity.peer_ip.as_str()),
+                    &reason,
+                    now,
+                )
+                .map_err(JsonApiError::internal)?
+                .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
+            let mut refreshed = op
+                .db
+                .get_approval_stored(&approval_id)
+                .map_err(JsonApiError::internal)?
+                .ok_or_else(|| JsonApiError::new(StatusCode::NOT_FOUND, "approval_not_found"))?;
+            refreshed.record = record;
+            refreshed
+        }
+        ApprovalOrigin::PlanApproval => op
+            .db
+            .revoke_plan_approval(
+                &approval_id,
+                &op.identity.principal,
+                op.identity.kind,
+                op.identity.channel,
+                Some(op.identity.peer_ip.as_str()),
+                &reason,
+                now,
+            )
+            .map_err(JsonApiError::internal)?
+            .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?,
+        ApprovalOrigin::BudgetTopup => op
+            .db
+            .revoke_budget_topup_approval(
+                &approval_id,
+                &op.identity.principal,
+                op.identity.kind,
+                op.identity.channel,
+                Some(op.identity.peer_ip.as_str()),
+                &reason,
+                now,
+            )
+            .map_err(JsonApiError::internal)?
+            .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?,
+        ApprovalOrigin::AcpPermission => {
+            let outcome = op
+                .db
+                .revoke_acp_permission_approval(
+                    &approval_id,
+                    &op.identity.principal,
+                    op.identity.kind,
+                    op.identity.channel,
+                    Some(op.identity.peer_ip.as_str()),
+                    &reason,
+                    now,
+                )
+                .map_err(JsonApiError::internal)?
+                .map_err(|error| JsonApiError::new(StatusCode::CONFLICT, error.code()))?;
+            push_acp_permission_decision(&op, &outcome, false);
+            outcome
+        }
+    };
+    Ok(Json(enriched_stored_approval(envelope)))
+}
+
+fn enqueue_control_plane_wake() {
+    if let Some(runtime) = crate::control_plane::active_runtime() {
+        runtime.wake_scheduler();
+    }
+}
+
+fn push_acp_permission_decision(
+    op: &OperatorRequest,
+    stored: &StoredApprovalRecord,
+    approve: bool,
+) -> usize {
+    let Some(binding_json) = stored.origin_binding_json.as_deref() else {
+        return 0;
+    };
+    let Ok(binding) = serde_json::from_str::<
+        webcodex_core::control_plane::AcpPermissionOriginBinding,
+    >(binding_json) else {
+        return 0;
+    };
+    let delivered = crate::runner_session::route_acp_permission_decision(
+        Some(&op.db),
+        &stored.record.approval_id,
+        &binding,
+        if approve { "allow_once" } else { "deny_once" },
+    );
+    if delivered == 0 {
+        enqueue_control_plane_wake();
+    }
+    delivered
 }
 
 #[handler]

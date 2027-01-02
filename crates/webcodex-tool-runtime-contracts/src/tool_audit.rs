@@ -152,6 +152,14 @@ impl ToolCallAuditProjection for ToolCall {
         project_audit_arguments! { self;
             fields {
                 SearchWebcodexResources { kind, offset, limit },
+                SubmitControlPlan { goal_id, goal_revision, spec, save_as_draft, idempotency_key },
+                RequestControlPlanApproval { plan_id, expires_at_unix_secs, idempotency_key },
+                GetControlPlaneStatus { limit, cursor },
+                VerifyAgentTask { task_id, attempt_id, idempotency_key, validation_adapter_ids },
+                IntegrateTaskWorktree { task_id, attempt_id, expected_tree_snapshot_sha256, ignored_policy, idempotency_key },
+                RequestBudgetTopup { budget_id, cap_delta, dimension, idempotency_key },
+                ParkAgentTaskForInput { task_id, attempt_id, assignee_agent_id, attempt_fence, attempt_controller_generation, input_wait_message_id },
+                ResumeAgentTaskFromInput { task_id, attempt_id, assignee_agent_id, attempt_fence, attempt_controller_generation },
                 CodingAgentCancel { run_id },
                 CodingAgentDiagnose { project, provider_id, include_live_acp },
                 OpenSessionShell { project, session_id, cwd, shell },

@@ -39,6 +39,7 @@ mod connection_observation;
 pub use connection_observation::with_connection_trace;
 mod control_plan;
 mod control_plane_idempotency;
+mod control_plane_runtime;
 mod control_transitions;
 mod history_budget;
 pub use history_budget::{HistoryReadBudget, HistoryReadDiagnostics};
@@ -155,10 +156,13 @@ pub use self::control_plan::{
 };
 pub use self::control_plane_idempotency::{
     control_plane_idempotency_key_hash, control_plane_request_hash,
-    validate_control_plane_idempotency_key, ControlPlaneIdempotencyOutcome,
-    ControlPlaneIdempotencyRecord, ControlPlaneIdempotentResponse,
+    validate_control_plane_idempotency_key, ControlPlaneIdempotencyClaim,
+    ControlPlaneIdempotencyOutcome, ControlPlaneIdempotencyRecord, ControlPlaneIdempotentResponse,
     CONTROL_PLANE_IDEMPOTENCY_DOMAIN, MAX_CONTROL_PLANE_IDEMPOTENCY_KEY_BYTES,
     MAX_CONTROL_PLANE_IDEMPOTENCY_RESPONSE_CHARS,
+};
+pub use self::control_plane_runtime::{
+    ControlPlanePlanSnapshot, ControlPlaneStatusRow, ControlPlaneTaskSnapshot,
 };
 pub use self::control_transitions::{
     ControlTransitionRecord, NewControlTransition, MAX_CONTROL_TRANSITIONS_PER_TASK,

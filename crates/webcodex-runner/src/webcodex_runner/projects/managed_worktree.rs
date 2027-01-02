@@ -1600,6 +1600,8 @@ struct RemoveManagedWorktreePayload {
     path: Option<String>,
     #[serde(default)]
     force_discard_cancelled: Option<bool>,
+    #[serde(default)]
+    lease_state: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1661,6 +1663,7 @@ fn handle_remove_managed_worktree_locked(
         return managed_worktree_error(start, "invalid_request", false, None, None, None);
     };
     let force = payload.force_discard_cancelled.unwrap_or(false);
+    let _ = payload.lease_state.as_deref();
     let projects = match load_project_files_for_path_resolution(project_registry_dir) {
         Ok(projects) => projects,
         Err(error) => return managed_worktree_error(start, error, false, None, None, None),
@@ -2346,7 +2349,30 @@ fn handle_integrate_managed_worktree_locked(
         false,
     ) {
         Ok(value) => value,
-        Err(result) => return result,
+        Err(mut result) => {
+            // The source branch has already advanced to `commit_sha`, so any
+            // post-merge cleanup failure MUST report `state_changed: true`.
+            if let Some(stdout) = result.stdout.as_deref() {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(stdout) {
+                    if let Some(object) = parsed.as_object_mut() {
+                        object.insert("state_changed".to_string(), serde_json::Value::Bool(true));
+                        object.insert("integrated".to_string(), serde_json::Value::Bool(true));
+                        object.insert(
+                            "commit_sha".to_string(),
+                            serde_json::Value::String(commit_sha.clone()),
+                        );
+                        object.insert(
+                            "source_head".to_string(),
+                            serde_json::Value::String(source_head.clone()),
+                        );
+                    }
+                    if let Ok(encoded) = serde_json::to_string(&parsed) {
+                        result.stdout = Some(encoded);
+                    }
+                }
+            }
+            return result;
+        }
     };
     if let Some(object) = removed.as_object_mut() {
         object.insert(

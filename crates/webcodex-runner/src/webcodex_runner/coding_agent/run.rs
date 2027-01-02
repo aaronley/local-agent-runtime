@@ -512,9 +512,9 @@ impl CodingAgentManager {
                             return;
                         };
                         let params = message.get("params").cloned().unwrap_or(Value::Null);
-                        if serde_json::from_value::<RequestPermissionRequest>(params.clone())
-                            .is_err()
-                        {
+                        let parsed_permission =
+                            serde_json::from_value::<RequestPermissionRequest>(params.clone());
+                        if parsed_permission.is_err() {
                             self.terminate_run_io(&mut child, &mut outbound);
                             self.mark_lost(
                                 &request.run_id,
@@ -527,13 +527,119 @@ impl CodingAgentManager {
                         entry.update_snapshot(|snapshot| {
                             snapshot.state = CodingAgentRunState::WaitingPermission
                         });
+                        let raw_options = params
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let filtered_options: Vec<Value> = raw_options
+                            .into_iter()
+                            .filter(|option| {
+                                let kind = option
+                                    .get("kind")
+                                    .or_else(|| option.get("type"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                !(kind.contains("always") || kind.contains("persistent"))
+                            })
+                            .collect();
+                        let mut allow_once_option: Option<String> = None;
+                        for option in &filtered_options {
+                            let id = option
+                                .get("optionId")
+                                .or_else(|| option.get("option_id"))
+                                .or_else(|| option.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty());
+                            let kind = option
+                                .get("kind")
+                                .or_else(|| option.get("type"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if kind == "allow_once" && allow_once_option.is_none() {
+                                allow_once_option = id.map(str::to_string);
+                            }
+                        }
                         let permission_deadline =
                             (Instant::now() + self.permission_timeout).min(run_deadline);
-                        while Instant::now() < permission_deadline
-                            && !entry.cancel_requested.load(Ordering::Acquire)
-                            && self.accepting.load(Ordering::Acquire)
-                        {
-                            thread::sleep(ACP_POLL);
+                        let rpc_request_id = id.to_string();
+                        let tool_call_hash = webcodex_core::control_plane::sha256_hex(
+                            webcodex_core::control_plane::canonical_json(&params).as_bytes(),
+                        );
+                        let mut selected_option: Option<String> = None;
+                        let mut permission_emitted = false;
+                        if let Some(allow_once_id) = allow_once_option {
+                            let permission_rx = self.open_permission_waiter(
+                                &request.run_id,
+                                &session_id,
+                                &rpc_request_id,
+                            );
+                            let remaining_secs = permission_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_secs()
+                                .max(1);
+                            let expires_at_unix_secs =
+                                Utc::now().timestamp().saturating_add(remaining_secs as i64);
+                            let emitted = self.send_permission_request(
+                                RunnerEnvelope::AcpPermissionRequest {
+                                    run_id: request.run_id.clone(),
+                                    provider_instance_id: provider.instance_id.clone(),
+                                    session_id: session_id.clone(),
+                                    rpc_request_id: rpc_request_id.clone(),
+                                    tool_call_hash: tool_call_hash.clone(),
+                                    options: filtered_options,
+                                    option_id: Some(allow_once_id.clone()),
+                                    attempt_fence: None,
+                                    expires_at_unix_secs: Some(expires_at_unix_secs),
+                                },
+                            );
+                            if emitted {
+                                permission_emitted = true;
+                                loop {
+                                    if entry.cancel_requested.load(Ordering::Acquire)
+                                        || !self.accepting.load(Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
+                                    let remaining = permission_deadline
+                                        .saturating_duration_since(Instant::now());
+                                    if remaining.is_zero() {
+                                        break;
+                                    }
+                                    match permission_rx
+                                        .recv_timeout(remaining.min(Duration::from_millis(50)))
+                                    {
+                                        Ok(message) => {
+                                            if message.decision == "allow_once"
+                                                && message.tool_call_hash == tool_call_hash
+                                                && message.option_id.as_deref()
+                                                    == Some(allow_once_id.as_str())
+                                            {
+                                                selected_option = Some(allow_once_id.clone());
+                                            }
+                                            break;
+                                        }
+                                        Err(RecvTimeoutError::Timeout) => continue,
+                                        Err(RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
+                            }
+                            if permission_emitted && selected_option.is_none() {
+                                self.notify_acp_permission_expired(
+                                    &request.run_id,
+                                    &session_id,
+                                    &rpc_request_id,
+                                    &tool_call_hash,
+                                );
+                            }
+                            self.close_permission_waiter(
+                                &request.run_id,
+                                &session_id,
+                                &rpc_request_id,
+                            );
                         }
                         let lifecycle_interrupted = entry.cancel_requested.load(Ordering::Acquire)
                             || Instant::now() >= run_deadline
@@ -544,14 +650,18 @@ impl CodingAgentManager {
                         } else {
                             (Instant::now() + ACP_CANCEL_GRACE).min(run_deadline)
                         };
-                        // P1 never selects an allow/reject option. Cancelled is
-                        // the only fail-closed ACP outcome emitted by WebCodex.
+                        let outcome = match selected_option {
+                            Some(option_id) => json!({
+                                "outcome":{"outcome":"selected","optionId": option_id}
+                            }),
+                            None => json!({"outcome":{"outcome":"cancelled"}}),
+                        };
                         if !self.write_post_prompt_frame(
                             &request.run_id,
                             &entry,
                             &mut child,
                             &mut outbound,
-                            result_frame(id, json!({"outcome":{"outcome":"cancelled"}})),
+                            result_frame(id, outcome),
                             response_deadline,
                             !lifecycle_interrupted,
                             "coding_agent_permission_response_uncertain",

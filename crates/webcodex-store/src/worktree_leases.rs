@@ -431,6 +431,27 @@ impl Database {
         }
         Ok(out)
     }
+
+    /// Bounded list of all live managed-worktree leases for recovery reconciliation.
+    pub fn list_live_worktree_leases(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TaskWorktreeLeaseRecord>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.lock_connection(StoreDomain::AgentTask);
+        let sql = format!(
+            "SELECT {SELECT_COLUMNS} FROM wc_task_worktree_leases
+             WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating')
+             ORDER BY updated_at_unix_ms ASC, lease_id ASC LIMIT ?1"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(params![limit], map_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

@@ -809,6 +809,110 @@ impl Database {
                 "Complete every Goal plan step with checkpoint_goal before completing the Goal",
             ));
         }
+        if target_lifecycle == GoalLifecycle::Completed {
+            let active_plans: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM wc_control_plans
+                     WHERE goal_id = ?1 AND approval_status IN ('draft', 'planned')",
+                    [goal_id],
+                    |row| row.get(0),
+                )
+                .map_err(goal_store_error)?;
+            if active_plans > 0 {
+                return Err(GoalStoreError::new(
+                    "goal_control_plan_incomplete",
+                    "Draft or planned control plans must be approved and completed, superseded, or cancelled before completing the Goal",
+                ));
+            }
+            let correlated = "(t.plan_id IN (SELECT plan_id FROM wc_control_plans WHERE goal_id = ?1 AND approval_status = 'approved')
+                 OR (
+                     (t.plan_id IS NULL OR t.plan_id IN (
+                         SELECT plan_id FROM wc_control_plans WHERE goal_id = ?1 AND approval_status = 'approved'
+                     ))
+                     AND (
+                         t.task_id IN (SELECT reference_id FROM wc_goal_correlations WHERE goal_id = ?1 AND kind = 'agent_task')
+                         OR t.task_id IN (SELECT task_id FROM wc_task_dependencies WHERE goal_id = ?1)
+                         OR t.task_id IN (SELECT depends_on_task_id FROM wc_task_dependencies WHERE goal_id = ?1)
+                     )
+                 ))";
+            let approved_plan_count: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM wc_control_plans
+                     WHERE goal_id = ?1 AND approval_status = 'approved'",
+                    [goal_id],
+                    |row| row.get(0),
+                )
+                .map_err(goal_store_error)?;
+            let gated_task_count: i64 = transaction
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM wc_agent_tasks t
+                         WHERE {correlated}
+                           AND (t.verification_required = 1 OR t.require_independent_review = 1)"
+                    ),
+                    [goal_id],
+                    |row| row.get(0),
+                )
+                .map_err(goal_store_error)?;
+            if approved_plan_count > 0 || gated_task_count > 0 {
+                let nonterminal_tasks: i64 = transaction
+                    .query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM wc_agent_tasks t
+                             WHERE {correlated} AND t.state IN ('ready', 'active')"
+                        ),
+                        [goal_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(goal_store_error)?;
+                if nonterminal_tasks > 0 {
+                    return Err(GoalStoreError::new(
+                        "goal_control_tasks_incomplete",
+                        "Materialized control-plane AgentTasks must reach terminal state before completing the Goal",
+                    ));
+                }
+            }
+            let invalid_verified_tasks: i64 = transaction
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM wc_agent_tasks t
+                         WHERE {correlated}
+                           AND (t.verification_required = 1 OR t.require_independent_review = 1)
+                           AND NOT (
+                               t.state = 'succeeded'
+                               AND EXISTS (
+                                   SELECT 1 FROM wc_task_verification_evidence e
+                                   WHERE e.evidence_id = t.verification_evidence_id
+                                     AND e.task_id = t.task_id
+                                     AND e.snapshot_algorithm = 'wc-verify-tree-v1'
+                                     AND e.verdict = 'passed'
+                                     AND e.completeness = 'complete'
+                                     AND e.pre_head_sha = e.post_head_sha
+                                     AND e.pre_tree_snapshot_sha256 = e.post_tree_snapshot_sha256
+                                     AND (e.live_head_sha IS NULL OR e.live_head_sha = e.post_head_sha)
+                                     AND (e.live_tree_snapshot_sha256 IS NULL OR e.live_tree_snapshot_sha256 = e.post_tree_snapshot_sha256)
+                                     AND (
+                                         t.require_independent_review = 0
+                                         OR (
+                                             e.reviewer_agent_id IS NOT NULL
+                                             AND e.reviewer_agent_id != t.assignee_agent_id
+                                             AND e.reviewer_verdict = 'approved'
+                                         )
+                                     )
+                               )
+                           )"
+                    ),
+                    [goal_id],
+                    |row| row.get(0),
+                )
+                .map_err(goal_store_error)?;
+            if invalid_verified_tasks > 0 {
+                return Err(GoalStoreError::new(
+                    "goal_verification_unmet",
+                    "Every verification-required control-plane AgentTask must succeed with valid immutable verification evidence before completing the Goal",
+                ));
+            }
+        }
         let target_title = title.unwrap_or_else(|| current.summary.title.clone());
         let target_objective = objective.unwrap_or_else(|| current.objective.clone());
         let target_controller_agent_id =

@@ -4118,4 +4118,136 @@ pub enum ToolCall {
         #[serde(default = "default_true")]
         include_risk_summary: bool,
     },
+
+    /// Submit a bounded control plan for a caller-owned Goal. Produces only Draft or Planned; never approves a plan or grants execution authority.
+    SubmitControlPlan {
+        /// Canonical Goal id owned by the current principal.
+        #[schemars(length(min = 1, max = 128))]
+        goal_id: String,
+        /// Exact current Goal revision bound into the plan specification.
+        #[schemars(range(min = 1))]
+        goal_revision: i64,
+        /// Validated ControlPlanSpec object (1..=64 steps with explicit roles, whitelists, dependencies, verification flags, and project bindings).
+        spec: Value,
+        /// When true persist as Draft instead of Planned.
+        #[serde(default)]
+        save_as_draft: bool,
+        /// Caller-generated idempotency key for exact retry safety.
+        #[schemars(length(min = 1, max = 128))]
+        idempotency_key: String,
+    },
+
+    /// Create one pending operator approval request for an existing Planned control plan. Never approves or executes the plan; only a LocalOperatorSession decision can materialize tasks.
+    RequestControlPlanApproval {
+        /// Canonical control plan id owned by the current principal.
+        #[schemars(length(min = 1, max = 128))]
+        plan_id: String,
+        /// Optional bounded expiry timestamp (Unix seconds) for the pending approval.
+        #[serde(default)]
+        expires_at_unix_secs: Option<i64>,
+        /// Caller-generated idempotency key for exact retry safety.
+        #[schemars(length(min = 1, max = 128))]
+        idempotency_key: String,
+    },
+
+    /// Read principal-scoped control-plane status with bounded pagination. Non-owner and missing resources share the same existence-hiding result.
+    GetControlPlaneStatus {
+        /// Maximum returned rows; values above 50 are clamped to 50.
+        #[serde(default)]
+        #[schemars(range(min = 1, max = 50))]
+        limit: Option<usize>,
+        /// Return only resources updated strictly before this opaque cursor when supplied.
+        #[serde(default)]
+        cursor: Option<String>,
+    },
+
+    /// Verify one exact fenced AgentTaskAttempt using only closed sandboxed validation adapters and immutable tree snapshots. Never accepts shell strings, hashes, runner ids, snapshot bytes, or verdicts.
+    VerifyAgentTask {
+        /// Canonical durable AgentTask id.
+        #[schemars(regex(pattern = "^wc_agent_task_[A-Za-z0-9_-]{16}$"))]
+        task_id: String,
+        /// Exact durable AgentTaskAttempt id.
+        #[schemars(regex(pattern = "^wc_agent_task_attempt_[A-Za-z0-9_-]{16}$"))]
+        attempt_id: String,
+        /// Caller-generated idempotency key.
+        #[schemars(length(min = 1, max = 128))]
+        idempotency_key: String,
+        /// Optional closed validation adapter id allowlist; arbitrary commands are never accepted.
+        #[serde(default)]
+        validation_adapter_ids: Option<Vec<String>>,
+    },
+
+    /// Integrate one verified task worktree after verifying quiescence and matching immutable evidence. Requires managed worktree lifecycle capability and passes the expected tree snapshot hash.
+    IntegrateTaskWorktree {
+        /// Canonical durable AgentTask id.
+        #[schemars(regex(pattern = "^wc_agent_task_[A-Za-z0-9_-]{16}$"))]
+        task_id: String,
+        /// Exact durable AgentTaskAttempt id.
+        #[schemars(regex(pattern = "^wc_agent_task_attempt_[A-Za-z0-9_-]{16}$"))]
+        attempt_id: String,
+        /// Exact verified tree snapshot hash expected at integration.
+        #[schemars(length(min = 64, max = 64))]
+        expected_tree_snapshot_sha256: String,
+        /// Optional explicit ignored-file policy; defaults to exclude_build_caches_only.
+        #[serde(default)]
+        ignored_policy: Option<String>,
+        /// Caller-generated idempotency key.
+        #[schemars(length(min = 1, max = 128))]
+        idempotency_key: String,
+    },
+
+    /// Create a pending budget top-up approval request for an exhausted or near-limit task budget. Never approves the top-up.
+    RequestBudgetTopup {
+        /// Canonical budget id.
+        #[schemars(length(min = 1, max = 128))]
+        budget_id: String,
+        /// Positive integer cap increment.
+        #[schemars(range(min = 1))]
+        cap_delta: i64,
+        /// Optional capped dimension (max_wall_time_secs, max_tool_calls, max_artifact_bytes, max_tokens_total, max_cost_usd_micros).
+        #[serde(default)]
+        dimension: Option<String>,
+        /// Caller-generated idempotency key.
+        #[schemars(length(min = 1, max = 128))]
+        idempotency_key: String,
+    },
+
+    /// Park the exact latest unexpired AgentTaskAttempt awaiting human input by linking a conversation message.
+    ParkAgentTaskForInput {
+        /// Canonical durable AgentTask id.
+        #[schemars(regex(pattern = "^wc_agent_task_[A-Za-z0-9_-]{16}$"))]
+        task_id: String,
+        /// Exact durable AgentTaskAttempt id.
+        #[schemars(regex(pattern = "^wc_agent_task_attempt_[A-Za-z0-9_-]{16}$"))]
+        attempt_id: String,
+        /// Explicit current assignee.
+        #[schemars(regex(pattern = "^wc_dagent_[A-Za-z0-9_-]{16}$"))]
+        assignee_agent_id: String,
+        /// Exact opaque attempt fence.
+        attempt_fence: String,
+        /// Exact attempt controller generation.
+        #[schemars(range(min = 1))]
+        attempt_controller_generation: i64,
+        /// Conversation message id carrying the requested input.
+        #[schemars(regex(pattern = "^wc_cmsg_[A-Za-z0-9_-]{16}$"))]
+        input_wait_message_id: String,
+    },
+
+    /// Resume the exact latest parked AgentTaskAttempt after human input arrives.
+    ResumeAgentTaskFromInput {
+        /// Canonical durable AgentTask id.
+        #[schemars(regex(pattern = "^wc_agent_task_[A-Za-z0-9_-]{16}$"))]
+        task_id: String,
+        /// Exact durable AgentTaskAttempt id.
+        #[schemars(regex(pattern = "^wc_agent_task_attempt_[A-Za-z0-9_-]{16}$"))]
+        attempt_id: String,
+        /// Explicit current assignee.
+        #[schemars(regex(pattern = "^wc_dagent_[A-Za-z0-9_-]{16}$"))]
+        assignee_agent_id: String,
+        /// Exact opaque attempt fence.
+        attempt_fence: String,
+        /// Exact attempt controller generation.
+        #[schemars(range(min = 1))]
+        attempt_controller_generation: i64,
+    },
 }

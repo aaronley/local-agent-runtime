@@ -34,6 +34,29 @@ use observations::add_run_process_expectation_projection;
 pub(super) use preflight::decorate_structured_execution_prestart_denial;
 use preflight::{canonical_execution_project_binding, CanonicalProjectOutput};
 
+/// Canonical internal control-plane operation entry point. Internal runtime
+/// callers use the same governed `ToolRuntime` dispatch path (governance,
+/// DataEgressGate, permission, budget call metering and audit) as models.
+pub(crate) async fn dispatch_control_plane_operation(
+    runtime: &ToolRuntime,
+    call: ToolCall,
+    auth: Option<&AuthContext>,
+) -> ToolResult {
+    if let Err(status) = super::kernel::check_runtime_tool_scope(auth, call.tool_name()) {
+        let detail = match status {
+            super::kernel::ToolCallErrorStatus::InsufficientScope { description, .. } => {
+                description
+            }
+            super::kernel::ToolCallErrorStatus::InvalidArguments { message } => message,
+        };
+        return ToolResult::err_with_output(
+            detail,
+            serde_json::json!({"failure_kind": "insufficient_scope", "state_changed": false}),
+        );
+    }
+    runtime.dispatch_with_auth(call, auth).await
+}
+
 /// Request metadata carried intact from the adapter through governance. The
 /// caller.session_id is only the outer Kernel recorder; the ToolCall retains
 /// the business Session. Recorder presence selects the existing recording owner,

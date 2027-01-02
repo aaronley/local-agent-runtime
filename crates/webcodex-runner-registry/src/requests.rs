@@ -2423,6 +2423,85 @@ impl RunnerRegistry {
         Ok((request_id, rx))
     }
 
+    /// Enqueue one closed ValidationBridge operation for one exact Runner.
+    /// Snapshot capture is capability-gated fail-closed before enqueue.
+    pub async fn enqueue_validation_bridge(
+        &self,
+        client_id: &str,
+        payload: webcodex_core::validation_bridge::ValidationBridgeRequest,
+        requested_by: String,
+    ) -> Result<(String, oneshot::Receiver<ShellRunResponse>), String> {
+        self.enqueue_validation_bridge_for_project(client_id, payload, None, requested_by)
+            .await
+    }
+
+    /// Enqueue one closed ValidationBridge operation with the canonical
+    /// runtime Project id carried in `job_context.runtime_project_id` so the
+    /// Server can attach the real `ExecutionSecurityContext`.
+    pub async fn enqueue_validation_bridge_for_project(
+        &self,
+        client_id: &str,
+        payload: webcodex_core::validation_bridge::ValidationBridgeRequest,
+        runtime_project_id: Option<&str>,
+        requested_by: String,
+    ) -> Result<(String, oneshot::Receiver<ShellRunResponse>), String> {
+        webcodex_core::validation_bridge::validate_bridge_request(&payload)?;
+        let request_id = next_request_id();
+        let (tx, rx) = oneshot::channel();
+        let timeout_secs = payload.timeout_secs;
+        let mut request = encode_runner_operation(
+            &request_id,
+            client_id,
+            requested_by,
+            RunnerOperation::Validation {
+                payload: payload.clone(),
+                timeout_secs,
+            },
+        )?;
+        if let Some(runtime_project_id) = runtime_project_id {
+            request.job_context = Some(webcodex_core::runner_protocol::ShellJobContext {
+                runtime_project_id: Some(runtime_project_id.to_string()),
+                workflow_session_id: None,
+                ssh_resource: None,
+                project_cwd: None,
+                cwd: None,
+                purpose: Some("verification".to_string()),
+                shell: None,
+                command_preview: "validation_bridge".to_string(),
+                validation_steps: Vec::new(),
+                validation: None,
+                structured_execution: None,
+            });
+        }
+        let mut inner = self.inner.lock().await;
+        self.prune_expired_shared_key_runners_locked(&mut inner, now_ts());
+        let runner = inner
+            .runners
+            .get(client_id)
+            .ok_or_else(|| "exact Runner is unavailable".to_string())?;
+        if payload.capture_verification_snapshot == Some(true)
+            && !runner
+                .runner_features
+                .supports(RunnerFeature::VerificationSnapshotV1)
+        {
+            return Err(
+                "capability_unavailable: Runner does not support verification_snapshot_v1"
+                    .to_string(),
+            );
+        }
+        enqueue_pending_request_locked(
+            self.telemetry.as_ref(),
+            &mut inner,
+            client_id,
+            request_id.clone(),
+            request,
+            Some(tx),
+            None,
+        )?;
+        notify_runner_locked(&inner, client_id);
+        Ok((request_id, rx))
+    }
+
     /// Enqueue a project-management Runner request (`register_project`,
     /// `create_project`, or the internal path resolver). The JSON payload is
     /// carried in `stdin` so the

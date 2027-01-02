@@ -40,6 +40,7 @@ use webcodex_core::coding_agent::{
     CODING_AGENT_STOP_REASON_END_TURN, CODING_AGENT_STOP_REASON_MAX_TOKENS,
     CODING_AGENT_STOP_REASON_MAX_TURN_REQUESTS, CODING_AGENT_STOP_REASON_REFUSAL,
 };
+use webcodex_core::runner_protocol::RunnerEnvelope;
 use webcodex_process::ManagedChild;
 use webcodex_runner_config::paths::paths_equal;
 #[cfg(windows)]
@@ -227,6 +228,9 @@ pub(crate) struct CodingAgentManager {
     admission: Mutex<()>,
     runs: Mutex<HashMap<String, Arc<RunEntry>>>,
     accepting: AtomicBool,
+    permission_waiters:
+        Mutex<HashMap<(String, String, String), mpsc::Sender<AcpPermissionMessage>>>,
+    permission_outbound: Mutex<Option<tokio::sync::mpsc::Sender<RunnerEnvelope>>>,
     /// Serializes the ephemeral live ACP probe so concurrent Diagnose
     /// requests cannot multiply provider processes.
     live_probe_permit: Mutex<()>,
@@ -246,6 +250,13 @@ pub(crate) struct CodingAgentManager {
     prompt_after_barrier_test_delay: Mutex<Option<Duration>>,
     #[cfg(test)]
     initial_claim_writes: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcpPermissionMessage {
+    pub(crate) decision: String,
+    pub(crate) option_id: Option<String>,
+    pub(crate) tool_call_hash: String,
 }
 
 fn manager_finish_setup_failure(
@@ -411,6 +422,8 @@ impl CodingAgentManager {
             admission: Mutex::new(()),
             runs: Mutex::new(HashMap::new()),
             accepting: AtomicBool::new(true),
+            permission_waiters: Mutex::new(HashMap::new()),
+            permission_outbound: Mutex::new(None),
             live_probe_permit: Mutex::new(()),
             workers: ActivityTracker::default(),
             worker_threads: BackgroundThreads::default(),
@@ -455,6 +468,8 @@ impl CodingAgentManager {
             admission: Mutex::new(()),
             runs: Mutex::new(HashMap::new()),
             accepting: AtomicBool::new(true),
+            permission_waiters: Mutex::new(HashMap::new()),
+            permission_outbound: Mutex::new(None),
             live_probe_permit: Mutex::new(()),
             workers: ActivityTracker::default(),
             worker_threads: BackgroundThreads::default(),
@@ -475,6 +490,129 @@ impl CodingAgentManager {
         });
         manager.recover()?;
         Ok(manager)
+    }
+
+    pub(crate) fn set_permission_outbound(
+        &self,
+        sender: Option<tokio::sync::mpsc::Sender<RunnerEnvelope>>,
+    ) {
+        if let Ok(mut slot) = self.permission_outbound.lock() {
+            *slot = sender;
+        }
+    }
+
+    pub(crate) fn clear_permission_session(&self) {
+        if let Ok(mut slot) = self.permission_outbound.lock() {
+            *slot = None;
+        }
+        self.permission_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn open_permission_waiter(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        rpc_request_id: &str,
+    ) -> Receiver<AcpPermissionMessage> {
+        let (tx, rx) = mpsc::channel();
+        self.permission_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                (
+                    run_id.to_string(),
+                    session_id.to_string(),
+                    rpc_request_id.to_string(),
+                ),
+                tx,
+            );
+        rx
+    }
+
+    fn close_permission_waiter(&self, run_id: &str, session_id: &str, rpc_request_id: &str) {
+        self.permission_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(
+                run_id.to_string(),
+                session_id.to_string(),
+                rpc_request_id.to_string(),
+            ));
+    }
+
+    fn send_permission_request(&self, envelope: RunnerEnvelope) -> bool {
+        let sender = self
+            .permission_outbound
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        sender
+            .map(|sender| sender.try_send(envelope).is_ok())
+            .unwrap_or(false)
+    }
+
+    /// Notify the Server that a locally timed-out/disconnected permission
+    /// request can no longer be approved so the pending row expires closed.
+    pub(crate) fn notify_acp_permission_expired(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        rpc_request_id: &str,
+        tool_call_hash: &str,
+    ) {
+        let _ = self.send_permission_request(RunnerEnvelope::AcpPermissionDecision {
+            run_id: run_id.to_string(),
+            session_id: session_id.to_string(),
+            rpc_request_id: rpc_request_id.to_string(),
+            tool_call_hash: tool_call_hash.to_string(),
+            decision: "expired".to_string(),
+            option_id: None,
+        });
+    }
+
+    /// Route one authenticated streaming `AcpPermissionDecision` to the exact
+    /// waiting ACP request. Unknown/mismatched/allow_always decisions fail
+    /// closed and wake the waiter with `deny_once` so ACP replies cancelled.
+    pub(crate) fn handle_acp_permission_decision(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        rpc_request_id: &str,
+        tool_call_hash: &str,
+        decision: &str,
+        option_id: Option<&str>,
+    ) -> bool {
+        let key = (
+            run_id.to_string(),
+            session_id.to_string(),
+            rpc_request_id.to_string(),
+        );
+        let sender = self
+            .permission_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+        let Some(sender) = sender else {
+            return false;
+        };
+        let (decision, option_id) = match decision {
+            "allow_once" => match option_id.filter(|value| !value.trim().is_empty()) {
+                Some(option_id) => ("allow_once", Some(option_id.to_string())),
+                None => ("deny_once", None),
+            },
+            "deny_once" => ("deny_once", None),
+            _ => ("deny_once", None),
+        };
+        sender
+            .send(AcpPermissionMessage {
+                decision: decision.to_string(),
+                option_id,
+                tool_call_hash: tool_call_hash.to_string(),
+            })
+            .is_ok()
     }
 
     pub(crate) fn providers(&self) -> Vec<CodingAgentProvider> {

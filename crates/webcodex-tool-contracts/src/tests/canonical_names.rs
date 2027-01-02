@@ -123,6 +123,12 @@ fn canonical_operation_names_are_unique_verb_first_and_route_independent() {
         "manage_",
         "work_on_",
         "diagnose_",
+        "submit_",
+        "request_",
+        "verify_",
+        "integrate_",
+        "park_",
+        "resume_",
     ];
     // Provider-specific validation and the three documented portable orchestration
     // entries are not noun-first CRUD. Gateways name a distinct callable namespace.

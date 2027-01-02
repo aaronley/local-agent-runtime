@@ -254,6 +254,9 @@ where
         },
     };
     let jobs = runtime.jobs.clone();
+    if let Some(manager) = runtime.config.coding_agents() {
+        manager.set_permission_outbound(Some(out_tx.clone()));
+    }
     jobs.install_sink(sink.clone());
     jobs.replay_snapshots_since(registered_jobs);
     let mut ping_interval = tokio::time::interval(transport.ping_interval());
@@ -463,6 +466,9 @@ where
         runtime
             .persistent_shells
             .close_all("runner_transport_disconnected");
+    }
+    if let Some(manager) = runtime.config.coding_agents() {
+        manager.clear_permission_session();
     }
     drop(sink);
     drop(out_tx);

@@ -31,6 +31,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
+use webcodex_core::control_plane::AcpPermissionOriginBinding;
+use webcodex_core::security_plane::HighRiskClass;
 
 static RUNNER_CONTROL_CHANNELS: OnceLock<StdMutex<HashMap<String, mpsc::Sender<RunnerEnvelope>>>> =
     OnceLock::new();
@@ -167,6 +169,422 @@ pub(crate) fn mark_revocation_acked_in_hub(db: &crate::Database, client_id: &str
         .entry(client_id.to_string())
         .or_default()
         .insert(lease_id.to_string());
+}
+
+#[derive(Debug, Clone)]
+struct AcpPermissionOwner {
+    connection_id: String,
+    approval_id: String,
+    session_id: String,
+    tool_call_hash: String,
+}
+
+static ACP_PERMISSION_OWNERS: OnceLock<StdMutex<HashMap<(String, String), AcpPermissionOwner>>> =
+    OnceLock::new();
+
+fn acp_permission_owners() -> &'static StdMutex<HashMap<(String, String), AcpPermissionOwner>> {
+    ACP_PERMISSION_OWNERS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn acp_option_id(option: &serde_json::Value) -> Option<String> {
+    option
+        .get("optionId")
+        .or_else(|| option.get("option_id"))
+        .or_else(|| option.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+}
+
+fn acp_option_kind(option: &serde_json::Value) -> String {
+    option
+        .get("kind")
+        .or_else(|| option.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn acp_option_is_forbidden(option: &serde_json::Value) -> bool {
+    let kind = acp_option_kind(option);
+    kind.contains("allow_always") || kind.contains("always") || kind.contains("persistent")
+}
+
+fn acp_option_is_allow_once(option: &serde_json::Value) -> bool {
+    let kind = acp_option_kind(option);
+    kind == "allow_once" || kind.ends_with("_allow_once")
+}
+
+/// Persist one pending `acp_permission` approval for the exact live session
+/// that emitted the request, and record its ownership for one-shot routing.
+#[allow(clippy::too_many_arguments)]
+fn persist_inbound_acp_permission_request(
+    db: &Arc<crate::Database>,
+    connection_id: &str,
+    client_id: &str,
+    run_id: String,
+    provider_instance_id: String,
+    session_id: String,
+    rpc_request_id: String,
+    tool_call_hash: String,
+    options: Vec<serde_json::Value>,
+    requested_option_id: Option<String>,
+    attempt_fence: Option<String>,
+    expires_at_unix_secs: Option<i64>,
+) {
+    let attempt_fence = attempt_fence.as_deref().unwrap_or("");
+    let _ = attempt_fence;
+    if run_id.trim().is_empty()
+        || session_id.trim().is_empty()
+        || rpc_request_id.trim().is_empty()
+        || tool_call_hash.len() != 64
+        || !tool_call_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        tracing::warn!(
+            client_id,
+            "rejected invalid streaming ACP permission request"
+        );
+        return;
+    }
+    if options.is_empty() {
+        tracing::warn!(
+            client_id,
+            "rejected ACP permission request with empty options"
+        );
+        return;
+    }
+    let Some(selected) = requested_option_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        tracing::warn!(
+            client_id,
+            "rejected ACP permission request without requested option id"
+        );
+        return;
+    };
+    let Some(option) = options
+        .iter()
+        .find(|option| acp_option_id(option).as_deref() == Some(selected))
+    else {
+        tracing::warn!(
+            client_id,
+            "rejected ACP permission request with unverified option id"
+        );
+        return;
+    };
+    let option_kind = acp_option_kind(option);
+    if acp_option_is_forbidden(option)
+        || option_kind != "allow_once"
+        || !acp_option_is_allow_once(option)
+    {
+        tracing::warn!(
+            client_id,
+            "rejected ACP permission request with non-one-shot or unknown option kind"
+        );
+        return;
+    }
+    let option_id = selected.to_string();
+    if provider_instance_id.trim().is_empty() {
+        tracing::warn!(
+            client_id,
+            "rejected ACP permission request without provider identity"
+        );
+        return;
+    }
+    let Ok(Some((agent_task_id, agent_task_attempt_id, authoritative_fence, run_deadline_secs))) =
+        db.control_plane_acp_run_binding(&run_id)
+    else {
+        tracing::warn!(
+            client_id,
+            "rejected ACP permission request for unknown or terminal coding run"
+        );
+        return;
+    };
+    let now_secs = chrono::Utc::now().timestamp();
+    if now_secs >= run_deadline_secs {
+        tracing::warn!(client_id, "rejected expired ACP permission request");
+        return;
+    }
+    let binding = AcpPermissionOriginBinding {
+        run_id: run_id.clone(),
+        provider_instance_id: provider_instance_id.trim().to_string(),
+        session_id: session_id.clone(),
+        rpc_request_id: rpc_request_id.clone(),
+        tool_call_hash: tool_call_hash.clone(),
+        option_id,
+        attempt_fence: authoritative_fence,
+    };
+    let now_ms = now_secs.saturating_mul(1000);
+    let runner_timeout = expires_at_unix_secs
+        .map(|expires| expires.saturating_sub(now_secs))
+        .unwrap_or(900);
+    let timeout_secs = runner_timeout
+        .min(run_deadline_secs.saturating_sub(now_secs))
+        .min(900)
+        .max(1);
+    let expires_at = now_secs.saturating_add(timeout_secs);
+    let Ok(binding_hash) = webcodex_core::control_plane::acp_permission_binding_sha256(&binding)
+    else {
+        return;
+    };
+    let input = crate::db::NewOriginApproval {
+        requester_principal: client_id.to_string(),
+        project: None,
+        tool_name: "acp_permission".to_string(),
+        risk_class: HighRiskClass::ExternalAccountWrite,
+        action_summary: format!(
+            "ACP permission request for run {} session {} rpc {}",
+            run_id, session_id, rpc_request_id
+        ),
+        execution_binding_hash: binding_hash,
+        policy_epoch: 0,
+        workflow_session_id: None,
+        agent_task_id: Some(agent_task_id),
+        agent_task_attempt_id: Some(agent_task_attempt_id),
+        control_plan_id: None,
+        expires_at,
+    };
+    let owner_key = (run_id.clone(), rpc_request_id.clone());
+    if acp_permission_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&owner_key)
+        .is_some_and(|owner| owner.connection_id != connection_id)
+    {
+        tracing::warn!(
+            client_id,
+            "rejected cross-connection ACP permission owner overwrite"
+        );
+        return;
+    }
+    let stored = match db.create_acp_permission_approval(
+        &input,
+        &binding,
+        timeout_secs,
+        Some(run_deadline_secs),
+        now_secs,
+    ) {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(client_id, %error, "failed to persist ACP permission approval");
+            return;
+        }
+    };
+    let approval_id = stored.record.approval_id;
+    {
+        let mut owners = acp_permission_owners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if owners
+            .get(&owner_key)
+            .is_some_and(|owner| owner.connection_id != connection_id)
+        {
+            let _ = db.expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs);
+            tracing::warn!(
+                client_id,
+                "rejected concurrent cross-connection ACP permission owner overwrite"
+            );
+            return;
+        }
+        owners.insert(
+            owner_key,
+            AcpPermissionOwner {
+                connection_id: connection_id.to_string(),
+                approval_id: approval_id.clone(),
+                session_id,
+                tool_call_hash,
+            },
+        );
+    }
+    if let Err(error) = db.set_control_plane_coding_run_waiting_permission(&run_id, now_ms) {
+        tracing::warn!(client_id, %error, "failed to project ACP waiting_permission run state");
+    }
+    if let Some((task_id, _attempt_id)) = db.control_plane_coding_run_owner(&run_id).ok().flatten()
+    {
+        if let Some(runtime) = crate::control_plane::active_runtime() {
+            runtime.emit_task_projection(&task_id, now_ms);
+        }
+    }
+    tracing::debug!(client_id, approval_id = %approval_id, "persisted ACP permission request");
+}
+
+/// Check that the exact owning live streaming Runner session is still connected.
+pub(crate) fn acp_permission_decision_session_live(
+    approval_id: &str,
+    binding: &AcpPermissionOriginBinding,
+) -> bool {
+    let owners = acp_permission_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(owner) = owners.get(&(binding.run_id.clone(), binding.rpc_request_id.clone())) else {
+        return false;
+    };
+    if owner.approval_id != approval_id
+        || owner.session_id != binding.session_id
+        || owner.tool_call_hash != binding.tool_call_hash
+    {
+        return false;
+    }
+    control_channels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&owner.connection_id)
+        .is_some_and(|sender| !sender.is_closed())
+}
+
+/// Route one operator decision ONLY to the exact connected Runner session that
+/// owns the request. Missing/disconnected owners expire the pending approval
+/// fail-closed so a late approval can never retarget another session.
+pub(crate) fn route_acp_permission_decision(
+    db: Option<&Arc<crate::Database>>,
+    approval_id: &str,
+    binding: &AcpPermissionOriginBinding,
+    decision: &str,
+) -> usize {
+    let key = (binding.run_id.clone(), binding.rpc_request_id.clone());
+    if decision != "allow_once" && decision != "deny_once" {
+        let owner = acp_permission_owners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+        if owner.is_some() {
+            expire_missing_acp_owner(db, approval_id);
+        }
+        return 0;
+    }
+    if binding
+        .option_id
+        .trim()
+        .eq_ignore_ascii_case("allow_always")
+    {
+        let owner = acp_permission_owners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+        if owner.is_some() {
+            expire_missing_acp_owner(db, approval_id);
+        }
+        return 0;
+    }
+    let owner = acp_permission_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&key);
+    let Some(owner) = owner else {
+        expire_missing_acp_owner(db, approval_id);
+        return 0;
+    };
+    if owner.approval_id != approval_id
+        || owner.session_id != binding.session_id
+        || owner.tool_call_hash != binding.tool_call_hash
+    {
+        expire_missing_acp_owner(db, approval_id);
+        return 0;
+    }
+    let sender = control_channels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&owner.connection_id)
+        .filter(|sender| !sender.is_closed())
+        .cloned();
+    let Some(sender) = sender else {
+        expire_missing_acp_owner(db, approval_id);
+        return 0;
+    };
+    let envelope = RunnerEnvelope::AcpPermissionDecision {
+        run_id: binding.run_id.clone(),
+        session_id: binding.session_id.clone(),
+        rpc_request_id: binding.rpc_request_id.clone(),
+        tool_call_hash: binding.tool_call_hash.clone(),
+        decision: decision.to_string(),
+        option_id: Some(binding.option_id.clone()),
+    };
+    if sender.try_send(envelope).is_ok() {
+        1
+    } else {
+        expire_missing_acp_owner(db, approval_id);
+        0
+    }
+}
+
+fn expire_missing_acp_owner(db: Option<&Arc<crate::Database>>, approval_id: &str) {
+    let Some(db) = db else {
+        return;
+    };
+    let now_secs = chrono::Utc::now().timestamp();
+    let expired = db
+        .expire_control_plane_acp_approval_for_session_loss(approval_id, now_secs)
+        .unwrap_or(false);
+    if expired {
+        if let Some(runtime) = crate::control_plane::active_runtime() {
+            runtime.wake_scheduler();
+        }
+    }
+}
+
+fn expire_acp_permissions_for_disconnected_connection(
+    db: Option<&Arc<crate::Database>>,
+    connection_id: &str,
+) {
+    let removed = {
+        let mut owners = acp_permission_owners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys: Vec<(String, String)> = owners
+            .iter()
+            .filter(|(_, owner)| owner.connection_id == connection_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut removed = Vec::new();
+        for key in keys {
+            if let Some(owner) = owners.remove(&key) {
+                removed.push(owner.approval_id);
+            }
+        }
+        removed
+    };
+    if removed.is_empty() {
+        return;
+    }
+    let now_secs = chrono::Utc::now().timestamp();
+    let mut expired_any = false;
+    if let Some(db) = db {
+        for approval_id in removed {
+            if db
+                .expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs)
+                .unwrap_or(false)
+            {
+                expired_any = true;
+            }
+        }
+    }
+    if expired_any {
+        if let Some(runtime) = crate::control_plane::active_runtime() {
+            runtime.wake_scheduler();
+        }
+    }
+}
+
+/// Server shutdown sweep: expire every still-owned pending ACP approval so a
+/// late operator decision after shutdown/restart always fails closed.
+pub(crate) fn sweep_acp_permission_owners_for_shutdown(db: Option<&Arc<crate::Database>>) {
+    let removed: Vec<String> = {
+        let mut owners = acp_permission_owners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        owners.drain().map(|(_, owner)| owner.approval_id).collect()
+    };
+    if removed.is_empty() {
+        return;
+    }
+    let now_secs = chrono::Utc::now().timestamp();
+    if let Some(db) = db {
+        for approval_id in removed {
+            let _ = db.expire_control_plane_acp_approval_for_session_loss(&approval_id, now_secs);
+        }
+    }
 }
 
 fn control_channels() -> &'static StdMutex<HashMap<String, mpsc::Sender<RunnerEnvelope>>> {
@@ -654,6 +1072,7 @@ async fn run_runner_session_with_pump(
     }
 
     unregister_control_channel(connection_id);
+    expire_acp_permissions_for_disconnected_connection(db.as_ref(), connection_id);
     drop(out_tx);
     if !writer_observed {
         match tokio::time::timeout(STREAM_TASK_JOIN_TIMEOUT, &mut writer_task).await {
@@ -1051,6 +1470,68 @@ async fn dispatch_inbound(
                                 "failed to persist secret lease revocation ack"
                             );
                         }
+                    }
+                }
+            }
+        }
+        RunnerEnvelope::AcpPermissionRequest {
+            run_id,
+            provider_instance_id,
+            session_id,
+            rpc_request_id,
+            tool_call_hash,
+            options,
+            option_id,
+            attempt_fence,
+            expires_at_unix_secs,
+        } => {
+            if let Some(db) = db {
+                persist_inbound_acp_permission_request(
+                    db,
+                    connection_id,
+                    client_id,
+                    run_id,
+                    provider_instance_id,
+                    session_id,
+                    rpc_request_id,
+                    tool_call_hash,
+                    options,
+                    option_id,
+                    attempt_fence,
+                    expires_at_unix_secs,
+                );
+            }
+        }
+        RunnerEnvelope::AcpPermissionDecision {
+            run_id,
+            rpc_request_id,
+            decision,
+            ..
+        } => {
+            // Runner -> Server expiry/cancel notification: expire the pending
+            // approval and remove ownership so a late operator approve fails.
+            if matches!(decision.as_str(), "expired" | "cancelled" | "deny_once") {
+                let owner = {
+                    let mut owners = acp_permission_owners()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let key = (run_id, rpc_request_id);
+                    if owners
+                        .get(&key)
+                        .is_some_and(|owner| owner.connection_id == connection_id)
+                    {
+                        owners.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(owner) = owner {
+                    if let Some(db) = db {
+                        let now_secs = chrono::Utc::now().timestamp();
+                        let _ = db.expire_control_plane_acp_approval_for_session_loss(
+                            &owner.approval_id,
+                            now_secs,
+                        );
                     }
                 }
             }
