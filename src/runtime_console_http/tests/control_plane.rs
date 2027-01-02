@@ -1,7 +1,7 @@
 use super::*;
 use crate::control_plane::{ControlPlaneConfig, ControlPlaneEvent, ControlPlaneRuntime};
 use crate::tool_runtime::console_communication_principal;
-use webcodex_core::authority::SCOPE_COMMUNICATION_READ;
+use webcodex_core::authority::SCOPE_RUNTIME_READ;
 use webcodex_core::control_plane::ControlPlaneTaskState;
 
 fn runtime_with_control_plane(
@@ -279,7 +279,7 @@ async fn sse_emits_lagged_notice_when_ring_buffer_evicts_cursor() {
 async fn control_plane_sse_authority_scope_is_enforced() {
     let (_tmp, _db, runtime, cp) = runtime_with_control_plane(16);
     cp.shutdown();
-    let limited = scoped_oauth(&[SCOPE_COMMUNICATION_READ]);
+    let limited = scoped_oauth(&[SCOPE_RUNTIME_READ]);
     let service = direct_service(runtime.clone(), limited);
     let response = TestClient::get("http://localhost/api/runtime-console/events")
         .send(&service)
@@ -295,7 +295,7 @@ async fn control_plane_sse_authority_scope_is_enforced() {
 }
 
 fn unique_read_auth(tag: &str) -> AuthContext {
-    let mut auth = scoped_oauth(&[SCOPE_COMMUNICATION_READ]);
+    let mut auth = scoped_oauth(&[SCOPE_RUNTIME_READ]);
     auth.user_id = Some(format!("runtime-console-{tag}"));
     auth.username = Some(format!("runtime-console-{tag}"));
     auth

@@ -399,13 +399,13 @@
 
 .workspace {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) 330px;
+  grid-template-columns: 196px minmax(0, 1fr) 312px;
   gap: 12px;
   min-height: 0;
 }
 
 .workspace[data-outline="closed"] {
-  grid-template-columns: minmax(0, 1fr) 330px;
+  grid-template-columns: minmax(0, 1fr) 312px;
 }
 
 .outline,
@@ -766,17 +766,19 @@
 .inspectorTabs {
   display: flex;
   gap: 2px;
-  padding: 6px 8px 0;
+  padding: 6px 6px 0;
   border-bottom: 1px solid var(--ui-border-subtle);
   overflow-x: auto;
 }
 
 .inspectorTab {
+  flex: 1 1 0;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 4px;
   min-height: 32px;
-  padding: 0 9px;
+  padding: 0 5px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;

@@ -555,7 +555,7 @@
   "controlPlane.title": "Control Plane",
   "controlPlane.operatorTag": "LocalOperatorSession",
   "controlPlane.localOnly": "Control Plane is only available for the local WebCodex Server.",
-  "controlPlane.denied": "Control Plane access requires communication read permission.",
+  "controlPlane.denied": "Control Plane access requires runtime read permission.",
   "controlPlane.loadError": "Control Plane could not be loaded.",
   "controlPlane.refreshError": "Control Plane refresh failed; previous data retained.",
   "controlPlane.loading": "Loading Control Plane…",

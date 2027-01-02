@@ -555,7 +555,7 @@
   "controlPlane.title": "控制面",
   "controlPlane.operatorTag": "LocalOperatorSession",
   "controlPlane.localOnly": "控制面僅適用於本機 WebCodex Server。",
-  "controlPlane.denied": "控制面存取需要通訊讀取權限。",
+  "controlPlane.denied": "控制面存取需要執行階段讀取權限。",
   "controlPlane.loadError": "控制面載入失敗。",
   "controlPlane.refreshError": "控制面重新整理失敗，已保留上次資料。",
   "controlPlane.loading": "正在載入控制面…",

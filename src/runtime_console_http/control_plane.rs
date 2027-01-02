@@ -11,7 +11,7 @@ use webcodex_store::{
     TaskDependencyRecord, TaskWorktreeLeaseRecord, VerificationEvidenceRecord,
 };
 
-use super::{prepared_read, require_communication_read, ConsoleResult, RuntimeConsoleError};
+use super::{prepared_read, require_runtime_read, ConsoleResult, RuntimeConsoleError};
 use crate::control_plane::state_projection::{project_plan_state, project_task_state};
 use crate::control_plane::unix_ms_now;
 use crate::tool_runtime::{console_communication_principal, ToolRuntime};
@@ -259,7 +259,7 @@ fn dependency_rows(db: &crate::Database, task_id: &str) -> StoreResult<Vec<TaskD
 #[handler]
 pub(crate) async fn overview(req: &mut Request, depot: &mut Depot) -> ConsoleResult {
     let (runtime, auth) = prepared_read(req, depot).await?;
-    require_communication_read(&auth)?;
+    require_runtime_read(&auth)?;
     let principal = principal_for(&auth)?;
     let db = database_for(&runtime)?;
     let limit = parse_limit(req)?;
@@ -361,7 +361,7 @@ pub(crate) async fn overview(req: &mut Request, depot: &mut Depot) -> ConsoleRes
 #[handler]
 pub(crate) async fn goal(req: &mut Request, depot: &mut Depot) -> ConsoleResult {
     let (runtime, auth) = prepared_read(req, depot).await?;
-    require_communication_read(&auth)?;
+    require_runtime_read(&auth)?;
     let principal = principal_for(&auth)?;
     let db = database_for(&runtime)?;
     let goal_id = required_param(req, "goal_id")?;
@@ -584,7 +584,7 @@ pub(crate) async fn goal(req: &mut Request, depot: &mut Depot) -> ConsoleResult 
 #[handler]
 pub(crate) async fn task(req: &mut Request, depot: &mut Depot) -> ConsoleResult {
     let (runtime, auth) = prepared_read(req, depot).await?;
-    require_communication_read(&auth)?;
+    require_runtime_read(&auth)?;
     let principal = principal_for(&auth)?;
     let db = database_for(&runtime)?;
     let task_id = required_param(req, "task_id")?;

@@ -425,7 +425,7 @@ export function ControlPlaneWorkbench({
       )}
 
       {overviewAvailability === "denied" && (
-        <div className={styles.errorState}>{t("Control-plane access requires communication read permission.")}</div>
+        <div className={styles.errorState}>{t("Control-plane access requires runtime read permission.")}</div>
       )}
       {(overviewAvailability === "error" || overviewAvailability === "stale") && (
         <div className={styles.errorState} role="alert">

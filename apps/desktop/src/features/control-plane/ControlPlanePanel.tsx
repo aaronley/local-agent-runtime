@@ -327,7 +327,19 @@ export function ControlPlanePanel({
 
   useEffect(() => {
     if (!tauri || !api) return;
-    setSseStatus("live");
+    setSseStatus(
+      overviewAvailability === "available"
+        ? "live"
+        : overviewAvailability === "denied" || overviewAvailability === "error"
+          ? "error"
+          : overviewAvailability === "stale"
+            ? "reconnecting"
+            : "connecting",
+    );
+  }, [api, overviewAvailability, tauri]);
+
+  useEffect(() => {
+    if (!tauri || !api) return;
     if (pollIntervalMs <= 0) return;
     let stopped = false;
     let timer: number | undefined;
@@ -554,7 +566,9 @@ export function ControlPlanePanel({
           <i className={styles.sseDot} aria-hidden="true" />
           {t(SSE_KEYS[sseStatus])}
         </span>
-        <span className={styles.cursor} data-testid="desktop-sse-cursor">{t("controlPlane.cursor")} {sseCursor || "—"}</span>
+        {(!tauri || sseCursor) && (
+          <span className={styles.cursor} data-testid="desktop-sse-cursor">{t("controlPlane.cursor")} {sseCursor || "—"}</span>
+        )}
         <span className={styles.budgetMeter} data-testid="desktop-budget-meter">
           {t("controlPlane.budgetUsage")} <strong>{formatMicroUsd(totalCostMicros)}</strong>
         </span>

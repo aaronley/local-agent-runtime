@@ -1527,7 +1527,7 @@ Object.assign(RUNTIME_ZH_TEXT, {
   "No": "否",
   "Unknown": "未知",
   "Loading control plane…": "正在加载控制面…",
-  "Control-plane access requires communication read permission.": "控制面访问需要通信读取权限。",
+  "Control-plane access requires runtime read permission.": "控制面访问需要运行时读取权限。",
   "Control plane could not be loaded.": "控制面加载失败。",
   "Control plane refresh failed; previous data retained.": "控制面刷新失败，已保留上次数据。",
   "No tasks or plan steps": "暂无任务或计划步骤",

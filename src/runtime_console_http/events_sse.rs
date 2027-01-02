@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
-use super::{prepared_read, require_communication_read, RuntimeConsoleError};
+use super::{prepared_read, require_runtime_read, RuntimeConsoleError};
 use crate::control_plane::{BufferedControlPlaneEvent, ControlPlaneEvent};
 use crate::tool_runtime::console_communication_principal;
 
@@ -185,7 +185,7 @@ async fn stream_impl(
 ) -> Result<(), RuntimeConsoleError> {
     let query_cursor = reject_query_credentials(req)?;
     let (runtime, auth) = prepared_read(req, depot).await?;
-    require_communication_read(&auth)?;
+    require_runtime_read(&auth)?;
     let principal =
         console_communication_principal(&auth).map_err(|_| RuntimeConsoleError::Request {
             status: 403,
