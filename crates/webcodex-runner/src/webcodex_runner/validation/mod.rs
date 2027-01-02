@@ -11,6 +11,7 @@ mod path;
 pub(crate) mod project;
 mod pyright;
 mod registry;
+pub(crate) mod tree_snapshot;
 
 #[cfg(test)]
 pub(crate) use execute::run_bounded;
@@ -23,12 +24,15 @@ use super::config::RunnerPolicy;
 use super::output::CommandResult;
 use super::projects::load_runner_project_summaries_from_dir;
 use super::shell::cwd_allowed;
+use execute::ValidationExecution;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
+use webcodex_core::control_plane::{SnapshotIncompleteError, VerificationIgnoredPolicy};
+use webcodex_core::runner_protocol::ExecutionSecurityContext;
 use webcodex_core::validation_bridge::{
-    failure_kinds, validate_bridge_request, ValidationBridgeRequest, ValidationBridgeResponse,
-    ValidationBridgeResultEnvelope, VALIDATION_BRIDGE_PROTOCOL_VERSION,
+    bound_error_message, failure_kinds, validate_bridge_request, ValidationBridgeRequest,
+    ValidationBridgeResponse, ValidationBridgeResultEnvelope, VALIDATION_BRIDGE_PROTOCOL_VERSION,
 };
 
 pub(crate) fn handle_validation_request(
@@ -36,9 +40,16 @@ pub(crate) fn handle_validation_request(
     project_registry_dir: &Path,
     payload: &ValidationBridgeRequest,
     shutdown: Option<&AtomicBool>,
+    security_context: Option<&ExecutionSecurityContext>,
 ) -> CommandResult {
     let start = Instant::now();
-    match execute_validation_with_shutdown(policy, project_registry_dir, payload, shutdown) {
+    match execute_validation_with_shutdown(
+        policy,
+        project_registry_dir,
+        payload,
+        shutdown,
+        security_context,
+    ) {
         Ok(response) => {
             let envelope = ValidationBridgeResultEnvelope::ok(response);
             CommandResult {
@@ -64,6 +75,7 @@ fn execute_validation_with_shutdown(
     project_registry_dir: &Path,
     request: &ValidationBridgeRequest,
     shutdown: Option<&AtomicBool>,
+    security_context: Option<&ExecutionSecurityContext>,
 ) -> Result<ValidationBridgeResponse, ValidationBridgeResultEnvelope> {
     if let Err(message) = validate_bridge_request(request) {
         return Err(ValidationBridgeResultEnvelope::err(
@@ -102,12 +114,22 @@ fn execute_validation_with_shutdown(
     let project_root = validate_project_root(policy, &project)?;
 
     match meta.adapter_id {
-        "pyright" => Ok(pyright::run_pyright(
-            &project_root,
-            request,
-            policy.max_timeout_secs,
-            shutdown,
-        )),
+        "pyright" => {
+            let execution = ValidationExecution {
+                policy,
+                security_context,
+                project_root: &project_root,
+            };
+            Ok(run_adapter_with_snapshots(&project_root, request, || {
+                pyright::run_pyright(
+                    &project_root,
+                    request,
+                    policy.max_timeout_secs,
+                    shutdown,
+                    &execution,
+                )
+            }))
+        }
         other => Err(ValidationBridgeResultEnvelope::err(
             failure_kinds::ADAPTER_NOT_FOUND,
             format!("adapter '{other}' is registered but not executable in this build"),
@@ -137,6 +159,26 @@ fn execute_validation_at_root_with_program(
     max_timeout_secs: u64,
     program: Option<PathBuf>,
 ) -> Result<ValidationBridgeResponse, ValidationBridgeResultEnvelope> {
+    let policy = RunnerPolicy::default();
+    execute_validation_at_root_with_program_and_context(
+        project_root,
+        request,
+        max_timeout_secs,
+        program,
+        &policy,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn execute_validation_at_root_with_program_and_context(
+    project_root: &Path,
+    request: &ValidationBridgeRequest,
+    max_timeout_secs: u64,
+    program: Option<PathBuf>,
+    policy: &RunnerPolicy,
+    security_context: Option<&ExecutionSecurityContext>,
+) -> Result<ValidationBridgeResponse, ValidationBridgeResultEnvelope> {
     if let Err(message) = validate_bridge_request(request) {
         return Err(ValidationBridgeResultEnvelope::err(
             failure_kinds::INVALID_ARGUMENTS,
@@ -156,18 +198,69 @@ fn execute_validation_at_root_with_program(
         ));
     }
     match meta.adapter_id {
-        "pyright" => Ok(pyright::run_pyright_with_program(
-            project_root,
-            request,
-            max_timeout_secs,
-            None,
-            program,
-        )),
+        "pyright" => {
+            let execution = ValidationExecution {
+                policy,
+                security_context,
+                project_root,
+            };
+            Ok(run_adapter_with_snapshots(project_root, request, || {
+                pyright::run_pyright_with_program(
+                    project_root,
+                    request,
+                    max_timeout_secs,
+                    None,
+                    program,
+                    &execution,
+                )
+            }))
+        }
         other => Err(ValidationBridgeResultEnvelope::err(
             failure_kinds::ADAPTER_NOT_FOUND,
             format!("adapter '{other}' is not executable"),
         )),
     }
+}
+
+fn run_adapter_with_snapshots(
+    project_root: &Path,
+    request: &ValidationBridgeRequest,
+    execute: impl FnOnce() -> ValidationBridgeResponse,
+) -> ValidationBridgeResponse {
+    if request.capture_verification_snapshot != Some(true) {
+        return execute();
+    }
+    let ignored_policy = request
+        .ignored_policy
+        .unwrap_or(VerificationIgnoredPolicy::DEFAULT);
+    let pre = match tree_snapshot::capture_verification_tree_snapshot(project_root, ignored_policy)
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return snapshot_incomplete_response(request, &error),
+    };
+    let mut response = execute();
+    let post = match tree_snapshot::capture_verification_tree_snapshot(project_root, ignored_policy)
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return snapshot_incomplete_response(request, &error),
+    };
+    response.diff_sha256 = post.diff_sha256.clone().or_else(|| pre.diff_sha256.clone());
+    response.pre_snapshot = Some(pre);
+    response.post_snapshot = Some(post);
+    response
+}
+
+fn snapshot_incomplete_response(
+    request: &ValidationBridgeRequest,
+    error: &SnapshotIncompleteError,
+) -> ValidationBridgeResponse {
+    let mut response = base_response(request, false);
+    response.failure_kind = Some(failure_kinds::SNAPSHOT_INCOMPLETE.to_string());
+    response.message = Some(bound_error_message(format!(
+        "verification snapshot incomplete: {}",
+        error.reason
+    )));
+    response
 }
 
 fn resolve_runner_project(
@@ -224,6 +317,9 @@ pub(crate) fn base_response(
         stderr_capped: false,
         stderr_summary: None,
         message: None,
+        pre_snapshot: None,
+        post_snapshot: None,
+        diff_sha256: None,
     }
 }
 

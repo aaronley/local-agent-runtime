@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use webcodex_core::control_plane::VerificationTreeSnapshot;
 use webcodex_core::validation_source::{
     ValidationSourceFence, ValidationSourceState, MAX_SOURCE_GENERATION,
 };
@@ -134,6 +135,37 @@ impl ValidationSourceRegistry {
         ValidationSourceState::observe(start, self.capture(project).as_ref())
     }
 
+    /// Derives freshness from optional Runner-captured `wc-verify-tree-v1`
+    /// pre/post snapshots carried in a validation output. Missing, malformed,
+    /// or incomplete evidence fails closed to `Unproven`; complete mismatching
+    /// snapshots fail closed to `Stale`.
+    pub(crate) fn observe_verification_output(
+        &self,
+        project: &str,
+        start: Option<&ValidationSourceFence>,
+        output: &serde_json::Value,
+    ) -> ValidationSourceState {
+        let (pre, post) = verification_snapshots_from_output(output);
+        ValidationSourceState::observe_with_verification_snapshots(
+            start,
+            self.capture(project).as_ref(),
+            pre.as_ref(),
+            post.as_ref(),
+        )
+    }
+
+    pub(crate) fn refresh_state(
+        &self,
+        project: &str,
+        previous: &ValidationSourceState,
+    ) -> ValidationSourceState {
+        ValidationSourceState::refresh_preserving_current(
+            previous,
+            previous.start_fence.as_ref(),
+            self.capture(project).as_ref(),
+        )
+    }
+
     pub(crate) fn begin(&self, project: &str) -> Option<MutationObservationGuard> {
         let state = self.project(project)?;
         {
@@ -198,6 +230,48 @@ impl Drop for MutationObservationGuard {
             }
         }
     }
+}
+
+fn verification_snapshots_from_output(
+    output: &serde_json::Value,
+) -> (
+    Option<VerificationTreeSnapshot>,
+    Option<VerificationTreeSnapshot>,
+) {
+    fn read(
+        container: &serde_json::Value,
+    ) -> Option<(
+        Option<VerificationTreeSnapshot>,
+        Option<VerificationTreeSnapshot>,
+    )> {
+        let object = container.as_object()?;
+        if !object.contains_key("pre_snapshot") && !object.contains_key("post_snapshot") {
+            return None;
+        }
+        let parse = |key: &str| {
+            object
+                .get(key)
+                .filter(|value| !value.is_null())
+                .cloned()
+                .and_then(|value| serde_json::from_value::<VerificationTreeSnapshot>(value).ok())
+        };
+        Some((parse("pre_snapshot"), parse("post_snapshot")))
+    }
+    if let Some(found) = read(output) {
+        return found;
+    }
+    for key in [
+        "validation",
+        "validation_bridge",
+        "validation_result",
+        "bridge_response",
+        "validation_summary",
+    ] {
+        if let Some(nested) = output.get(key).and_then(read) {
+            return nested;
+        }
+    }
+    (None, None)
 }
 
 /// Conservative potential-source-effect classification, derived from canonical

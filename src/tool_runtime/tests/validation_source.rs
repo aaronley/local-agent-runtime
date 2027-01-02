@@ -219,3 +219,65 @@ fn source_fence_capacity_does_not_evict_active_writers() {
     writer.finish(&noop());
     assert!(registry.capture("p").unwrap().quiescent);
 }
+
+fn snapshot_json(completeness: &str, head: &str, tree: &str) -> serde_json::Value {
+    serde_json::json!({
+        "algorithm": "wc-verify-tree-v1",
+        "completeness": completeness,
+        "ignored_policy": "exclude_build_caches_only",
+        "head_sha": head,
+        "head_tree_sha": "b".repeat(40),
+        "index_sha256": "c".repeat(64),
+        "tree_snapshot_sha256": tree,
+        "entry_count": 2,
+        "total_bytes": 64
+    })
+}
+
+#[test]
+fn runner_snapshot_evidence_is_required_for_current_freshness() {
+    let registry = ValidationSourceRegistry::default();
+    let start = registry.capture("p").unwrap();
+    let pre = snapshot_json("complete", &"a".repeat(40), &"d".repeat(64));
+    let mut output = serde_json::json!({"pre_snapshot": pre, "post_snapshot": pre});
+    let state = registry.observe_verification_output("p", Some(&start), &output);
+    assert_eq!(
+        state.freshness,
+        ValidationFreshness::Current {
+            algorithm: "wc-verify-tree-v1".to_string(),
+            head_sha: "a".repeat(40),
+            tree_snapshot_sha256: "d".repeat(64),
+            ignored_policy: "exclude_build_caches_only".to_string(),
+        }
+    );
+    // Refresh preserves Current while the fence remains uncrossed.
+    assert_eq!(registry.refresh_state("p", &state), state);
+    let changed = snapshot_json("complete", &"a".repeat(40), &"e".repeat(64));
+    output["post_snapshot"] = changed;
+    assert_eq!(
+        registry
+            .observe_verification_output("p", Some(&start), &output)
+            .freshness,
+        ValidationFreshness::Stale
+    );
+    let incomplete = snapshot_json("incomplete", &"a".repeat(40), &"d".repeat(64));
+    let output_incomplete = serde_json::json!({"validation": {"pre_snapshot": incomplete, "post_snapshot": incomplete}});
+    assert_eq!(
+        registry
+            .observe_verification_output("p", Some(&start), &output_incomplete)
+            .freshness,
+        ValidationFreshness::Unproven
+    );
+    assert_eq!(
+        registry
+            .observe_verification_output("p", Some(&start), &noop().output)
+            .freshness,
+        ValidationFreshness::Unproven
+    );
+    // Any potential mutation crossing the original fence invalidates Current.
+    registry.begin("p").unwrap().finish(&noop());
+    assert_eq!(
+        registry.refresh_state("p", &state).freshness,
+        ValidationFreshness::Stale
+    );
+}

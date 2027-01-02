@@ -3,7 +3,7 @@
 //! Command argv is built only on the Runner. Structured JSON is captured in full
 //! up to a hard byte cap; oversized output is never tail-parsed.
 
-use super::execute::{resolve_executable, run_bounded};
+use super::execute::{resolve_executable, run_bounded_with_execution, ValidationExecution};
 use super::path::relativize_path;
 use super::{base_response, registry};
 use serde_json::Value;
@@ -23,6 +23,7 @@ pub(crate) fn run_pyright(
     request: &ValidationBridgeRequest,
     max_timeout_secs: u64,
     shutdown: Option<&AtomicBool>,
+    execution: &ValidationExecution<'_>,
 ) -> ValidationBridgeResponse {
     let meta = registry::lookup_adapter(ADAPTER_ID).expect("pyright adapter registered");
     run_pyright_with_program(
@@ -31,6 +32,7 @@ pub(crate) fn run_pyright(
         max_timeout_secs,
         shutdown,
         resolve_executable(meta.env_override, meta.executable_name),
+        execution,
     )
 }
 
@@ -40,6 +42,7 @@ pub(super) fn run_pyright_with_program(
     max_timeout_secs: u64,
     shutdown: Option<&AtomicBool>,
     program: Option<std::path::PathBuf>,
+    execution: &ValidationExecution<'_>,
 ) -> ValidationBridgeResponse {
     let timeout = request.timeout_secs.min(max_timeout_secs).max(1);
     let Some(program) = program else {
@@ -84,7 +87,7 @@ pub(super) fn run_pyright_with_program(
         }
     }
 
-    let captured = run_bounded(&program, &args, &cwd, timeout, shutdown);
+    let captured = run_bounded_with_execution(&program, &args, &cwd, timeout, shutdown, execution);
     let mut response = base_response(request, true);
     response.command_started = captured.spawn_error.is_none();
     response.duration_ms = captured.duration_ms;

@@ -188,23 +188,39 @@ fn run_cleanup(
         let cutoff = now.saturating_sub(crate::EGRESS_AUDIT_RETENTION_SECS);
         let cap = crate::MAX_RETAINED_EGRESS_AUDIT_ROWS as i64;
         let tx = conn.transaction()?;
-        let stale_egress = tx.execute(
-            "DELETE FROM data_egress_audit WHERE created_at <= ?1",
-            [cutoff],
-        )?;
-        let overflow_egress = tx.execute(
-            "DELETE FROM data_egress_audit WHERE rowid IN (
-                SELECT rowid FROM data_egress_audit ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?1)",
-            [cap],
-        )?;
-        let approval_cutoff = now.saturating_sub(crate::APPROVAL_RETENTION_SECS);
-        let stale_approvals = tx.execute(
-            "DELETE FROM human_approvals
-             WHERE status IN ('expired', 'consumed', 'denied', 'revoked')
-               AND COALESCE(consumed_at, decided_at, expires_at, created_at) <= ?1
-               AND NOT (status = 'approved' AND consumed_at IS NULL AND expires_at > ?2)",
-            rusqlite::params![approval_cutoff, now],
-        )?;
+        let (stale_egress, overflow_egress) = if !crate::schema::table_columns(
+            &tx,
+            "data_egress_audit",
+        )?
+        .is_empty()
+        {
+            let stale = tx.execute(
+                "DELETE FROM data_egress_audit WHERE created_at <= ?1",
+                [cutoff],
+            )?;
+            let overflow = tx.execute(
+                "DELETE FROM data_egress_audit WHERE rowid IN (
+                    SELECT rowid FROM data_egress_audit ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?1)",
+                [cap],
+            )?;
+            (stale, overflow)
+        } else {
+            (0, 0)
+        };
+        let stale_approvals = if !crate::schema::table_columns(&tx, "human_approvals")?.is_empty() {
+            let approval_cutoff = now.saturating_sub(crate::APPROVAL_RETENTION_SECS);
+            let guard = crate::schema::approval_reference_guard_sql(&tx)?;
+            let sql = format!(
+                "DELETE FROM human_approvals
+                 WHERE status IN ('expired', 'consumed', 'denied', 'revoked')
+                   AND COALESCE(consumed_at, decided_at, expires_at, created_at) <= ?1
+                   AND NOT (status = 'approved' AND consumed_at IS NULL AND expires_at > ?2)
+                   {guard}"
+            );
+            tx.execute(&sql, rusqlite::params![approval_cutoff, now])?
+        } else {
+            0
+        };
         tx.commit()?;
         report.egress_audit_rows_pruned = (stale_egress + overflow_egress) as u64;
         report.approval_rows_pruned = stale_approvals as u64;

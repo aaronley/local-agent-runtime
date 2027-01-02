@@ -1065,6 +1065,18 @@ impl Database {
             "UPDATE wc_goals SET plan_json = ?2, revision = ?3, updated_at_unix_ms = ?4, plan_revision_count = plan_revision_count + 1 WHERE goal_id = ?1 AND revision = ?5",
             params![goal_id, plan.persisted_json()?, next_revision, now, expected_revision],
         ).map_err(goal_store_error)?;
+        crate::Database::supersede_active_control_plans_for_goal_in_tx(
+            &transaction,
+            goal_id,
+            "plan_superseded",
+            now,
+        )
+        .map_err(|error| {
+            GoalStoreError::new(
+                "goal_plan_supersession_failed",
+                format!("ControlPlan supersession failed: {error}"),
+            )
+        })?;
         record_idempotent_goal(
             &transaction,
             principal,

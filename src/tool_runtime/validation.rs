@@ -597,9 +597,12 @@ impl ToolRuntime {
         result.output["backend"] = json!(provenance.backend);
         result.output["action"] = json!(action);
         result.output["adapter"] = json!(adapter.tool_identity());
-        result.output["source_state"] = json!(self
-            .validation_sources
-            .observe(&resolved.resolved_id, source_fence.as_ref()));
+        let source_state = self.validation_sources.observe_verification_output(
+            &resolved.resolved_id,
+            source_fence.as_ref(),
+            &result.output,
+        );
+        result.output["source_state"] = json!(source_state);
         sanitize_project_validation_output(&mut result.output);
         result
     }
@@ -767,9 +770,12 @@ impl ToolRuntime {
             )
             .await
         };
-        result.output["source_state"] = json!(self
-            .validation_sources
-            .observe(&source_project, source_fence.as_ref()));
+        let source_state = self.validation_sources.observe_verification_output(
+            &source_project,
+            source_fence.as_ref(),
+            &result.output,
+        );
+        result.output["source_state"] = json!(source_state);
         result
     }
 

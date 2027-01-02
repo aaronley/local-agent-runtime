@@ -704,17 +704,7 @@ impl CanonicalOrchestrationHost {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .receipt();
-        for child in &mut receipt.children {
-            if let Some(source) = child.source_state.as_mut() {
-                if source.freshness != webcodex_core::validation_source::ValidationFreshness::Stale
-                {
-                    *source = self
-                        .tools
-                        .validation_sources
-                        .observe(&self.project, source.start_fence.as_ref());
-                }
-            }
-        }
+        refresh_receipt_source_states(&self.tools.validation_sources, &self.project, &mut receipt);
         receipt
     }
 
@@ -946,9 +936,77 @@ impl CanonicalOrchestrationHost {
     }
 }
 
+fn refresh_receipt_source_states(
+    validation_sources: &super::validation_source::ValidationSourceRegistry,
+    project: &str,
+    receipt: &mut OrchestrationEffectReceipt,
+) {
+    for child in &mut receipt.children {
+        if let Some(source) = child.source_state.clone() {
+            child.source_state = Some(validation_sources.refresh_state(project, &source));
+        }
+    }
+}
+
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[test]
+    fn effect_receipt_refresh_downgrades_current_after_subsequent_mutation() {
+        let registry = super::super::validation_source::ValidationSourceRegistry::default();
+        let start = registry.capture("demo").expect("source fence");
+        let snapshot = webcodex_core::control_plane::VerificationTreeSnapshot {
+            algorithm: webcodex_core::control_plane::VerificationSnapshotAlgorithm::WcVerifyTreeV1,
+            completeness: webcodex_core::control_plane::VerificationSnapshotCompleteness::Complete,
+            ignored_policy:
+                webcodex_core::control_plane::VerificationIgnoredPolicy::ExcludeBuildCachesOnly,
+            head_sha: "a".repeat(40),
+            head_tree_sha: "b".repeat(40),
+            index_sha256: "c".repeat(64),
+            tree_snapshot_sha256: "d".repeat(64),
+            diff_sha256: None,
+            entry_count: 1,
+            total_bytes: 3,
+            incomplete_reason: None,
+        };
+        let current = webcodex_core::validation_source::ValidationSourceState::observe_with_verification_snapshots(
+            Some(&start),
+            Some(&start),
+            Some(&snapshot),
+            Some(&snapshot),
+        );
+        assert!(current.freshness.is_current());
+        let mut receipt = OrchestrationEffectReceipt {
+            children: vec![ConsequentialChildReceipt {
+                ordinal: 1,
+                tool: "project_validate".to_string(),
+                outcome: ConsequentialChildOutcome::KnownResult,
+                success: Some(true),
+                source_state: Some(current),
+                state_changed: Some(false),
+                job_id: None,
+                continuation: None,
+            }],
+            ..OrchestrationEffectReceipt::default()
+        };
+        refresh_receipt_source_states(&registry, "demo", &mut receipt);
+        assert!(receipt.children[0]
+            .source_state
+            .as_ref()
+            .unwrap()
+            .freshness
+            .is_current());
+        let guard = registry.begin("demo").expect("mutation guard");
+        guard.finish(&super::super::ToolResult::ok(serde_json::json!({
+            "changed": true
+        })));
+        refresh_receipt_source_states(&registry, "demo", &mut receipt);
+        assert_eq!(
+            receipt.children[0].source_state.as_ref().unwrap().freshness,
+            webcodex_core::validation_source::ValidationFreshness::Stale
+        );
+    }
 
     #[test]
     fn handoff_receipts_keep_narrow_state_and_identity_fallback_precedence() {

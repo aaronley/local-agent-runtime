@@ -3,8 +3,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use webcodex_core::control_plane::VerificationIgnoredPolicy;
 use webcodex_core::runner_operation::{RunnerProjectOperation, RunnerProjectOperationKind};
 use webcodex_runner_config::paths::paths_equal;
+
+use crate::webcodex_runner::validation::tree_snapshot::capture_verification_tree_snapshot;
 
 use super::super::config::RunnerPolicy;
 use super::super::shell::canonicalize_existing;
@@ -1628,6 +1631,8 @@ struct IntegrateManagedWorktreePayload {
     #[serde(default)]
     expected_tree_snapshot_sha256: Option<serde_json::Value>,
     #[serde(default)]
+    ignored_policy: Option<VerificationIgnoredPolicy>,
+    #[serde(default)]
     author_name: Option<String>,
     #[serde(default)]
     author_email: Option<String>,
@@ -1900,22 +1905,17 @@ fn handle_integrate_managed_worktree_locked(
             serde_json::json!({"expected_base_sha": expected_base_sha}),
         );
     }
-    match payload.expected_tree_snapshot_sha256 {
-        None => {}
-        Some(serde_json::Value::String(_)) => {
-            return managed_worktree_error(
-                start,
-                "unsupported_verification_snapshot",
-                false,
-                None,
-                None,
-                None,
-            )
+    let expected_tree_snapshot_sha256 = match payload.expected_tree_snapshot_sha256 {
+        None => None,
+        Some(serde_json::Value::String(value))
+            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(value.to_ascii_lowercase())
         }
         Some(_) => {
             return managed_worktree_error(start, "invalid_request", false, None, None, None)
         }
-    }
+    };
     let projects = match load_project_files_for_path_resolution(project_registry_dir) {
         Ok(projects) => projects,
         Err(error) => return managed_worktree_error(start, error, false, None, None, None),
@@ -1942,6 +1942,36 @@ fn handle_integrate_managed_worktree_locked(
             Some(&validated.base_sha),
             None,
         );
+    }
+    if let Some(expected_tree_snapshot_sha256) = expected_tree_snapshot_sha256.as_deref() {
+        let ignored_policy = payload
+            .ignored_policy
+            .unwrap_or(VerificationIgnoredPolicy::DEFAULT);
+        let snapshot = match capture_verification_tree_snapshot(&validated.worktree, ignored_policy)
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                return managed_worktree_error(
+                    start,
+                    "verification_snapshot_incomplete",
+                    false,
+                    Some(&validated.base_ref),
+                    Some(&validated.base_sha),
+                    None,
+                )
+            }
+        };
+        if !snapshot.is_complete() || snapshot.tree_snapshot_sha256 != expected_tree_snapshot_sha256
+        {
+            return managed_worktree_error(
+                start,
+                "verification_snapshot_mismatch",
+                false,
+                Some(&validated.base_ref),
+                Some(&validated.base_sha),
+                None,
+            );
+        }
     }
     let author_name = match payload.author_name {
         None => "WebCodex".to_string(),
@@ -3502,6 +3532,43 @@ mod lifecycle_integration_tests {
         )
     }
 
+    fn create_managed_test_reparse(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(target).unwrap();
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    link.to_str().unwrap(),
+                    target.to_str().unwrap(),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "junction creation failed");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(target).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    fn remove_managed_test_reparse(link: &Path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_dir(link);
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(link);
+        }
+    }
+
     #[test]
     fn prepare_accepts_branch_and_old_four_five_six_seven_field_payloads() {
         let fixture = fixture();
@@ -3568,7 +3635,27 @@ mod lifecycle_integration_tests {
         );
         assert_eq!(test_git(&fixture.source, &["rev-parse", "HEAD"]), base_sha);
 
-        // Expected verification snapshot is unsupported in Wave 0 and fails closed.
+        // Malformed expected verification snapshot is rejected as invalid_request.
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+                "expected_tree_snapshot_sha256": "not-a-64-hex-sha",
+            }),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("invalid_request")
+        );
+
+        // Expected verification snapshot mismatch fails closed before any Git mutation.
         let (result, error) = call_lifecycle(
             &fixture,
             RunnerProjectOperationKind::IntegrateManagedWorktree,
@@ -3585,8 +3672,9 @@ mod lifecycle_integration_tests {
             error["error_code"]
                 .as_str()
                 .or_else(|| error["error_kind"].as_str()),
-            Some("unsupported_verification_snapshot")
+            Some("verification_snapshot_mismatch")
         );
+        assert_eq!(test_git(&fixture.source, &["rev-parse", "HEAD"]), base_sha);
 
         // Suspicious worktree .gitattributes fails closed.
         std::fs::write(
@@ -3675,6 +3763,104 @@ mod lifecycle_integration_tests {
         assert_eq!(
             std::fs::read_to_string(fixture.source.join("concurrent.txt")).unwrap(),
             "concurrent\n"
+        );
+        assert!(Path::new(&worktree).exists());
+    }
+
+    #[test]
+    fn integrate_verifies_expected_tree_snapshot_match_mismatch_and_incomplete() {
+        use webcodex_core::control_plane::VerificationIgnoredPolicy;
+
+        let fixture = fixture();
+
+        // Matching fresh snapshot integrates successfully.
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        let base_sha = prepared["base_sha"].as_str().unwrap().to_string();
+        std::fs::write(Path::new(&worktree).join("verified.txt"), "verified\n").unwrap();
+        let snapshot =
+            crate::webcodex_runner::validation::tree_snapshot::capture_verification_tree_snapshot(
+                Path::new(&worktree),
+                VerificationIgnoredPolicy::ExcludeBuildCachesOnly,
+            )
+            .expect("fresh worktree snapshot");
+        let (result, output) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+                "expected_tree_snapshot_sha256": snapshot.tree_snapshot_sha256,
+            }),
+        );
+        assert_eq!(result.exit_code, Some(0), "{result:?} {output:?}");
+        assert_eq!(output["outcome"], "managed_worktree_integrated");
+        assert!(!Path::new(&worktree).exists());
+
+        // Snapshot mismatch fails closed without mutating the source or worktree.
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        let base_sha = prepared["base_sha"].as_str().unwrap().to_string();
+        std::fs::write(Path::new(&worktree).join("mismatch.txt"), "mismatch\n").unwrap();
+        let head_before = test_git(&fixture.source, &["rev-parse", "HEAD"]);
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+                "expected_tree_snapshot_sha256": "b".repeat(64),
+            }),
+        );
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("verification_snapshot_mismatch")
+        );
+        assert_eq!(
+            test_git(&fixture.source, &["rev-parse", "HEAD"]),
+            head_before
+        );
+        assert!(Path::new(&worktree).exists());
+
+        // Incomplete snapshot (reparse point inside worktree) fails closed.
+        let prepared = prepare_ok(&fixture, &uuid::Uuid::new_v4().to_string());
+        let (project_id, worktree) = project_identity(&prepared);
+        let base_sha = prepared["base_sha"].as_str().unwrap().to_string();
+        std::fs::write(Path::new(&worktree).join("incomplete.txt"), "incomplete\n").unwrap();
+        let outside = fixture.root.join("outside-reparse-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+        let reparse = Path::new(&worktree).join("linked");
+        create_managed_test_reparse(&reparse, &outside);
+        let (result, error) = call_lifecycle(
+            &fixture,
+            RunnerProjectOperationKind::IntegrateManagedWorktree,
+            serde_json::json!({
+                "project_id": project_id,
+                "path": worktree,
+                "expected_base_sha": base_sha,
+                "lease_state": "integrating",
+                "expected_tree_snapshot_sha256": "c".repeat(64),
+            }),
+        );
+        remove_managed_test_reparse(&reparse);
+        assert_ne!(result.exit_code, Some(0));
+        assert_eq!(
+            error["error_code"]
+                .as_str()
+                .or_else(|| error["error_kind"].as_str()),
+            Some("verification_snapshot_incomplete")
+        );
+        assert_eq!(
+            test_git(&fixture.source, &["rev-parse", "HEAD"]),
+            head_before
         );
         assert!(Path::new(&worktree).exists());
     }

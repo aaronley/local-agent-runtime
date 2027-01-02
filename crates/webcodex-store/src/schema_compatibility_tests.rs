@@ -395,7 +395,7 @@ fn phase3_populated_legacy_tables_migrate_without_data_loss_and_allow_cancelled(
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        1
+        2
     );
     assert_eq!(
         conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
@@ -642,7 +642,7 @@ fn fresh_database_records_phase3_migration_marker_and_indexes() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        1
+        2
     );
     let index_count: i64 = conn
         .query_row(
@@ -702,7 +702,7 @@ fn audit_cleanup_preview_and_apply_work_before_and_after_phase3_migration() {
                 |row| row.get::<_, i64>(0)
             )
             .unwrap(),
-        1
+        2
     );
     drop(db);
     {
@@ -714,4 +714,600 @@ fn audit_cleanup_preview_and_apply_work_before_and_after_phase3_migration() {
     let apply_migrated =
         clean_runtime_status_audit(&path, AuditCleanupMode::Apply { vacuum: false }).unwrap();
     assert_eq!(apply_migrated.updated_events, 1);
+}
+
+fn schema_table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    stmt.query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn schema_trigger_names(conn: &Connection) -> Vec<String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+        .unwrap();
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn drop_phase3_control_tables(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS wc_control_plane_idempotency;
+         DROP TABLE IF EXISTS wc_control_transitions;
+         DROP TABLE IF EXISTS wc_task_verification_evidence;
+         DROP TABLE IF EXISTS wc_task_budget_run_watermarks;
+         DROP TABLE IF EXISTS wc_task_budgets;
+         DROP TABLE IF EXISTS wc_task_worktree_leases;
+         DROP TABLE IF EXISTS wc_task_dependencies;
+         DROP TABLE IF EXISTS wc_control_plans;",
+    )
+    .unwrap();
+}
+
+fn replace_human_approvals_with_v053_shape(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS human_approvals;
+         CREATE TABLE human_approvals (
+            approval_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            requester_principal TEXT NOT NULL,
+            project TEXT,
+            tool_name TEXT NOT NULL,
+            risk_class TEXT NOT NULL,
+            action_summary TEXT NOT NULL,
+            execution_binding_hash TEXT NOT NULL,
+            policy_epoch INTEGER NOT NULL,
+            workflow_session_id TEXT,
+            approver_principal TEXT,
+            approver_kind TEXT,
+            approver_channel TEXT,
+            approver_peer_ip TEXT,
+            decision_reason TEXT,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            decided_at INTEGER,
+            consumed_at INTEGER,
+            execution_outcome TEXT
+         );
+         CREATE INDEX idx_human_approvals_status ON human_approvals(status, expires_at);
+         CREATE INDEX idx_human_approvals_project ON human_approvals(project);
+         CREATE INDEX idx_human_approvals_requester ON human_approvals(requester_principal);",
+    )
+    .unwrap();
+}
+
+const WAVE0_M1_TASKS_DDL: &str = "
+    CREATE TABLE wc_agent_tasks (
+        task_id TEXT PRIMARY KEY,
+        owner_principal_kind TEXT NOT NULL,
+        owner_principal_digest TEXT NOT NULL,
+        assignee_agent_id TEXT,
+        title TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        source_conversation_id TEXT,
+        source_message_id TEXT,
+        referenced_project_id TEXT,
+        state TEXT NOT NULL CHECK(state IN ('ready', 'active', 'succeeded', 'failed', 'cancelled')),
+        latest_attempt_id TEXT,
+        terminal_attempt_id TEXT,
+        created_at_unix_ms INTEGER NOT NULL,
+        updated_at_unix_ms INTEGER NOT NULL,
+        terminal_at_unix_ms INTEGER,
+        cancel_requested_at_unix_ms INTEGER,
+        CHECK(
+            (state IN ('ready', 'active') AND terminal_attempt_id IS NULL AND terminal_at_unix_ms IS NULL)
+            OR (state IN ('succeeded', 'failed') AND terminal_attempt_id IS NOT NULL AND terminal_at_unix_ms IS NOT NULL)
+            OR (state = 'cancelled' AND terminal_at_unix_ms IS NOT NULL)
+        ),
+        FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id),
+        FOREIGN KEY(source_conversation_id) REFERENCES wc_conversations(conversation_id),
+        FOREIGN KEY(source_message_id) REFERENCES wc_conversation_messages(message_id)
+    );
+    CREATE INDEX idx_wc_agent_tasks_owner_updated
+        ON wc_agent_tasks(owner_principal_digest, updated_at_unix_ms DESC, task_id);
+    CREATE INDEX idx_wc_agent_tasks_assignee
+        ON wc_agent_tasks(owner_principal_digest, assignee_agent_id, updated_at_unix_ms DESC);
+";
+
+const WAVE0_M1_ATTEMPTS_DDL: &str = "
+    CREATE TABLE wc_agent_task_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1),
+        assignee_agent_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('active', 'expired', 'succeeded', 'failed', 'cancelled')),
+        lease_expires_at_unix_ms INTEGER NOT NULL,
+        attempt_fence TEXT NOT NULL UNIQUE,
+        attempt_controller_generation INTEGER NOT NULL CHECK(attempt_controller_generation >= 1),
+        created_at_unix_ms INTEGER NOT NULL,
+        started_at_unix_ms INTEGER NOT NULL,
+        terminal_at_unix_ms INTEGER,
+        terminal_result TEXT,
+        terminal_reason TEXT,
+        CHECK(
+            (state = 'active' AND terminal_at_unix_ms IS NULL)
+            OR (state != 'active' AND terminal_at_unix_ms IS NOT NULL)
+        ),
+        UNIQUE(task_id, attempt_number),
+        FOREIGN KEY(task_id) REFERENCES wc_agent_tasks(task_id),
+        FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id)
+    );
+    CREATE UNIQUE INDEX idx_wc_agent_task_attempts_one_active
+        ON wc_agent_task_attempts(task_id) WHERE state = 'active';
+    CREATE INDEX idx_wc_agent_task_attempts_task_number
+        ON wc_agent_task_attempts(task_id, attempt_number DESC);
+    CREATE INDEX idx_wc_agent_task_attempts_assignee
+        ON wc_agent_task_attempts(assignee_agent_id, state, lease_expires_at_unix_ms);
+";
+
+fn build_wave0_m1_database(path: &std::path::PathBuf) {
+    drop(Database::open(path).unwrap());
+    {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        drop_phase3_control_tables(&conn);
+        replace_human_approvals_with_v053_shape(&conn);
+        conn.execute_batch(
+            "DROP TABLE wc_agent_task_attempts;
+             DROP TABLE wc_agent_tasks;",
+        )
+        .unwrap();
+        conn.execute_batch(WAVE0_M1_TASKS_DDL).unwrap();
+        conn.execute_batch(WAVE0_M1_ATTEMPTS_DDL).unwrap();
+        conn.execute(
+            "INSERT INTO wc_schema_migrations(domain, version, applied_at_unix_ms)
+             VALUES ('phase3', 1, 1)
+             ON CONFLICT(domain) DO UPDATE SET version = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO wc_agent_identities
+             (agent_id, owner_principal_kind, owner_principal_digest, handle, display_name,
+              description, specialty_labels_json, profile_revision, created_at_unix_ms,
+              updated_at_unix_ms, current_controller_generation)
+             VALUES ('agent-wave0', 'user', 'digest', 'wave0', 'Wave0', '', '[]', 1, 1, 1, 0);
+             INSERT INTO wc_goals
+             (goal_id, owner_principal_kind, owner_principal_digest, title, objective,
+              controller_agent_id, lifecycle, revision, created_at_unix_ms, updated_at_unix_ms)
+             VALUES ('goal-wave0', 'user', 'digest', 'Goal', 'Objective', 'agent-wave0',
+                     'active', 1, 1, 1);
+             INSERT INTO wc_agent_tasks
+             (task_id, owner_principal_kind, owner_principal_digest, assignee_agent_id, title,
+              instruction, state, latest_attempt_id, created_at_unix_ms, updated_at_unix_ms)
+             VALUES ('task-wave0', 'user', 'digest', 'agent-wave0', 'Wave0 task',
+                     'Instruction', 'ready', 'attempt-wave0', 1, 1);
+             INSERT INTO wc_agent_task_attempts
+             (attempt_id, task_id, attempt_number, assignee_agent_id, state,
+              lease_expires_at_unix_ms, attempt_fence, attempt_controller_generation,
+              created_at_unix_ms, started_at_unix_ms)
+             VALUES ('attempt-wave0', 'task-wave0', 1, 'agent-wave0', 'active', 5000,
+                     'fence-wave0', 1, 1, 1);
+             INSERT INTO human_approvals
+             (approval_id, status, requester_principal, project, tool_name, risk_class,
+              action_summary, execution_binding_hash, policy_epoch, created_at, expires_at)
+             VALUES ('wc_appr_wave00001', 'pending', 'agent:wave0', 'demo', 'run_shell',
+                     'destructive_mutation', 'summary', 'binding', 1, 1, 500);",
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn phase3_fresh_database_has_final_ddl_triggers_and_m2_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fresh-final.db");
+    let db = Database::open(&path).unwrap();
+    let conn = db.conn_for_tests();
+    assert_eq!(
+        conn.query_row(
+            "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    let approval_columns = schema_table_columns(&conn, "human_approvals");
+    for required in [
+        "agent_task_id",
+        "agent_task_attempt_id",
+        "control_plan_id",
+        "approval_origin",
+        "origin_binding_json",
+        "origin_binding_sha256",
+    ] {
+        assert!(approval_columns.iter().any(|c| c == required), "{required}");
+    }
+    let task_columns = schema_table_columns(&conn, "wc_agent_tasks");
+    for required in [
+        "plan_id",
+        "goal_step_id",
+        "role",
+        "priority",
+        "input_whitelist_json",
+        "max_attempts",
+        "verification_required",
+        "require_independent_review",
+        "queued_at_unix_ms",
+        "dispatch_reconciled_generation",
+        "cancel_requested_at_unix_ms",
+        "cancel_reason",
+        "verification_evidence_id",
+        "failure_class",
+    ] {
+        assert!(task_columns.iter().any(|c| c == required), "{required}");
+    }
+    let attempt_columns = schema_table_columns(&conn, "wc_agent_task_attempts");
+    for required in [
+        "verification_phase",
+        "input_wait_message_id",
+        "cancel_requested_at_unix_ms",
+        "failure_class",
+    ] {
+        assert!(attempt_columns.iter().any(|c| c == required), "{required}");
+    }
+    let tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for table in [
+        "wc_control_plans",
+        "wc_task_dependencies",
+        "wc_task_worktree_leases",
+        "wc_task_budgets",
+        "wc_task_budget_run_watermarks",
+        "wc_task_verification_evidence",
+        "wc_control_transitions",
+        "wc_control_plane_idempotency",
+    ] {
+        assert!(tables.iter().any(|name| name == table), "{table}");
+    }
+    let triggers = schema_trigger_names(&conn);
+    for trigger in [
+        "trg_wc_task_verification_evidence_no_self_review",
+        "trg_wc_task_verification_evidence_immutable",
+        "trg_wc_task_verification_evidence_referenced",
+    ] {
+        assert!(triggers.iter().any(|name| name == trigger), "{trigger}");
+    }
+    let indexes: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for index in [
+        "idx_wc_control_plans_active_goal",
+        "idx_wc_task_worktree_leases_live_project",
+        "idx_wc_task_worktree_leases_live_root",
+        "idx_wc_task_worktree_leases_live_attempt",
+        "idx_wc_task_worktree_leases_live_task",
+        "idx_wc_control_plane_idempotency_created",
+    ] {
+        assert!(indexes.iter().any(|name| name == index), "{index}");
+    }
+    drop(conn);
+    drop(db);
+    // Reopening an already-migrated fresh DB performs no M2 rewrite.
+    let reopened = Database::open(&path).unwrap();
+    let conn = reopened.conn_for_tests();
+    assert_eq!(
+        conn.query_row(
+            "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(schema_trigger_names(&conn).len(), triggers.len());
+}
+
+#[test]
+fn phase3_populated_v053_fixture_migrates_through_m1_and_m2() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("populated-v053.db");
+    drop(Database::open(&path).unwrap());
+    replace_with_legacy_phase3_tables(&path, true);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        drop_phase3_control_tables(&conn);
+        replace_human_approvals_with_v053_shape(&conn);
+        conn.execute_batch("DROP TABLE wc_schema_migrations;")
+            .unwrap();
+    }
+    seed_legacy_phase3_rows(&path);
+
+    let db = Database::open(&path).unwrap();
+    let conn = db.conn_for_tests();
+    assert_eq!(
+        conn.query_row(
+            "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT state FROM wc_agent_tasks WHERE task_id = 'task-legacy'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "ready"
+    );
+    assert!(schema_table_columns(&conn, "wc_agent_tasks")
+        .iter()
+        .any(|c| c == "verification_required"));
+    assert!(schema_table_columns(&conn, "wc_agent_task_attempts")
+        .iter()
+        .any(|c| c == "verification_phase"));
+    let origin: String = conn
+        .query_row(
+            "SELECT approval_origin FROM human_approvals WHERE approval_id = 'wc_appr_legacy01'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(origin, "tool_gate");
+    let origin_binding: Option<String> = conn
+        .query_row(
+            "SELECT origin_binding_json FROM human_approvals WHERE approval_id = 'wc_appr_legacy01'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(origin_binding.is_none());
+    let tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for table in [
+        "wc_control_plans",
+        "wc_task_dependencies",
+        "wc_task_worktree_leases",
+        "wc_task_budgets",
+        "wc_task_budget_run_watermarks",
+        "wc_task_verification_evidence",
+        "wc_control_transitions",
+        "wc_control_plane_idempotency",
+    ] {
+        assert!(tables.iter().any(|name| name == table), "{table}");
+    }
+    let triggers = schema_trigger_names(&conn);
+    for trigger in [
+        "trg_wc_task_verification_evidence_no_self_review",
+        "trg_wc_task_verification_evidence_immutable",
+        "trg_wc_task_verification_evidence_referenced",
+    ] {
+        assert_eq!(
+            triggers
+                .iter()
+                .filter(|name| name.as_str() == trigger)
+                .count(),
+            1,
+            "{trigger}"
+        );
+    }
+    // Fresh final columns accept new control-plane state after migration.
+    conn.execute(
+        "INSERT INTO wc_agent_tasks
+         (task_id, owner_principal_kind, owner_principal_digest, title, instruction, state,
+          created_at_unix_ms, updated_at_unix_ms, plan_id, role, verification_required,
+          dispatch_reconciled_generation)
+         VALUES ('task-post-migration', 'user', 'digest', 'Post', 'Instruction', 'ready',
+                 10, 10, 'plan-x', 'implementer', 1, 1)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn phase3_wave0_m1_migrated_database_receives_missing_phase3_columns() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("wave0-m1.db");
+    build_wave0_m1_database(&path);
+    let db = Database::open(&path).unwrap();
+    let conn = db.conn_for_tests();
+    assert_eq!(
+        conn.query_row(
+            "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    for column in [
+        "plan_id",
+        "goal_step_id",
+        "role",
+        "priority",
+        "input_whitelist_json",
+        "max_attempts",
+        "verification_required",
+        "require_independent_review",
+        "queued_at_unix_ms",
+        "dispatch_reconciled_generation",
+        "cancel_reason",
+        "verification_evidence_id",
+        "failure_class",
+    ] {
+        assert!(
+            schema_table_columns(&conn, "wc_agent_tasks")
+                .iter()
+                .any(|c| c == column),
+            "wc_agent_tasks.{column}"
+        );
+    }
+    for column in [
+        "verification_phase",
+        "input_wait_message_id",
+        "cancel_requested_at_unix_ms",
+        "failure_class",
+    ] {
+        assert!(
+            schema_table_columns(&conn, "wc_agent_task_attempts")
+                .iter()
+                .any(|c| c == column),
+            "wc_agent_task_attempts.{column}"
+        );
+    }
+    for column in [
+        "agent_task_id",
+        "agent_task_attempt_id",
+        "control_plan_id",
+        "approval_origin",
+        "origin_binding_json",
+        "origin_binding_sha256",
+    ] {
+        assert!(
+            schema_table_columns(&conn, "human_approvals")
+                .iter()
+                .any(|c| c == column),
+            "human_approvals.{column}"
+        );
+    }
+    assert!(schema_trigger_names(&conn)
+        .iter()
+        .any(|t| t == "trg_wc_task_verification_evidence_no_self_review"));
+    assert_eq!(
+        conn.query_row(
+            "SELECT title FROM wc_agent_tasks WHERE task_id = 'task-wave0'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "Wave0 task"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT approval_origin FROM human_approvals WHERE approval_id = 'wc_appr_wave00001'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "tool_gate"
+    );
+    let default_gen: i64 = conn
+        .query_row(
+            "SELECT dispatch_reconciled_generation FROM wc_agent_tasks WHERE task_id = 'task-wave0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(default_gen, 1);
+    let default_phase: String = conn
+        .query_row(
+            "SELECT verification_phase FROM wc_agent_task_attempts WHERE attempt_id = 'attempt-wave0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(default_phase, "none");
+}
+
+#[test]
+fn phase3_partial_m2_upgrade_is_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("partial-m2.db");
+    build_wave0_m1_database(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE human_approvals ADD COLUMN agent_task_id TEXT;
+             ALTER TABLE wc_agent_tasks ADD COLUMN plan_id TEXT;
+             ALTER TABLE wc_agent_task_attempts ADD COLUMN failure_class TEXT;",
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let first_schema: Vec<(String, String)> = {
+        let conn = db.conn_for_tests();
+        assert_eq!(
+            conn.query_row(
+                "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        let mut stmt = conn
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    drop(db);
+    let reopened = Database::open(&path).unwrap();
+    let conn = reopened.conn_for_tests();
+    assert_eq!(
+        conn.query_row(
+            "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    let second_schema: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(first_schema, second_schema);
+    let triggers = schema_trigger_names(&conn);
+    for trigger in [
+        "trg_wc_task_verification_evidence_no_self_review",
+        "trg_wc_task_verification_evidence_immutable",
+        "trg_wc_task_verification_evidence_referenced",
+    ] {
+        assert_eq!(
+            triggers
+                .iter()
+                .filter(|name| name.as_str() == trigger)
+                .count(),
+            1,
+            "{trigger}"
+        );
+    }
+    assert!(schema_table_columns(&conn, "human_approvals")
+        .iter()
+        .any(|c| c == "origin_binding_sha256"));
+    assert!(schema_table_columns(&conn, "wc_agent_tasks")
+        .iter()
+        .any(|c| c == "verification_evidence_id"));
+    assert!(schema_table_columns(&conn, "wc_agent_task_attempts")
+        .iter()
+        .any(|c| c == "input_wait_message_id"));
 }

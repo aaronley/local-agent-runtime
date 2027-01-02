@@ -18,6 +18,8 @@ fn typecheck_request(project_id: &str) -> ValidationBridgeRequest {
         cwd: None,
         targets: vec![],
         timeout_secs: 30,
+        capture_verification_snapshot: None,
+        ignored_policy: None,
     }
 }
 
@@ -29,6 +31,7 @@ struct FakePyrightSpec {
     stderr: String,
     exit_code: i32,
     delay_ms: u64,
+    mutate_file: Option<(PathBuf, Vec<u8>)>,
 }
 
 impl FakePyrightSpec {
@@ -38,6 +41,7 @@ impl FakePyrightSpec {
             stderr: String::new(),
             exit_code,
             delay_ms: 0,
+            mutate_file: None,
         }
     }
 
@@ -50,6 +54,16 @@ impl FakePyrightSpec {
         self.delay_ms = delay_ms;
         self
     }
+
+    fn with_mutation(mut self, target: &std::path::Path, bytes: &[u8]) -> Self {
+        self.mutate_file = Some((target.to_path_buf(), bytes.to_vec()));
+        self
+    }
+}
+
+#[cfg(unix)]
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Write a platform-native fake `pyright` executable into `bin_dir`:
@@ -67,11 +81,20 @@ fn write_fake_pyright(bin_dir: &std::path::Path, spec: &FakePyrightSpec) -> Path
     if !spec.stderr.is_empty() {
         fs::write(bin_dir.join("pyright.stderr"), &spec.stderr).unwrap();
     }
+    if let Some((_, bytes)) = &spec.mutate_file {
+        fs::write(bin_dir.join("pyright.mutation"), bytes).unwrap();
+    }
     #[cfg(unix)]
     {
         let mut script = String::from("#!/bin/sh\n");
         if spec.delay_ms > 0 {
             script.push_str(&format!("sleep {}\n", spec.delay_ms.div_ceil(1000)));
+        }
+        if let Some((target, _)) = &spec.mutate_file {
+            script.push_str(&format!(
+                "cat \"$(dirname \"$0\")/pyright.mutation\" >> {}\n",
+                shell_single_quote(&target.to_string_lossy())
+            ));
         }
         script.push_str("cat \"$(dirname \"$0\")/pyright.stdout\"\n");
         if !spec.stderr.is_empty() {
@@ -115,6 +138,12 @@ fn write_fake_pyright(bin_dir: &std::path::Path, spec: &FakePyrightSpec) -> Path
         if spec.delay_ms > 0 {
             let seconds = spec.delay_ms.div_ceil(1000);
             script.push_str(&format!("ping -n {} 127.0.0.1 >nul\r\n", seconds + 1));
+        }
+        if let Some((target, _)) = &spec.mutate_file {
+            let escaped = target.to_string_lossy().replace('%', "%%");
+            script.push_str(&format!(
+                "type \"%~dp0pyright.mutation\" >> \"{escaped}\"\r\n"
+            ));
         }
         script.push_str("type \"%~dp0pyright.stdout\"\r\n");
         if !spec.stderr.is_empty() {
@@ -830,4 +859,215 @@ fn unicode_paths_and_messages_are_preserved_relative() {
     assert_eq!(diag.file.as_deref(), Some("源/测试.py"));
     assert_eq!(diag.message, "你好 world");
     assert_eq!(diag.severity, "information");
+}
+
+struct ValidationGitProject {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    empty_config: PathBuf,
+}
+
+fn validation_test_git_program() -> PathBuf {
+    let executable = if cfg!(windows) { "git.exe" } else { "git" };
+    let path = std::env::var_os("PATH").expect("PATH for git");
+    for directory in std::env::split_paths(&path) {
+        if directory.as_os_str().is_empty() || !directory.is_absolute() {
+            continue;
+        }
+        let candidate = directory.join(executable);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("git executable not available");
+}
+
+impl ValidationGitProject {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("project");
+        let empty_config = temp.path().join("empty.gitconfig");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&empty_config, "").unwrap();
+        let project = Self {
+            _temp: temp,
+            root,
+            empty_config,
+        };
+        project.git_ok(&["init", "-q", "-b", "main"]);
+        project.git_ok(&["config", "user.email", "validation@example.com"]);
+        project.git_ok(&["config", "user.name", "Validation Tester"]);
+        project.git_ok(&["config", "core.autocrlf", "false"]);
+        project.git_ok(&["config", "commit.gpgsign", "false"]);
+        fs::create_dir_all(project.root.join("src")).unwrap();
+        fs::write(project.root.join("src/app.py"), "value = 1\n").unwrap();
+        project.git_ok(&["add", "-A"]);
+        project.git_ok(&["commit", "-q", "-m", "initial"]);
+        project
+    }
+
+    fn git_ok(&self, args: &[&str]) {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(validation_test_git_program());
+        command
+            .args(args)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.env_clear();
+        #[cfg(windows)]
+        for name in ["SystemRoot", "PATH", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        #[cfg(not(windows))]
+        for name in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &self.empty_config);
+        let output = command.output().expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn successful_pyright_json() -> &'static str {
+    r#"{
+  "generalDiagnostics": [],
+  "summary": { "errorCount": 0, "warningCount": 0, "informationCount": 0 }
+}"#
+}
+
+#[test]
+fn validation_capture_snapshots_pre_post_and_detects_adapter_mutation() {
+    use webcodex_core::control_plane::{VerificationIgnoredPolicy, VerificationSnapshotAlgorithm};
+    use webcodex_core::runner_protocol::ExecutionSecurityContext;
+
+    let project = ValidationGitProject::new();
+    let bin = crate::tests::executable_tempdir();
+    write_fake_pyright(
+        bin.path(),
+        &FakePyrightSpec::new(successful_pyright_json(), 0),
+    );
+    let mut request = typecheck_request("demo");
+    request.capture_verification_snapshot = Some(true);
+    request.ignored_policy = Some(VerificationIgnoredPolicy::ExcludeBuildCachesOnly);
+
+    let response = with_path(bin.path(), |program| {
+        execute_validation_at_root_with_program(&project.root, &request, 120, program).unwrap()
+    });
+    assert!(response.success, "{response:?}");
+    let pre = response.pre_snapshot.clone().expect("pre snapshot");
+    let post = response.post_snapshot.clone().expect("post snapshot");
+    assert_eq!(pre.algorithm, VerificationSnapshotAlgorithm::WcVerifyTreeV1);
+    assert_eq!(
+        pre.ignored_policy,
+        VerificationIgnoredPolicy::ExcludeBuildCachesOnly
+    );
+    assert!(pre.is_complete());
+    assert!(post.is_complete());
+    assert!(pre.same_complete_tree(&post));
+    assert_eq!(pre.tree_snapshot_sha256, post.tree_snapshot_sha256);
+    assert!(pre.entry_count >= 1);
+    assert_eq!(response.diff_sha256, post.diff_sha256);
+    assert!(response.diff_sha256.is_some());
+
+    request.capture_verification_snapshot = None;
+    let legacy = with_path(bin.path(), |program| {
+        execute_validation_at_root_with_program(&project.root, &request, 120, program).unwrap()
+    });
+    assert!(legacy.success);
+    assert!(legacy.pre_snapshot.is_none());
+    assert!(legacy.post_snapshot.is_none());
+    assert!(legacy.diff_sha256.is_none());
+
+    request.capture_verification_snapshot = Some(false);
+    let legacy_false = with_path(bin.path(), |program| {
+        execute_validation_at_root_with_program(&project.root, &request, 120, program).unwrap()
+    });
+    assert!(legacy_false.success);
+    assert!(legacy_false.pre_snapshot.is_none());
+    assert!(legacy_false.post_snapshot.is_none());
+    assert!(legacy_false.diff_sha256.is_none());
+
+    let target = project.root.join("src/app.py");
+    write_fake_pyright(
+        bin.path(),
+        &FakePyrightSpec::new(successful_pyright_json(), 0).with_mutation(&target, b"# mutated\n"),
+    );
+    request.capture_verification_snapshot = Some(true);
+    let context = ExecutionSecurityContext {
+        sandbox_override: None,
+        egress_policy: None,
+        secret_lease: None,
+    };
+    let policy = crate::webcodex_runner::config::RunnerPolicy::default();
+    let mutated = with_path(bin.path(), |program| {
+        execute_validation_at_root_with_program_and_context(
+            &project.root,
+            &request,
+            120,
+            program,
+            &policy,
+            Some(&context),
+        )
+        .unwrap()
+    });
+    assert!(mutated.success, "{mutated:?}");
+    let pre = mutated.pre_snapshot.clone().expect("pre snapshot");
+    let post = mutated.post_snapshot.clone().expect("post snapshot");
+    assert_eq!(pre.head_sha, post.head_sha);
+    assert_ne!(pre.tree_snapshot_sha256, post.tree_snapshot_sha256);
+    assert!(!pre.same_complete_tree(&post));
+    assert_ne!(pre.diff_sha256, post.diff_sha256);
+    assert_eq!(mutated.diff_sha256, post.diff_sha256);
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "value = 1\n# mutated\n"
+    );
+}
+
+#[test]
+fn validation_snapshot_incomplete_fails_closed_without_running_adapter() {
+    let project = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(project.path()).unwrap();
+    let bin = crate::tests::executable_tempdir();
+    write_fake_pyright(
+        bin.path(),
+        &FakePyrightSpec::new(successful_pyright_json(), 0),
+    );
+    let mut request = typecheck_request("demo");
+    request.capture_verification_snapshot = Some(true);
+    let response = with_path(bin.path(), |program| {
+        execute_validation_at_root_with_program(&root, &request, 120, program).unwrap()
+    });
+    assert!(!response.success);
+    assert_eq!(
+        response.failure_kind.as_deref(),
+        Some(failure_kinds::SNAPSHOT_INCOMPLETE)
+    );
+    assert!(!response.command_started);
+    assert!(response.pre_snapshot.is_none());
+    assert!(response.post_snapshot.is_none());
+    assert!(response.diff_sha256.is_none());
+    let message = response.message.as_deref().unwrap_or_default();
+    assert!(message.chars().count() <= 240);
+    assert!(!message.contains(root.to_str().unwrap()));
+
+    request.capture_verification_snapshot = None;
+    let legacy = with_path(bin.path(), |program| {
+        execute_validation_at_root_with_program(&root, &request, 120, program).unwrap()
+    });
+    assert!(legacy.success, "{legacy:?}");
 }

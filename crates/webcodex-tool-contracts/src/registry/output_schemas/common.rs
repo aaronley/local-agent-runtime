@@ -72,9 +72,30 @@ pub(super) fn validation_source_state_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "description": "Never certifies current source, regardless of execution outcome. Uncrossed covers only canonical potential mutation dispatches in one live Control Project epoch, not external/process writes or an immutable snapshot.",
         "properties": {
-            "freshness": {"type": "string", "enum": ["unproven", "stale"]},
+            "freshness": {
+                "anyOf": [
+                    {"type": "string", "enum": ["unproven", "stale"]},
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "current": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "algorithm": {"type": "string"},
+                                    "head_sha": {"type": "string"},
+                                    "tree_snapshot_sha256": {"type": "string"},
+                                    "ignored_policy": {"type": "string"}
+                                },
+                                "required": ["algorithm", "head_sha", "tree_snapshot_sha256", "ignored_policy"]
+                            }
+                        },
+                        "required": ["current"]
+                    }
+                ]
+            },
             "observed_mutation_fence": {"type": "string", "enum": ["uncrossed", "crossed", "unknown"]},
             "start_fence": {
                 "type": "object", "additionalProperties": false,

@@ -37,6 +37,9 @@ pub use trace_query::{ToolTraceCallRecord, ToolTraceQueryFilter};
 mod communication;
 mod connection_observation;
 pub use connection_observation::with_connection_trace;
+mod control_plan;
+mod control_plane_idempotency;
+mod control_transitions;
 mod history_budget;
 pub use history_budget::{HistoryReadBudget, HistoryReadDiagnostics};
 
@@ -71,11 +74,15 @@ pub use public_ingress::{
 mod peer_collaboration;
 #[cfg(test)]
 mod public_ingress_tests;
+mod task_budgets;
+mod task_dependencies;
+mod verification_evidence;
 mod window_collaboration;
 #[cfg(test)]
 mod window_collaboration_tests;
 mod window_history;
 mod window_operator_migration;
+mod worktree_leases;
 pub use window_collaboration::*;
 mod project_reference;
 mod schema;
@@ -117,9 +124,10 @@ pub use self::agent_wake::{
     AgentWakeState, AGENT_WAKE_CONSUME_TOKEN_PREFIX, AGENT_WAKE_ID_PREFIX,
 };
 pub use self::approvals::{
-    bound_redacted_action_summary, ApprovalConsumeError, ApprovalStoreError, NewPendingApproval,
-    APPROVAL_RETENTION_SECS, DEFAULT_APPROVAL_TTL_SECS, MAX_ACTION_SUMMARY_BYTES,
-    MAX_APPROVAL_LIST_LIMIT, MAX_APPROVAL_TTL_SECS,
+    bound_redacted_action_summary, ApprovalConsumeError, ApprovalStoreError, NewOriginApproval,
+    NewPendingApproval, StoredApprovalRecord, APPROVAL_RETENTION_SECS, DEFAULT_APPROVAL_TTL_SECS,
+    LOCAL_OPERATOR_SESSION_KIND, MAX_ACTION_SUMMARY_BYTES, MAX_APPROVAL_LIST_LIMIT,
+    MAX_APPROVAL_TTL_SECS,
 };
 pub use self::artifact_handoff::{
     ArtifactHandoffAcceptance, ArtifactHandoffAcceptanceClaim, ArtifactHandoffAcceptanceOutcome,
@@ -141,6 +149,21 @@ pub use self::communication::{
     NewConversationMessage, MAX_COMMUNICATION_LIST_LIMIT, MAX_DURABLE_AGENTS,
 };
 pub(crate) use self::connection_observation::StoreDomain;
+pub use self::control_plan::{
+    ControlPlanApprovalOutcome, ControlPlanRecord, NewControlPlan, CONTROL_PLAN_ID_PREFIX,
+    MAX_CONTROL_PLAN_LIST_LIMIT,
+};
+pub use self::control_plane_idempotency::{
+    control_plane_idempotency_key_hash, control_plane_request_hash,
+    validate_control_plane_idempotency_key, ControlPlaneIdempotencyOutcome,
+    ControlPlaneIdempotencyRecord, ControlPlaneIdempotentResponse,
+    CONTROL_PLANE_IDEMPOTENCY_DOMAIN, MAX_CONTROL_PLANE_IDEMPOTENCY_KEY_BYTES,
+    MAX_CONTROL_PLANE_IDEMPOTENCY_RESPONSE_CHARS,
+};
+pub use self::control_transitions::{
+    ControlTransitionRecord, NewControlTransition, MAX_CONTROL_TRANSITIONS_PER_TASK,
+    MAX_CONTROL_TRANSITION_JSON_BYTES,
+};
 pub use self::egress_audit::{
     EGRESS_AUDIT_RETENTION_SECS, MAX_EGRESS_AUDIT_LIST_LIMIT, MAX_EGRESS_AUDIT_RULE_IDS,
     MAX_RETAINED_EGRESS_AUDIT_ROWS,
@@ -196,7 +219,17 @@ pub use self::server_instance::ServerInstanceGuard;
 pub use self::store_primitives::{
     CommunicationPrincipal, CommunicationStoreError, COMMUNICATION_PRINCIPAL_DIGEST_PREFIX,
 };
+pub use self::task_budgets::{
+    AcpRunUsageSample, BudgetRunWatermarkRecord, BudgetWorkerReservation, NewTaskBudget,
+    TaskBudgetRecord, BUDGET_ID_PREFIX, DEFAULT_BUDGET_SOFT_WARN_PCT,
+};
+pub use self::task_dependencies::{TaskDependencyRecord, MAX_TASKS_PER_GOAL};
+pub use self::verification_evidence::{NewVerificationEvidence, VerificationEvidenceRecord};
 pub use self::window_activity::{MAX_WINDOW_ACTIVITY_LIMIT, MAX_WINDOW_LINK_LIMIT};
+pub use self::worktree_leases::{
+    ensure_write_scopes_disjoint, normalize_write_scope_pattern, write_scopes_overlap,
+    NewTaskWorktreeLease, TaskWorktreeLeaseRecord, MAX_WRITE_SCOPE_PATTERN_BYTES,
+};
 
 /// Minimum seconds between two `last_used_at` writes for one credential.
 /// `last_used_at` is display/audit metadata only (token-management listing);

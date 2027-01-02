@@ -1371,3 +1371,277 @@ fn completion_conditions_and_plan_revision_preserve_each_others_history_and_prog
         )
         .is_err());
 }
+
+fn control_plan_step(
+    id: &str,
+    depends_on: &[&str],
+) -> webcodex_core::control_plane::ControlPlanStep {
+    webcodex_core::control_plane::ControlPlanStep {
+        step_id: id.to_string(),
+        title: format!("Step {id}"),
+        instructions: format!("Implement {id}"),
+        role: webcodex_core::control_plane::ControlTaskRole::Implementer,
+        input_whitelist: Vec::new(),
+        depends_on: depends_on.iter().map(|dep| (*dep).to_string()).collect(),
+        require_independent_review: false,
+        verification_required: false,
+        validation_adapter_ids: Vec::new(),
+        max_attempts: 1,
+    }
+}
+
+fn control_plan_input(goal_id: &str, revision: i64, steps: &[&str]) -> crate::NewControlPlan {
+    crate::NewControlPlan {
+        goal_id: goal_id.to_string(),
+        goal_revision: revision,
+        spec: webcodex_core::control_plane::ControlPlanSpec {
+            steps: steps.iter().map(|id| control_plan_step(id, &[])).collect(),
+            project_bindings: Vec::new(),
+            stopping_conditions:
+                webcodex_core::control_plane::ControlPlanStoppingConditions::default(),
+        },
+    }
+}
+
+#[test]
+fn revise_goal_plan_atomically_supersedes_planned_plan_and_revokes_pending_approval() {
+    let (_temp, db, owner) = fixture();
+    let goal = db
+        .create_goal_at(&owner, input("create-plan-supersede"), T0)
+        .unwrap()
+        .goal;
+    let goal_id = goal.summary.goal_id.clone();
+    let plan = db
+        .submit_control_plan(
+            &owner,
+            &control_plan_input(&goal_id, 1, &["step-a"]),
+            webcodex_core::control_plane::ControlPlanApprovalStatus::Planned,
+            T0 + 1,
+        )
+        .unwrap();
+    let approval = db
+        .request_control_plan_approval(&owner, &plan.plan_id, T0 + 1000, T0 + 2)
+        .unwrap();
+    assert_eq!(
+        db.get_control_plan(&plan.plan_id)
+            .unwrap()
+            .unwrap()
+            .pending_approval_id
+            .as_deref(),
+        Some(approval.record.approval_id.as_str())
+    );
+
+    let revised = db
+        .revise_goal_plan_at(
+            &owner,
+            &goal_id,
+            1,
+            replacement(&[("new-step", "New step")], "Supersede active plan"),
+            "revise-supersede-plan",
+            T0 + 3,
+        )
+        .unwrap();
+    assert!(revised.state_changed);
+    assert_eq!(revised.goal.summary.revision, 2);
+
+    let superseded = db.get_control_plan(&plan.plan_id).unwrap().unwrap();
+    assert_eq!(
+        superseded.approval_status,
+        webcodex_core::control_plane::ControlPlanApprovalStatus::Superseded
+    );
+    assert_eq!(superseded.pending_approval_id, None);
+    assert_eq!(superseded.superseded_at_unix_ms, Some(T0 + 3));
+    let revoked = db
+        .get_approval_stored(&approval.record.approval_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        revoked.record.status,
+        webcodex_core::security_plane::ApprovalStatus::Revoked
+    );
+    assert_eq!(
+        revoked.record.decision_reason.as_deref(),
+        Some("plan_superseded")
+    );
+    assert_eq!(
+        revoked.record.decided_at,
+        Some((T0 + 3).div_euclid(1000)),
+        "human_approvals.decided_at must be Unix seconds"
+    );
+    assert!(
+        db.purge_stale_approvals(
+            (T0 + 3).div_euclid(1000) + crate::approvals::APPROVAL_RETENTION_SECS + 1
+        )
+        .unwrap()
+            >= 1,
+        "revoked approval must be prunable once retention has elapsed"
+    );
+
+    // Exact replay does not rewrite state again.
+    let replay = db
+        .revise_goal_plan_at(
+            &owner,
+            &goal_id,
+            1,
+            replacement(&[("new-step", "New step")], "Supersede active plan"),
+            "revise-supersede-plan",
+            T0 + 4,
+        )
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(
+        db.get_control_plan(&plan.plan_id)
+            .unwrap()
+            .unwrap()
+            .approval_status,
+        webcodex_core::control_plane::ControlPlanApprovalStatus::Superseded
+    );
+}
+
+#[test]
+fn revise_goal_plan_supersedes_approved_plan_and_cancels_or_requests_cancel_of_tasks() {
+    let (_temp, db, owner) = fixture();
+    let goal = db
+        .create_goal_at(&owner, input("create-plan-tasks"), T0)
+        .unwrap()
+        .goal;
+    let goal_id = goal.summary.goal_id.clone();
+    let plan = db
+        .submit_control_plan(
+            &owner,
+            &control_plan_input(&goal_id, 1, &["step-a", "step-b"]),
+            webcodex_core::control_plane::ControlPlanApprovalStatus::Planned,
+            T0 + 1,
+        )
+        .unwrap();
+    let approval = db
+        .request_control_plan_approval(&owner, &plan.plan_id, T0 + 1000, T0 + 2)
+        .unwrap();
+    let consumed = db
+        .decide_plan_approval(
+            &approval.record.approval_id,
+            true,
+            "local_operator:local",
+            "local_operator_session",
+            "desktop_local",
+            None,
+            Some("approved"),
+            T0 + 3,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        consumed.record.status,
+        webcodex_core::security_plane::ApprovalStatus::Consumed
+    );
+    assert_eq!(
+        db.get_control_plan(&plan.plan_id)
+            .unwrap()
+            .unwrap()
+            .approval_status,
+        webcodex_core::control_plane::ControlPlanApprovalStatus::Approved
+    );
+
+    let (task_a, task_b): (String, String) = {
+        let conn = db.conn_for_tests();
+        let task_a: String = conn
+            .query_row(
+                "SELECT task_id FROM wc_agent_tasks WHERE plan_id = ?1 AND goal_step_id = 'step-a'",
+                params![plan.plan_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let task_b: String = conn
+            .query_row(
+                "SELECT task_id FROM wc_agent_tasks WHERE plan_id = ?1 AND goal_step_id = 'step-b'",
+                params![plan.plan_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO wc_agent_identities (
+                agent_id, owner_principal_kind, owner_principal_digest, handle,
+                display_name, description, specialty_labels_json, profile_revision,
+                created_at_unix_ms, updated_at_unix_ms, current_controller_generation
+             ) VALUES ('agent-fix', 'user', 'digest', 'agent-fix', 'Agent', '', '[]', 1, 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wc_agent_task_attempts (
+                attempt_id, task_id, attempt_number, assignee_agent_id, state,
+                lease_expires_at_unix_ms, attempt_fence, attempt_controller_generation,
+                created_at_unix_ms, started_at_unix_ms
+             ) VALUES ('wc_agent_task_attempt_fix', ?1, 1, 'agent-fix', 'active',
+                       999999999, 'wc_agent_task_fence_fix', 1, ?2, ?2)",
+            params![task_b, T0 + 4],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE wc_agent_tasks SET state = 'active', latest_attempt_id = 'wc_agent_task_attempt_fix'
+             WHERE task_id = ?1",
+            params![task_b],
+        )
+        .unwrap();
+        (task_a, task_b)
+    };
+
+    let revised = db
+        .revise_goal_plan_at(
+            &owner,
+            &goal_id,
+            1,
+            replacement(&[("replacement", "Replacement")], "Supersede approved plan"),
+            "revise-approved-plan",
+            T0 + 10,
+        )
+        .unwrap();
+    assert!(revised.state_changed);
+    assert_eq!(
+        db.get_control_plan(&plan.plan_id)
+            .unwrap()
+            .unwrap()
+            .approval_status,
+        webcodex_core::control_plane::ControlPlanApprovalStatus::Superseded
+    );
+    let conn = db.conn_for_tests();
+    let (state_a, terminal_attempt_a, failure_class_a, terminal_at_a, cancel_requested_a): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    ) = conn
+        .query_row(
+            "SELECT state, terminal_attempt_id, failure_class, terminal_at_unix_ms,
+                    cancel_requested_at_unix_ms
+             FROM wc_agent_tasks WHERE task_id = ?1",
+            params![task_a],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(state_a, "cancelled");
+    assert_eq!(terminal_attempt_a, None);
+    assert_eq!(failure_class_a.as_deref(), Some("plan_superseded"));
+    assert_eq!(terminal_at_a, Some(T0 + 10));
+    assert_eq!(cancel_requested_a, None);
+    let (state_b, cancel_requested_b, failure_class_b): (String, Option<i64>, Option<String>) =
+        conn.query_row(
+            "SELECT state, cancel_requested_at_unix_ms, failure_class
+             FROM wc_agent_tasks WHERE task_id = ?1",
+            params![task_b],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state_b, "active");
+    assert_eq!(cancel_requested_b, Some(T0 + 10));
+    assert_eq!(failure_class_b, None);
+}

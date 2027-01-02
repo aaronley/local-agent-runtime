@@ -1,10 +1,14 @@
 use super::Database;
+use crate::StoreDomain;
 use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
 
-const PHASE3_AGENT_TASKS_M1_DDL: &str = "
-    CREATE TABLE wc_agent_tasks_m1 (
+pub(crate) fn phase3_agent_tasks_table_sql(table_name: &str, if_not_exists: bool) -> String {
+    let guard = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    format!(
+        "
+    CREATE TABLE {guard}{table_name} (
         task_id TEXT PRIMARY KEY,
         owner_principal_kind TEXT NOT NULL,
         owner_principal_digest TEXT NOT NULL,
@@ -20,7 +24,20 @@ const PHASE3_AGENT_TASKS_M1_DDL: &str = "
         created_at_unix_ms INTEGER NOT NULL,
         updated_at_unix_ms INTEGER NOT NULL,
         terminal_at_unix_ms INTEGER,
+        plan_id TEXT,
+        goal_step_id TEXT,
+        role TEXT CHECK(role IS NULL OR role IN ('implementer', 'reviewer', 'verifier')),
+        priority INTEGER NOT NULL DEFAULT 0,
+        input_whitelist_json TEXT CHECK(input_whitelist_json IS NULL OR length(input_whitelist_json) <= 8192),
+        max_attempts INTEGER NOT NULL DEFAULT 1 CHECK(max_attempts BETWEEN 1 AND 16),
+        verification_required INTEGER NOT NULL DEFAULT 0 CHECK(verification_required IN (0, 1)),
+        require_independent_review INTEGER NOT NULL DEFAULT 0 CHECK(require_independent_review IN (0, 1)),
+        queued_at_unix_ms INTEGER,
+        dispatch_reconciled_generation INTEGER NOT NULL DEFAULT 1 CHECK(dispatch_reconciled_generation >= 0),
         cancel_requested_at_unix_ms INTEGER,
+        cancel_reason TEXT CHECK(cancel_reason IS NULL OR length(cancel_reason) <= 1024),
+        verification_evidence_id TEXT,
+        failure_class TEXT,
         CHECK(
             (state IN ('ready', 'active') AND terminal_attempt_id IS NULL AND terminal_at_unix_ms IS NULL)
             OR (state IN ('succeeded', 'failed') AND terminal_attempt_id IS NOT NULL AND terminal_at_unix_ms IS NOT NULL)
@@ -29,10 +46,18 @@ const PHASE3_AGENT_TASKS_M1_DDL: &str = "
         FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id),
         FOREIGN KEY(source_conversation_id) REFERENCES wc_conversations(conversation_id),
         FOREIGN KEY(source_message_id) REFERENCES wc_conversation_messages(message_id)
-    );";
+    );"
+    )
+}
 
-const PHASE3_AGENT_TASK_ATTEMPTS_M1_DDL: &str = "
-    CREATE TABLE wc_agent_task_attempts_m1 (
+pub(crate) fn phase3_agent_task_attempts_table_sql(
+    table_name: &str,
+    if_not_exists: bool,
+) -> String {
+    let guard = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    format!(
+        "
+    CREATE TABLE {guard}{table_name} (
         attempt_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL,
         attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1),
@@ -46,6 +71,10 @@ const PHASE3_AGENT_TASK_ATTEMPTS_M1_DDL: &str = "
         terminal_at_unix_ms INTEGER,
         terminal_result TEXT,
         terminal_reason TEXT,
+        verification_phase TEXT NOT NULL DEFAULT 'none' CHECK(verification_phase IN ('none', 'verifying', 'verified', 'failed')),
+        input_wait_message_id TEXT REFERENCES wc_conversation_messages(message_id),
+        cancel_requested_at_unix_ms INTEGER,
+        failure_class TEXT,
         CHECK(
             (state = 'active' AND terminal_at_unix_ms IS NULL)
             OR (state != 'active' AND terminal_at_unix_ms IS NOT NULL)
@@ -53,7 +82,9 @@ const PHASE3_AGENT_TASK_ATTEMPTS_M1_DDL: &str = "
         UNIQUE(task_id, attempt_number),
         FOREIGN KEY(task_id) REFERENCES wc_agent_tasks(task_id),
         FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id)
-    );";
+    );"
+    )
+}
 
 const PHASE3_AGENT_WAIT_MATCHES_M1_DDL: &str = "
     CREATE TABLE wc_agent_wait_matches_m1 (
@@ -131,7 +162,20 @@ const PHASE3_TASKS_M1_COLUMNS: &[&str] = &[
     "created_at_unix_ms",
     "updated_at_unix_ms",
     "terminal_at_unix_ms",
+    "plan_id",
+    "goal_step_id",
+    "role",
+    "priority",
+    "input_whitelist_json",
+    "max_attempts",
+    "verification_required",
+    "require_independent_review",
+    "queued_at_unix_ms",
+    "dispatch_reconciled_generation",
     "cancel_requested_at_unix_ms",
+    "cancel_reason",
+    "verification_evidence_id",
+    "failure_class",
 ];
 
 const PHASE3_ATTEMPTS_M1_COLUMNS: &[&str] = &[
@@ -148,6 +192,10 @@ const PHASE3_ATTEMPTS_M1_COLUMNS: &[&str] = &[
     "terminal_at_unix_ms",
     "terminal_result",
     "terminal_reason",
+    "verification_phase",
+    "input_wait_message_id",
+    "cancel_requested_at_unix_ms",
+    "failure_class",
 ];
 
 const PHASE3_WAIT_MATCHES_M1_COLUMNS: &[&str] = &[
@@ -207,10 +255,103 @@ const PHASE3_ATTENTION_EVENTS_INDEXES: &str = "
         ON wc_agent_attention_events(goal_id, task_id)
         WHERE kind = 'agent_task_terminal' AND task_attempt_id IS NULL;";
 
+const PHASE3_VERIFICATION_EVIDENCE_TRIGGERS: &str = "
+    CREATE TRIGGER IF NOT EXISTS trg_wc_task_verification_evidence_no_self_review
+    BEFORE INSERT ON wc_task_verification_evidence
+    WHEN NEW.reviewer_agent_id IS NOT NULL
+      AND NEW.reviewer_agent_id IS (
+          SELECT assignee_agent_id FROM wc_agent_tasks WHERE task_id = NEW.task_id
+      )
+    BEGIN
+        SELECT RAISE(ABORT, 'verification_self_review_forbidden');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_wc_task_verification_evidence_insert_only
+    BEFORE INSERT ON wc_task_verification_evidence
+    WHEN EXISTS (
+        SELECT 1 FROM wc_task_verification_evidence WHERE evidence_id = NEW.evidence_id
+    )
+    BEGIN
+        SELECT RAISE(ABORT, 'verification_evidence_immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_wc_task_verification_evidence_immutable
+    BEFORE UPDATE ON wc_task_verification_evidence
+    BEGIN
+        SELECT RAISE(ABORT, 'verification_evidence_immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_wc_task_verification_evidence_referenced
+    BEFORE DELETE ON wc_task_verification_evidence
+    WHEN EXISTS (
+        SELECT 1 FROM wc_agent_tasks WHERE verification_evidence_id = OLD.evidence_id
+    )
+    BEGIN
+        SELECT RAISE(ABORT, 'verification_evidence_referenced');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_wc_control_transitions_insert_immutable
+    BEFORE INSERT ON wc_control_transitions
+    WHEN NEW.transition_id IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM wc_control_transitions WHERE transition_id = NEW.transition_id
+      )
+    BEGIN
+        SELECT RAISE(ABORT, 'control_transition_immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_wc_control_transitions_update_immutable
+    BEFORE UPDATE ON wc_control_transitions
+    BEGIN
+        SELECT RAISE(ABORT, 'control_transition_immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_wc_control_transitions_delete_immutable
+    BEFORE DELETE ON wc_control_transitions
+    BEGIN
+        SELECT RAISE(ABORT, 'control_transition_immutable');
+    END;";
+
+const PHASE3_CONTROL_PLANE_REPAIR_INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS idx_human_approvals_origin
+        ON human_approvals(approval_origin, status);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_control_plans_active_goal
+        ON wc_control_plans(goal_id)
+        WHERE approval_status IN ('draft', 'planned', 'approved');
+    CREATE INDEX IF NOT EXISTS idx_wc_control_plans_goal_updated
+        ON wc_control_plans(goal_id, updated_at_unix_ms DESC, plan_id);
+    CREATE INDEX IF NOT EXISTS idx_wc_task_dependencies_depends_on
+        ON wc_task_dependencies(depends_on_task_id);
+    CREATE INDEX IF NOT EXISTS idx_wc_task_dependencies_goal
+        ON wc_task_dependencies(goal_id, task_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_project
+        ON wc_task_worktree_leases(worktree_project_id)
+        WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_root
+        ON wc_task_worktree_leases(worktree_root_fingerprint)
+        WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_attempt
+        ON wc_task_worktree_leases(attempt_id)
+        WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_task
+        ON wc_task_worktree_leases(task_id)
+        WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+    CREATE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_task
+        ON wc_task_worktree_leases(task_id, created_at_unix_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_wc_task_budgets_scope
+        ON wc_task_budgets(scope_kind, scope_id);
+    CREATE INDEX IF NOT EXISTS idx_wc_task_budgets_pending_topup
+        ON wc_task_budgets(pending_topup_approval_id)
+        WHERE pending_topup_approval_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_wc_task_verification_evidence_task
+        ON wc_task_verification_evidence(task_id, created_at_unix_ms DESC, evidence_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_wc_task_verification_evidence_attempt
+        ON wc_task_verification_evidence(attempt_id, created_at_unix_ms DESC, evidence_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_wc_control_transitions_task
+        ON wc_control_transitions(task_id, transition_id ASC);
+    CREATE INDEX IF NOT EXISTS idx_wc_control_transitions_created
+        ON wc_control_transitions(created_at_unix_ms DESC, transition_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_wc_control_plane_idempotency_created
+        ON wc_control_plane_idempotency(created_at_unix_ms DESC);";
+
 struct Phase3MigrationTable {
     name: &'static str,
     temp: &'static str,
-    ddl: &'static str,
+    ddl: String,
     columns: &'static [&'static str],
     indexes: &'static str,
     requires_rebuild: fn(&str) -> bool,
@@ -247,7 +388,7 @@ fn phase3_tables() -> [Phase3MigrationTable; 4] {
         Phase3MigrationTable {
             name: "wc_agent_tasks",
             temp: "wc_agent_tasks_m1",
-            ddl: PHASE3_AGENT_TASKS_M1_DDL,
+            ddl: phase3_agent_tasks_table_sql("wc_agent_tasks_m1", false),
             columns: PHASE3_TASKS_M1_COLUMNS,
             indexes: PHASE3_TASKS_INDEXES,
             requires_rebuild: tasks_requires_phase3_rebuild,
@@ -255,7 +396,7 @@ fn phase3_tables() -> [Phase3MigrationTable; 4] {
         Phase3MigrationTable {
             name: "wc_agent_task_attempts",
             temp: "wc_agent_task_attempts_m1",
-            ddl: PHASE3_AGENT_TASK_ATTEMPTS_M1_DDL,
+            ddl: phase3_agent_task_attempts_table_sql("wc_agent_task_attempts_m1", false),
             columns: PHASE3_ATTEMPTS_M1_COLUMNS,
             indexes: PHASE3_ATTEMPTS_INDEXES,
             requires_rebuild: attempts_requires_phase3_rebuild,
@@ -263,7 +404,7 @@ fn phase3_tables() -> [Phase3MigrationTable; 4] {
         Phase3MigrationTable {
             name: "wc_agent_wait_matches",
             temp: "wc_agent_wait_matches_m1",
-            ddl: PHASE3_AGENT_WAIT_MATCHES_M1_DDL,
+            ddl: PHASE3_AGENT_WAIT_MATCHES_M1_DDL.to_string(),
             columns: PHASE3_WAIT_MATCHES_M1_COLUMNS,
             indexes: PHASE3_WAIT_MATCHES_INDEXES,
             requires_rebuild: wait_matches_requires_phase3_rebuild,
@@ -271,7 +412,7 @@ fn phase3_tables() -> [Phase3MigrationTable; 4] {
         Phase3MigrationTable {
             name: "wc_agent_attention_events",
             temp: "wc_agent_attention_events_m1",
-            ddl: PHASE3_AGENT_ATTENTION_EVENTS_M1_DDL,
+            ddl: PHASE3_AGENT_ATTENTION_EVENTS_M1_DDL.to_string(),
             columns: PHASE3_ATTENTION_EVENTS_M1_COLUMNS,
             indexes: PHASE3_ATTENTION_EVENTS_INDEXES,
             requires_rebuild: attention_events_requires_phase3_rebuild,
@@ -301,6 +442,10 @@ impl Database {
         let state_path = std::fs::canonicalize(db_path).context("resolve database state path")?;
         let db = Self::from_connection(conn, state_path);
         db.init_tables()?;
+        // Step M2: additive Phase 3 upgrades run strictly after init_tables()
+        // so fresh databases already carry the final DDL and older databases
+        // receive only guarded ALTER TABLE additions plus triggers.
+        db.migrate_phase3_control_plane_step_m2()?;
         // Re-key only provably owned legacy managed-OAuth Operator rows before
         // access-token cleanup. An ambiguous or missing attribution remains
         // untouched. Page-bounded reads finish the retained startup snapshot
@@ -332,6 +477,11 @@ impl Database {
             if let Some(sql) = sql {
                 existing.push((table, sql));
             }
+        }
+        if existing.is_empty() {
+            // Fresh/absent AgentTask tables are created directly in their final
+            // Phase 3 DDL by init_tables(); Step M1 performs no writes here.
+            return Ok(());
         }
         let needs_rebuild = existing
             .iter()
@@ -395,6 +545,14 @@ impl Database {
                     applied_at_unix_ms INTEGER NOT NULL
                 );",
             )?;
+            // Control-plane triggers may exist on partially migrated fixtures
+            // and reference wc_agent_tasks; drop them inside the transaction so
+            // the rebuild can rename tables (M2/init_tables reinstall them).
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_wc_task_verification_evidence_no_self_review;
+                 DROP TRIGGER IF EXISTS trg_wc_task_verification_evidence_immutable;
+                 DROP TRIGGER IF EXISTS trg_wc_task_verification_evidence_referenced;",
+            )?;
             for (table, _) in &existing {
                 let mut source_columns = std::collections::BTreeSet::new();
                 {
@@ -418,7 +576,7 @@ impl Database {
                     ));
                 }
                 conn.execute_batch(&format!("DROP TABLE IF EXISTS {};", table.temp))?;
-                conn.execute_batch(table.ddl)?;
+                conn.execute_batch(&table.ddl)?;
                 let columns = common_columns.join(", ");
                 conn.execute(
                     &format!(
@@ -976,7 +1134,13 @@ impl Database {
                 expires_at INTEGER NOT NULL,
                 decided_at INTEGER,
                 consumed_at INTEGER,
-                execution_outcome TEXT
+                execution_outcome TEXT,
+                agent_task_id TEXT,
+                agent_task_attempt_id TEXT,
+                control_plan_id TEXT,
+                approval_origin TEXT NOT NULL DEFAULT 'tool_gate' CHECK(approval_origin IN ('tool_gate', 'plan_approval', 'acp_permission', 'budget_topup')),
+                origin_binding_json TEXT CHECK(origin_binding_json IS NULL OR length(origin_binding_json) <= 4096),
+                origin_binding_sha256 TEXT CHECK(origin_binding_sha256 IS NULL OR length(origin_binding_sha256) == 64)
             );
             CREATE INDEX IF NOT EXISTS idx_human_approvals_status
                 ON human_approvals(status, expires_at);
@@ -1092,6 +1256,11 @@ impl Database {
         // event kind records terminal Goal-correlated AgentTask facts; it is not
         // a generic event bus and owns no scheduling or Goal authority.
         Self::ensure_agent_attention_schema(&mut conn)?;
+
+        // Phase 3 autonomous control-plane storage: approval envelopes, task
+        // dependency DAG, worktree leases, budgets, immutable verification
+        // evidence, append-only transitions, and control-plane idempotency.
+        Self::ensure_control_plane_schema(&mut conn)?;
 
         // Project Memory was introduced after v0.3.9. Only the current schema is
         // supported; development-only intermediate shapes are rejected.
@@ -1333,6 +1502,328 @@ impl Database {
         Ok(())
     }
 
+    fn ensure_control_plane_schema(conn: &mut Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS wc_control_plans (
+                plan_id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                goal_revision INTEGER NOT NULL CHECK(goal_revision >= 1),
+                approval_status TEXT NOT NULL CHECK(approval_status IN ('draft', 'planned', 'approved', 'superseded', 'cancelled')),
+                plan_spec_json TEXT NOT NULL,
+                plan_spec_sha256 TEXT NOT NULL CHECK(length(plan_spec_sha256) == 64),
+                project_bindings_json TEXT NOT NULL DEFAULT '[]' CHECK(length(project_bindings_json) <= 4096),
+                owner_principal_kind TEXT NOT NULL,
+                owner_principal_digest TEXT NOT NULL,
+                pending_approval_id TEXT,
+                created_at_unix_ms INTEGER NOT NULL,
+                updated_at_unix_ms INTEGER NOT NULL,
+                approved_at_unix_ms INTEGER,
+                superseded_at_unix_ms INTEGER,
+                cancelled_at_unix_ms INTEGER
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_control_plans_active_goal
+                ON wc_control_plans(goal_id)
+                WHERE approval_status IN ('draft', 'planned', 'approved');
+            CREATE INDEX IF NOT EXISTS idx_wc_control_plans_goal_updated
+                ON wc_control_plans(goal_id, updated_at_unix_ms DESC, plan_id);
+
+            CREATE TABLE IF NOT EXISTS wc_task_dependencies (
+                task_id TEXT NOT NULL,
+                depends_on_task_id TEXT NOT NULL,
+                dependency_kind TEXT NOT NULL DEFAULT 'finish_to_start' CHECK(dependency_kind IN ('finish_to_start')),
+                goal_id TEXT NOT NULL,
+                created_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY(task_id, depends_on_task_id),
+                CHECK(task_id != depends_on_task_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_wc_task_dependencies_depends_on
+                ON wc_task_dependencies(depends_on_task_id);
+            CREATE INDEX IF NOT EXISTS idx_wc_task_dependencies_goal
+                ON wc_task_dependencies(goal_id, task_id);
+
+            CREATE TABLE IF NOT EXISTS wc_task_worktree_leases (
+                lease_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                attempt_id TEXT NOT NULL,
+                attempt_fence TEXT NOT NULL,
+                worktree_project_id TEXT NOT NULL,
+                worktree_root_fingerprint TEXT NOT NULL,
+                worktree_path TEXT,
+                source_project_id TEXT,
+                state TEXT NOT NULL CHECK(state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'released', 'orphaned', 'removed')),
+                created_at_unix_ms INTEGER NOT NULL,
+                updated_at_unix_ms INTEGER NOT NULL,
+                activated_at_unix_ms INTEGER,
+                verifying_quiesced_at_unix_ms INTEGER,
+                integrating_at_unix_ms INTEGER,
+                orphaned_at_unix_ms INTEGER,
+                released_at_unix_ms INTEGER,
+                removed_at_unix_ms INTEGER
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_project
+                ON wc_task_worktree_leases(worktree_project_id)
+                WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_root
+                ON wc_task_worktree_leases(worktree_root_fingerprint)
+                WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_attempt
+                ON wc_task_worktree_leases(attempt_id)
+                WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_live_task
+                ON wc_task_worktree_leases(task_id)
+                WHERE state IN ('provisioning', 'active', 'verifying_quiesced', 'integrating', 'orphaned');
+            CREATE INDEX IF NOT EXISTS idx_wc_task_worktree_leases_task
+                ON wc_task_worktree_leases(task_id, created_at_unix_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS wc_task_budgets (
+                budget_id TEXT PRIMARY KEY,
+                scope_kind TEXT NOT NULL CHECK(scope_kind IN ('goal', 'task', 'attempt')),
+                scope_id TEXT NOT NULL,
+                attempt_id TEXT,
+                max_concurrent_workers INTEGER NOT NULL CHECK(max_concurrent_workers >= 0),
+                max_wall_time_secs INTEGER CHECK(max_wall_time_secs IS NULL OR max_wall_time_secs >= 0),
+                max_tool_calls INTEGER CHECK(max_tool_calls IS NULL OR max_tool_calls >= 0),
+                max_artifact_bytes INTEGER CHECK(max_artifact_bytes IS NULL OR max_artifact_bytes >= 0),
+                max_tokens_total INTEGER CHECK(max_tokens_total IS NULL OR max_tokens_total >= 0),
+                max_cost_usd_micros INTEGER CHECK(max_cost_usd_micros IS NULL OR max_cost_usd_micros >= 0),
+                soft_warn_pct INTEGER NOT NULL DEFAULT 80 CHECK(soft_warn_pct BETWEEN 1 AND 100),
+                exhaustion_action TEXT NOT NULL CHECK(exhaustion_action IN ('await_approval', 'fail')),
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'warned', 'exhausted')),
+                used_concurrent_workers INTEGER NOT NULL DEFAULT 0 CHECK(used_concurrent_workers >= 0),
+                used_wall_time_secs INTEGER NOT NULL DEFAULT 0 CHECK(used_wall_time_secs >= 0),
+                used_tool_calls INTEGER NOT NULL DEFAULT 0 CHECK(used_tool_calls >= 0),
+                used_artifact_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_artifact_bytes >= 0),
+                used_tokens_total INTEGER NOT NULL DEFAULT 0 CHECK(used_tokens_total >= 0),
+                used_cost_usd_micros INTEGER NOT NULL DEFAULT 0 CHECK(used_cost_usd_micros >= 0),
+                currency TEXT NOT NULL DEFAULT 'USD',
+                active_reservations_json TEXT NOT NULL DEFAULT '[]' CHECK(length(active_reservations_json) <= 8192),
+                pending_topup_approval_id TEXT,
+                last_topup_approval_id TEXT,
+                created_at_unix_ms INTEGER NOT NULL,
+                updated_at_unix_ms INTEGER NOT NULL,
+                UNIQUE(scope_kind, scope_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_wc_task_budgets_scope
+                ON wc_task_budgets(scope_kind, scope_id);
+            CREATE INDEX IF NOT EXISTS idx_wc_task_budgets_pending_topup
+                ON wc_task_budgets(pending_topup_approval_id)
+                WHERE pending_topup_approval_id IS NOT NULL;
+
+            CREATE TABLE IF NOT EXISTS wc_task_budget_run_watermarks (
+                budget_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                peak_context_tokens INTEGER NOT NULL DEFAULT 0 CHECK(peak_context_tokens >= 0),
+                cumulative_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cumulative_tokens >= 0),
+                cost_usd_micros INTEGER NOT NULL DEFAULT 0 CHECK(cost_usd_micros >= 0),
+                currency TEXT NOT NULL DEFAULT 'USD',
+                updated_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY(budget_id, run_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS wc_task_verification_evidence (
+                evidence_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                attempt_id TEXT NOT NULL,
+                attempt_fence TEXT NOT NULL,
+                run_id TEXT,
+                lease_id TEXT,
+                runner_id TEXT NOT NULL,
+                snapshot_algorithm TEXT NOT NULL CHECK(snapshot_algorithm = 'wc-verify-tree-v1'),
+                completeness TEXT NOT NULL CHECK(completeness IN ('complete', 'incomplete')),
+                ignored_policy TEXT NOT NULL CHECK(ignored_policy IN ('exclude_build_caches_only', 'strict_all_non_git')),
+                pre_head_sha TEXT NOT NULL,
+                post_head_sha TEXT NOT NULL,
+                live_head_sha TEXT,
+                pre_tree_snapshot_sha256 TEXT NOT NULL,
+                post_tree_snapshot_sha256 TEXT NOT NULL,
+                live_tree_snapshot_sha256 TEXT,
+                pre_snapshot_json TEXT CHECK(pre_snapshot_json IS NULL OR length(pre_snapshot_json) <= 16384),
+                post_snapshot_json TEXT CHECK(post_snapshot_json IS NULL OR length(post_snapshot_json) <= 16384),
+                live_snapshot_json TEXT CHECK(live_snapshot_json IS NULL OR length(live_snapshot_json) <= 16384),
+                diff_sha256 TEXT,
+                validation_summary_json TEXT CHECK(validation_summary_json IS NULL OR length(validation_summary_json) <= 65536),
+                verdict TEXT NOT NULL CHECK(verdict IN ('passed', 'failed', 'stale', 'unproven')),
+                reviewer_agent_id TEXT,
+                reviewer_verdict TEXT NOT NULL DEFAULT 'none' CHECK(reviewer_verdict IN ('none', 'approved', 'changes_requested', 'blocked')),
+                created_at_unix_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_wc_task_verification_evidence_task
+                ON wc_task_verification_evidence(task_id, created_at_unix_ms DESC, evidence_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_wc_task_verification_evidence_attempt
+                ON wc_task_verification_evidence(attempt_id, created_at_unix_ms DESC, evidence_id DESC);
+
+            CREATE TABLE IF NOT EXISTS wc_control_transitions (
+                transition_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                attempt_id TEXT,
+                attempt_fence TEXT,
+                from_state TEXT,
+                to_state TEXT NOT NULL,
+                input_whitelist_hash TEXT,
+                current_phase TEXT,
+                job_refs_json TEXT CHECK(job_refs_json IS NULL OR length(job_refs_json) <= 8192),
+                evidence_id TEXT,
+                approval_id TEXT,
+                budget_snapshot_json TEXT CHECK(budget_snapshot_json IS NULL OR length(budget_snapshot_json) <= 8192),
+                failure_class TEXT,
+                recovery_action TEXT,
+                actor TEXT,
+                created_at_unix_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_wc_control_transitions_task
+                ON wc_control_transitions(task_id, transition_id ASC);
+            CREATE INDEX IF NOT EXISTS idx_wc_control_transitions_created
+                ON wc_control_transitions(created_at_unix_ms DESC, transition_id DESC);
+
+            CREATE TABLE IF NOT EXISTS wc_control_plane_idempotency (
+                principal_digest TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                key_hash TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                response_json TEXT NOT NULL CHECK(length(response_json) <= 16384),
+                created_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY(principal_digest, operation, key_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_wc_control_plane_idempotency_created
+                ON wc_control_plane_idempotency(created_at_unix_ms DESC);
+            ",
+        )?;
+        conn.execute_batch(PHASE3_VERIFICATION_EVIDENCE_TRIGGERS)?;
+        Ok(())
+    }
+
+    fn migrate_phase3_control_plane_step_m2(&self) -> anyhow::Result<()> {
+        let mut conn = self.lock_connection(StoreDomain::Schema);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS wc_schema_migrations (
+                domain TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                applied_at_unix_ms INTEGER NOT NULL
+            );",
+        )?;
+        let current_version: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM wc_schema_migrations WHERE domain = 'phase3'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let human_approval_columns: &[(&str, &str)] = &[
+            ("agent_task_id", "TEXT"),
+            ("agent_task_attempt_id", "TEXT"),
+            ("control_plan_id", "TEXT"),
+            (
+                "approval_origin",
+                "TEXT NOT NULL DEFAULT 'tool_gate' CHECK(approval_origin IN ('tool_gate', 'plan_approval', 'acp_permission', 'budget_topup'))",
+            ),
+            (
+                "origin_binding_json",
+                "TEXT CHECK(origin_binding_json IS NULL OR length(origin_binding_json) <= 4096)",
+            ),
+            (
+                "origin_binding_sha256",
+                "TEXT CHECK(origin_binding_sha256 IS NULL OR length(origin_binding_sha256) == 64)",
+            ),
+        ];
+        let mut columns = table_columns(&tx, "human_approvals")?;
+        for (name, definition) in human_approval_columns {
+            if !columns.iter().any(|column| column == name) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE human_approvals ADD COLUMN {name} {definition};"
+                ))?;
+                columns.push((*name).to_string());
+            }
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_human_approvals_origin
+                ON human_approvals(approval_origin, status);",
+        )?;
+        let task_columns_defs: &[(&str, &str)] = &[
+            ("plan_id", "TEXT"),
+            ("goal_step_id", "TEXT"),
+            (
+                "role",
+                "TEXT CHECK(role IS NULL OR role IN ('implementer', 'reviewer', 'verifier'))",
+            ),
+            ("priority", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "input_whitelist_json",
+                "TEXT CHECK(input_whitelist_json IS NULL OR length(input_whitelist_json) <= 8192)",
+            ),
+            (
+                "max_attempts",
+                "INTEGER NOT NULL DEFAULT 1 CHECK(max_attempts BETWEEN 1 AND 16)",
+            ),
+            (
+                "verification_required",
+                "INTEGER NOT NULL DEFAULT 0 CHECK(verification_required IN (0, 1))",
+            ),
+            (
+                "require_independent_review",
+                "INTEGER NOT NULL DEFAULT 0 CHECK(require_independent_review IN (0, 1))",
+            ),
+            ("queued_at_unix_ms", "INTEGER"),
+            (
+                "dispatch_reconciled_generation",
+                "INTEGER NOT NULL DEFAULT 1 CHECK(dispatch_reconciled_generation >= 0)",
+            ),
+            ("cancel_requested_at_unix_ms", "INTEGER"),
+            (
+                "cancel_reason",
+                "TEXT CHECK(cancel_reason IS NULL OR length(cancel_reason) <= 1024)",
+            ),
+            ("verification_evidence_id", "TEXT"),
+            ("failure_class", "TEXT"),
+        ];
+        let mut task_columns = table_columns(&tx, "wc_agent_tasks")?;
+        for (name, definition) in task_columns_defs {
+            if !task_columns.iter().any(|column| column == name) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE wc_agent_tasks ADD COLUMN {name} {definition};"
+                ))?;
+                task_columns.push((*name).to_string());
+            }
+        }
+        let attempt_columns_defs: &[(&str, &str)] = &[
+            (
+                "verification_phase",
+                "TEXT NOT NULL DEFAULT 'none' CHECK(verification_phase IN ('none', 'verifying', 'verified', 'failed'))",
+            ),
+            (
+                "input_wait_message_id",
+                "TEXT REFERENCES wc_conversation_messages(message_id)",
+            ),
+            ("cancel_requested_at_unix_ms", "INTEGER"),
+            ("failure_class", "TEXT"),
+        ];
+        let mut attempt_columns = table_columns(&tx, "wc_agent_task_attempts")?;
+        for (name, definition) in attempt_columns_defs {
+            if !attempt_columns.iter().any(|column| column == name) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE wc_agent_task_attempts ADD COLUMN {name} {definition};"
+                ))?;
+                attempt_columns.push((*name).to_string());
+            }
+        }
+        tx.execute_batch(PHASE3_CONTROL_PLANE_REPAIR_INDEXES)?;
+        tx.execute_batch(PHASE3_VERIFICATION_EVIDENCE_TRIGGERS)?;
+        if current_version.unwrap_or(0) < 2 {
+            tx.execute(
+                "INSERT INTO wc_schema_migrations(domain, version, applied_at_unix_ms)
+                 VALUES ('phase3', 2, ?1)
+                 ON CONFLICT(domain) DO UPDATE SET
+                     version = excluded.version,
+                     applied_at_unix_ms = excluded.applied_at_unix_ms",
+                params![chrono::Utc::now().timestamp_millis()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn ensure_action_event_observability_views(conn: &mut Connection) -> anyhow::Result<()> {
         // Views are derived observability contracts over the canonical ActionAudit row.
         // Creation is idempotent and introduces no second telemetry write path.
@@ -1551,6 +2042,90 @@ pub(super) fn validate_supported_domain_schemas(conn: &Connection) -> anyhow::Re
         }
     }
     Ok(())
+}
+
+/// SQL boolean guard (empty when no Phase 3 schema exists) preventing retention
+/// deletion of `human_approvals` rows still referenced by active control-plane
+/// state. Schema-aware so unmigrated 0.5.3 databases keep working unchanged.
+pub(crate) fn approval_reference_guard_sql(conn: &Connection) -> anyhow::Result<String> {
+    let human_columns = table_columns(conn, "human_approvals")?;
+    let has_human = |name: &str| human_columns.iter().any(|column| column == name);
+    let mut clauses = Vec::new();
+    let plan_columns = table_columns(conn, "wc_control_plans")?;
+    let plan_has = |name: &str| plan_columns.iter().any(|column| column == name);
+    if plan_has("pending_approval_id") && plan_has("approval_status") {
+        clauses.push(
+            "AND NOT EXISTS (SELECT 1 FROM wc_control_plans p \
+             WHERE p.pending_approval_id = human_approvals.approval_id \
+               AND p.approval_status IN ('draft', 'planned', 'approved'))"
+                .to_string(),
+        );
+        if has_human("control_plan_id") && plan_has("plan_id") {
+            clauses.push(
+                "AND NOT (human_approvals.control_plan_id IS NOT NULL AND EXISTS (\
+                 SELECT 1 FROM wc_control_plans p \
+                 WHERE p.plan_id = human_approvals.control_plan_id \
+                   AND p.approval_status IN ('draft', 'planned', 'approved')))"
+                    .to_string(),
+            );
+        }
+    }
+    let budget_columns = table_columns(conn, "wc_task_budgets")?;
+    let mut budget_clauses = Vec::new();
+    if budget_columns
+        .iter()
+        .any(|column| column == "pending_topup_approval_id")
+    {
+        budget_clauses.push("b.pending_topup_approval_id = human_approvals.approval_id");
+    }
+    if budget_columns
+        .iter()
+        .any(|column| column == "last_topup_approval_id")
+    {
+        budget_clauses.push("b.last_topup_approval_id = human_approvals.approval_id");
+    }
+    if !budget_clauses.is_empty() {
+        clauses.push(format!(
+            "AND NOT EXISTS (SELECT 1 FROM wc_task_budgets b WHERE {})",
+            budget_clauses.join(" OR ")
+        ));
+    }
+    let task_columns = table_columns(conn, "wc_agent_tasks")?;
+    if has_human("agent_task_id") && task_columns.iter().any(|column| column == "task_id") {
+        clauses.push(
+            "AND NOT (human_approvals.agent_task_id IS NOT NULL AND EXISTS (\
+             SELECT 1 FROM wc_agent_tasks t \
+             WHERE t.task_id = human_approvals.agent_task_id \
+               AND t.state NOT IN ('succeeded', 'failed', 'cancelled')))"
+                .to_string(),
+        );
+    }
+    let attempt_columns = table_columns(conn, "wc_agent_task_attempts")?;
+    if has_human("agent_task_attempt_id")
+        && attempt_columns.iter().any(|column| column == "attempt_id")
+        && attempt_columns.iter().any(|column| column == "task_id")
+    {
+        clauses.push(
+            "AND NOT (human_approvals.agent_task_attempt_id IS NOT NULL AND EXISTS (\
+             SELECT 1 FROM wc_agent_task_attempts a \
+             JOIN wc_agent_tasks t ON t.task_id = a.task_id \
+             WHERE a.attempt_id = human_approvals.agent_task_attempt_id \
+               AND t.state NOT IN ('succeeded', 'failed', 'cancelled')))"
+                .to_string(),
+        );
+    }
+    let transition_columns = table_columns(conn, "wc_control_transitions")?;
+    if transition_columns
+        .iter()
+        .any(|column| column == "approval_id")
+    {
+        clauses.push(
+            "AND NOT EXISTS (SELECT 1 FROM wc_control_transitions ct \
+             WHERE ct.approval_id = human_approvals.approval_id)"
+                .to_string(),
+        );
+    }
+    Ok(clauses.join("\n"))
 }
 
 pub(crate) fn table_columns(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {

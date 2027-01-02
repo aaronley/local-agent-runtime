@@ -158,9 +158,8 @@ impl ToolRuntime {
                     .and_then(|value| serde_json::from_value::<ValidationSourceState>(value).ok());
                 if let Some(source) = source {
                     if source.freshness != ValidationFreshness::Stale {
-                        output["source_state"] = json!(self
-                            .validation_sources
-                            .observe(project, source.start_fence.as_ref()));
+                        output["source_state"] =
+                            json!(self.validation_sources.refresh_state(project, &source));
                     }
                 }
             }

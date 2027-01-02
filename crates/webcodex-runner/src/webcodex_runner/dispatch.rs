@@ -858,6 +858,7 @@ pub(crate) fn dispatch_request_with_outcome(
                 project_registry_dir,
                 &payload,
                 Some(runtime.shutdown_flag()),
+                security_context.as_ref(),
             );
             sink.submit_result_with_metadata(request_id, result, config, runtime)
                 .map(|_| true)

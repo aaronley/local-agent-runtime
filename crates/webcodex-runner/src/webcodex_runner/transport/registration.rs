@@ -173,6 +173,9 @@ pub(crate) fn runner_register_capabilities(cfg: &RunnerConfig) -> RunnerCapabili
     // Phase 3 Wave 0 capabilities implemented by this binary.
     capabilities.set(RunnerCapabilityId::CodingAgentSecurityContextV1, true);
     capabilities.set(RunnerCapabilityId::ManagedWorktreeLifecycleV1, true);
+    // Phase 3 Wave 1 capability: canonical wc-verify-tree-v1 snapshots are
+    // implemented by this binary.
+    capabilities.set(RunnerCapabilityId::VerificationSnapshotV1, true);
     capabilities.set(RunnerCapabilityId::Jobs, true);
     capabilities.set(RunnerCapabilityId::FileRead, true);
     capabilities.set(RunnerCapabilityId::FileWrite, true);

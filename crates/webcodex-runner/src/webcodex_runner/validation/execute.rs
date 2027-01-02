@@ -1,5 +1,6 @@
 //! Bounded process execution for validation adapters.
 
+use crate::webcodex_runner::config::RunnerPolicy;
 use crate::webcodex_runner::output_text::{normalize_output_text, OutputTextSource};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -8,11 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use webcodex_core::runner_protocol::ExecutionSecurityContext;
 use webcodex_core::validation_bridge::{
     sanitize_bridge_text, MAX_VALIDATION_STDERR_CAPTURE_BYTES, MAX_VALIDATION_STDERR_SUMMARY_CHARS,
     MAX_VALIDATION_STDOUT_BYTES,
 };
 use webcodex_process::{GracefulTermination, ManagedChild};
+
+/// Explicit execution context for one validation adapter invocation.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidationExecution<'a> {
+    pub(crate) policy: &'a RunnerPolicy,
+    pub(crate) security_context: Option<&'a ExecutionSecurityContext>,
+    pub(crate) project_root: &'a Path,
+}
 
 #[derive(Debug)]
 pub(crate) struct CapturedProcess {
@@ -30,12 +40,190 @@ pub(crate) struct CapturedProcess {
 /// Run argv with bounded stdout capture. When stdout exceeds the hard byte cap,
 /// `stdout_capped` is true and `stdout` is empty (complete JSON only — never a
 /// truncated body intended for parsing).
+#[cfg(test)]
 pub(crate) fn run_bounded(
     program: &Path,
     args: &[String],
     cwd: &Path,
     timeout_secs: u64,
     shutdown: Option<&AtomicBool>,
+) -> CapturedProcess {
+    let spawn_options = crate::webcodex_runner::config::default_process_spawn_options(Some(cwd));
+    run_bounded_with_options(
+        program,
+        args,
+        cwd,
+        timeout_secs,
+        shutdown,
+        spawn_options,
+        &[],
+    )
+}
+
+struct ValidationTaskTempDir(PathBuf);
+
+impl Drop for ValidationTaskTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spawn_failed_captured(message: String) -> CapturedProcess {
+    CapturedProcess {
+        exit_code: None,
+        stdout: Vec::new(),
+        stdout_capped: false,
+        stderr_capped: false,
+        stderr_summary: Some(bound_stderr(&message)),
+        duration_ms: 0,
+        timed_out: false,
+        spawn_error: Some(message),
+        wait_error: None,
+    }
+}
+
+/// Run argv with bounded capture under the request's explicit effective policy
+/// and ExecutionSecurityContext. The OS sandbox path is the same
+/// `ManagedChild::spawn_with_policy` path used by worker execution.
+pub(crate) fn run_bounded_with_execution(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout_secs: u64,
+    shutdown: Option<&AtomicBool>,
+    execution: &ValidationExecution<'_>,
+) -> CapturedProcess {
+    let effective_policy =
+        effective_validation_policy(execution.policy, execution.security_context);
+    let task_temp = effective_policy
+        .create_task_temp_dir(None, "validation")
+        .ok()
+        .map(ValidationTaskTempDir);
+    let extra_writable = task_temp
+        .as_ref()
+        .map(|temp| vec![temp.0.clone()])
+        .unwrap_or_default();
+    let mut extra_env = task_temp
+        .as_ref()
+        .map(|temp| {
+            let path = temp.0.to_string_lossy().into_owned();
+            vec![
+                ("TMPDIR".to_string(), path.clone()),
+                ("TEMP".to_string(), path.clone()),
+                ("TMP".to_string(), path),
+            ]
+        })
+        .unwrap_or_default();
+    let egress_policy = execution
+        .security_context
+        .and_then(|context| context.egress_policy.clone())
+        .unwrap_or_else(|| effective_policy.egress_policy());
+    let _egress_proxy = if matches!(
+        egress_policy.mode,
+        webcodex_core::egress_policy::EgressMode::Allowlist
+            | webcodex_core::egress_policy::EgressMode::PublicOnly
+    ) && effective_policy.sandbox.mode
+        != webcodex_core::security_plane::SandboxMode::OsSandbox
+    {
+        match crate::webcodex_runner::egress_proxy::EgressProxy::start(egress_policy) {
+            Ok(proxy) => {
+                let proxy_url = proxy.proxy_url();
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    extra_env.push((key.to_string(), proxy_url.clone()));
+                }
+                extra_env.push(("NO_PROXY".to_string(), String::new()));
+                extra_env.push(("no_proxy".to_string(), String::new()));
+                Some(proxy)
+            }
+            Err(error) => {
+                return spawn_failed_captured(format!(
+                    "spawn failed: egress_proxy_unavailable: {error}"
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let spawn_options =
+        effective_policy.spawn_options(Some(execution.project_root), extra_writable);
+    run_bounded_with_options(
+        program,
+        args,
+        cwd,
+        timeout_secs,
+        shutdown,
+        spawn_options,
+        &extra_env,
+    )
+}
+
+fn effective_validation_policy(
+    policy: &RunnerPolicy,
+    security_context: Option<&ExecutionSecurityContext>,
+) -> RunnerPolicy {
+    let mut effective = policy.clone();
+    if let Some(context) = security_context {
+        if let Some(mode) = context.sandbox_override {
+            effective.sandbox.mode = mode;
+        }
+        if let Some(egress) = &context.egress_policy {
+            effective.egress = crate::webcodex_runner::config::EgressConfig {
+                mode: egress.mode,
+                allowed_hosts: egress
+                    .allowed_hosts
+                    .iter()
+                    .map(|rule| rule.host_pattern.clone())
+                    .collect(),
+                allow_loopback: egress.allow_loopback,
+                allow_private_ips: egress.allow_private_ips,
+                enforce_https_only: egress.enforce_https_only,
+                require_kernel_egress_enforcement: egress.require_kernel_egress_enforcement,
+            };
+        }
+    }
+    effective
+}
+
+fn configure_validation_environment(command: &mut Command) {
+    command.env_clear();
+    crate::webcodex_runner::config::scrub_sensitive_env_from_command(command);
+    #[cfg(windows)]
+    for name in [
+        "SystemRoot",
+        "SystemDrive",
+        "PATH",
+        "PATHEXT",
+        "ComSpec",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    #[cfg(not(windows))]
+    for name in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
+fn run_bounded_with_options(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout_secs: u64,
+    shutdown: Option<&AtomicBool>,
+    spawn_options: webcodex_process::SpawnOptions,
+    extra_env: &[(String, String)],
 ) -> CapturedProcess {
     let start = Instant::now();
     let mut command = Command::new(program);
@@ -44,30 +232,31 @@ pub(crate) fn run_bounded(
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_remove("PYTHONSTARTUP")
-        .env_remove("PYTHONPATH");
-    crate::webcodex_runner::config::scrub_sensitive_env_from_command(&mut command);
+        .stderr(Stdio::piped());
+    configure_validation_environment(&mut command);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    webcodex_process::mark_command_environment_isolated(&mut command);
 
     // ManagedChild owns the whole validation process tree: a private process
     // group on Unix, a kill-on-close Job Object on Windows.
-    let mut child =
-        match crate::webcodex_runner::config::spawn_background_with_default_policy(&mut command) {
-            Ok(child) => child,
-            Err(error) => {
-                return CapturedProcess {
-                    exit_code: None,
-                    stdout: Vec::new(),
-                    stdout_capped: false,
-                    stderr_capped: false,
-                    stderr_summary: Some(bound_stderr(&format!("spawn failed: {error}"))),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                    timed_out: false,
-                    spawn_error: Some(format!("spawn failed: {error}")),
-                    wait_error: None,
-                };
-            }
-        };
+    let mut child = match ManagedChild::spawn_with_policy(&mut command, spawn_options) {
+        Ok(child) => child,
+        Err(error) => {
+            return CapturedProcess {
+                exit_code: None,
+                stdout: Vec::new(),
+                stdout_capped: false,
+                stderr_capped: false,
+                stderr_summary: Some(bound_stderr(&format!("spawn failed: {error}"))),
+                duration_ms: start.elapsed().as_millis() as u64,
+                timed_out: false,
+                spawn_error: Some(format!("spawn failed: {error}")),
+                wait_error: None,
+            };
+        }
+    };
 
     let stdout = child.child_mut().stdout.take();
     let stderr = child.child_mut().stderr.take();

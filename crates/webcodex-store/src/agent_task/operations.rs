@@ -1,60 +1,23 @@
 impl Database {
     pub(crate) fn ensure_agent_task_schema(conn: &mut Connection) -> anyhow::Result<()> {
+        conn.execute_batch(&crate::schema::phase3_agent_tasks_table_sql(
+            "wc_agent_tasks",
+            true,
+        ))?;
         conn.execute_batch(
             "
-            CREATE TABLE IF NOT EXISTS wc_agent_tasks (
-                task_id TEXT PRIMARY KEY,
-                owner_principal_kind TEXT NOT NULL,
-                owner_principal_digest TEXT NOT NULL,
-                assignee_agent_id TEXT,
-                title TEXT NOT NULL,
-                instruction TEXT NOT NULL,
-                source_conversation_id TEXT,
-                source_message_id TEXT,
-                referenced_project_id TEXT,
-                state TEXT NOT NULL CHECK(state IN ('ready', 'active', 'succeeded', 'failed', 'cancelled')),
-                latest_attempt_id TEXT,
-                terminal_attempt_id TEXT,
-                created_at_unix_ms INTEGER NOT NULL,
-                updated_at_unix_ms INTEGER NOT NULL,
-                terminal_at_unix_ms INTEGER,
-                cancel_requested_at_unix_ms INTEGER,
-                CHECK(
-                    (state IN ('ready', 'active') AND terminal_attempt_id IS NULL AND terminal_at_unix_ms IS NULL)
-                    OR (state IN ('succeeded', 'failed') AND terminal_attempt_id IS NOT NULL AND terminal_at_unix_ms IS NOT NULL)
-                    OR (state = 'cancelled' AND terminal_at_unix_ms IS NOT NULL)
-                ),
-                FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id),
-                FOREIGN KEY(source_conversation_id) REFERENCES wc_conversations(conversation_id),
-                FOREIGN KEY(source_message_id) REFERENCES wc_conversation_messages(message_id)
-            );
             CREATE INDEX IF NOT EXISTS idx_wc_agent_tasks_owner_updated
                 ON wc_agent_tasks(owner_principal_digest, updated_at_unix_ms DESC, task_id);
             CREATE INDEX IF NOT EXISTS idx_wc_agent_tasks_assignee
                 ON wc_agent_tasks(owner_principal_digest, assignee_agent_id, updated_at_unix_ms DESC);
-
-            CREATE TABLE IF NOT EXISTS wc_agent_task_attempts (
-                attempt_id TEXT PRIMARY KEY,
-                task_id TEXT NOT NULL,
-                attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1),
-                assignee_agent_id TEXT NOT NULL,
-                state TEXT NOT NULL CHECK(state IN ('active', 'expired', 'succeeded', 'failed', 'cancelled')),
-                lease_expires_at_unix_ms INTEGER NOT NULL,
-                attempt_fence TEXT NOT NULL UNIQUE,
-                attempt_controller_generation INTEGER NOT NULL CHECK(attempt_controller_generation >= 1),
-                created_at_unix_ms INTEGER NOT NULL,
-                started_at_unix_ms INTEGER NOT NULL,
-                terminal_at_unix_ms INTEGER,
-                terminal_result TEXT,
-                terminal_reason TEXT,
-                CHECK(
-                    (state = 'active' AND terminal_at_unix_ms IS NULL)
-                    OR (state != 'active' AND terminal_at_unix_ms IS NOT NULL)
-                ),
-                UNIQUE(task_id, attempt_number),
-                FOREIGN KEY(task_id) REFERENCES wc_agent_tasks(task_id),
-                FOREIGN KEY(assignee_agent_id) REFERENCES wc_agent_identities(agent_id)
-            );
+            ",
+        )?;
+        conn.execute_batch(&crate::schema::phase3_agent_task_attempts_table_sql(
+            "wc_agent_task_attempts",
+            true,
+        ))?;
+        conn.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS wc_agent_task_coding_runs (
                 task_id TEXT NOT NULL,
                 attempt_id TEXT NOT NULL UNIQUE,

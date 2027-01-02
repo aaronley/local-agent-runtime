@@ -174,3 +174,204 @@ fn skips_ambiguous_and_oversized_snapshots_and_allows_later_compaction() {
     assert!(summary(&conn, "e1").contains("private"));
     assert!(summary(&conn, "e2").len() > 1048576);
 }
+
+fn downgrade_to_unmigrated_v053(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         DROP TABLE IF EXISTS wc_control_plane_idempotency;
+         DROP TABLE IF EXISTS wc_control_transitions;
+         DROP TABLE IF EXISTS wc_task_verification_evidence;
+         DROP TABLE IF EXISTS wc_task_budget_run_watermarks;
+         DROP TABLE IF EXISTS wc_task_budgets;
+         DROP TABLE IF EXISTS wc_task_worktree_leases;
+         DROP TABLE IF EXISTS wc_task_dependencies;
+         DROP TABLE IF EXISTS wc_control_plans;
+         DROP TABLE IF EXISTS human_approvals;
+         CREATE TABLE human_approvals (
+            approval_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            requester_principal TEXT NOT NULL,
+            project TEXT,
+            tool_name TEXT NOT NULL,
+            risk_class TEXT NOT NULL,
+            action_summary TEXT NOT NULL,
+            execution_binding_hash TEXT NOT NULL,
+            policy_epoch INTEGER NOT NULL,
+            workflow_session_id TEXT,
+            approver_principal TEXT,
+            approver_kind TEXT,
+            approver_channel TEXT,
+            approver_peer_ip TEXT,
+            decision_reason TEXT,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            decided_at INTEGER,
+            consumed_at INTEGER,
+            execution_outcome TEXT
+         );
+         CREATE INDEX idx_human_approvals_status ON human_approvals(status, expires_at);
+         CREATE INDEX idx_human_approvals_project ON human_approvals(project);
+         CREATE INDEX idx_human_approvals_requester ON human_approvals(requester_principal);
+         DELETE FROM wc_schema_migrations WHERE domain = 'phase3';
+         INSERT INTO human_approvals (
+            approval_id, status, requester_principal, tool_name, risk_class,
+            action_summary, execution_binding_hash, policy_epoch, created_at,
+            expires_at, decided_at
+         ) VALUES (
+            'wc_appr_stale00001', 'expired', 'agent:legacy', 'run_shell',
+            'destructive_mutation', 'summary', 'binding', 1, 1, 2, 1
+         );",
+    )
+    .unwrap();
+}
+
+#[test]
+fn preview_is_read_only_and_apply_cleans_unmigrated_v053_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unmigrated-v053.db");
+    fixture(&path);
+    downgrade_to_unmigrated_v053(&path);
+    let before = std::fs::read(&path).unwrap();
+    let preview = clean_runtime_status_audit(&path, AuditCleanupMode::Preview).unwrap();
+    assert_eq!(preview.updated_events, 0);
+    assert_eq!(preview.approval_rows_pruned, 0);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "Preview must not write to an unmigrated 0.5.3 database"
+    );
+    let conn = Connection::open(&path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM human_approvals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 1);
+    drop(conn);
+
+    let report = clean_runtime_status_audit(&path, APPLY).unwrap();
+    assert_eq!(report.approval_rows_pruned, 1);
+    let conn = Connection::open(&path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM human_approvals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
+    // Phase 3 tables were never required.
+    let phase3_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'wc_control_plans'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase3_tables, 0);
+}
+
+#[test]
+fn apply_never_deletes_referenced_approvals_or_referenced_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("phase3-referenced.db");
+    let db = Database::open(&path).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let old = now - crate::APPROVAL_RETENTION_SECS - 1_000;
+    {
+        let conn = db.conn_for_tests();
+        let insert_approval =
+            |approval_id: &str, control_plan_id: Option<&str>, task_id: Option<&str>| {
+                conn.execute(
+                    "INSERT INTO human_approvals (
+                    approval_id, status, requester_principal, tool_name, risk_class,
+                    action_summary, execution_binding_hash, policy_epoch, created_at,
+                    expires_at, decided_at, control_plan_id, agent_task_id, approval_origin
+                 ) VALUES (?1, 'expired', 'agent:phase3', 'run_shell', 'destructive_mutation',
+                           'summary', 'binding', 1, ?2, ?2, ?2, ?3, ?4, 'tool_gate')",
+                    rusqlite::params![approval_id, old, control_plan_id, task_id],
+                )
+                .unwrap();
+            };
+        insert_approval("wc_appr_unref00001", None, None);
+        insert_approval("wc_appr_refplan01", Some("wc_plan_ref0001"), None);
+        insert_approval("wc_appr_refbudget1", None, None);
+        insert_approval("wc_appr_reftask001", None, Some("wc_agent_task_ref"));
+        conn.execute(
+            "INSERT INTO wc_control_plans (
+                plan_id, goal_id, goal_revision, approval_status, plan_spec_json,
+                plan_spec_sha256, project_bindings_json, owner_principal_kind,
+                owner_principal_digest, pending_approval_id, created_at_unix_ms,
+                updated_at_unix_ms
+             ) VALUES ('wc_plan_ref0001', 'goal-ref', 1, 'planned', '{}', ?1, '[]',
+                       'user', 'digest', 'wc_appr_refplan01', 1, 1)",
+            rusqlite::params!["a".repeat(64)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wc_task_budgets (
+                budget_id, scope_kind, scope_id, max_concurrent_workers,
+                soft_warn_pct, exhaustion_action, status, pending_topup_approval_id,
+                created_at_unix_ms, updated_at_unix_ms
+             ) VALUES ('wc_budget_ref0001', 'task', 'task-ref', 1, 80, 'await_approval',
+                       'exhausted', 'wc_appr_refbudget1', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wc_task_verification_evidence (
+                evidence_id, task_id, attempt_id, attempt_fence, runner_id,
+                snapshot_algorithm, completeness, ignored_policy, pre_head_sha,
+                post_head_sha, pre_tree_snapshot_sha256, post_tree_snapshot_sha256,
+                verdict, reviewer_verdict, created_at_unix_ms
+             ) VALUES ('wc_evidence_ref1', 'wc_agent_task_ref', 'attempt-ref', 'fence-ref',
+                       'runner-ref', 'wc-verify-tree-v1', 'complete',
+                       'exclude_build_caches_only', ?1, ?1, ?2, ?2, 'passed', 'none', 1)",
+            rusqlite::params!["a".repeat(40), "b".repeat(64)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wc_agent_tasks (
+                task_id, owner_principal_kind, owner_principal_digest, title, instruction,
+                state, verification_evidence_id, created_at_unix_ms, updated_at_unix_ms
+             ) VALUES ('wc_agent_task_ref', 'user', 'digest', 'Referenced task',
+                       'instruction', 'ready', 'wc_evidence_ref1', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let preview = clean_runtime_status_audit(&path, AuditCleanupMode::Preview).unwrap();
+    assert_eq!(preview.approval_rows_pruned, 0);
+    let report = clean_runtime_status_audit(&path, APPLY).unwrap();
+    assert_eq!(report.approval_rows_pruned, 1);
+    let conn = Connection::open(&path).unwrap();
+    let remaining: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT approval_id FROM human_approvals ORDER BY approval_id")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        remaining,
+        vec![
+            "wc_appr_refbudget1".to_string(),
+            "wc_appr_refplan01".to_string(),
+            "wc_appr_reftask001".to_string(),
+        ]
+    );
+    let evidence_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM wc_task_verification_evidence WHERE evidence_id = 'wc_evidence_ref1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(evidence_count, 1);
+    let task_evidence: String = conn
+        .query_row(
+            "SELECT verification_evidence_id FROM wc_agent_tasks WHERE task_id = 'wc_agent_task_ref'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(task_evidence, "wc_evidence_ref1");
+}

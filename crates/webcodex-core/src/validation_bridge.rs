@@ -6,6 +6,7 @@
 //! bodies. Adapter ids resolve on the agent; the agent builds argv, executes,
 //! bounds output, parses, and returns sanitized diagnostics.
 
+use crate::control_plane::{VerificationIgnoredPolicy, VerificationTreeSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,6 +56,7 @@ pub mod failure_kinds {
     pub const INVALID_PROJECT_PATH: &str = "invalid_project_path";
     pub const MISSING_VALIDATION_PAYLOAD: &str = "missing_validation_payload";
     pub const PROTOCOL_ERROR: &str = "protocol_error";
+    pub const SNAPSHOT_INCOMPLETE: &str = "snapshot_incomplete";
 }
 
 pub fn is_known_failure_kind(kind: &str) -> bool {
@@ -74,6 +76,7 @@ pub fn is_known_failure_kind(kind: &str) -> bool {
             | failure_kinds::INVALID_PROJECT_PATH
             | failure_kinds::MISSING_VALIDATION_PAYLOAD
             | failure_kinds::PROTOCOL_ERROR
+            | failure_kinds::SNAPSHOT_INCOMPLETE
     )
 }
 
@@ -94,6 +97,10 @@ pub struct ValidationBridgeRequest {
     pub targets: Vec<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_verification_snapshot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_policy: Option<VerificationIgnoredPolicy>,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -165,6 +172,12 @@ pub struct ValidationBridgeResponse {
     pub stderr_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_snapshot: Option<VerificationTreeSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_snapshot: Option<VerificationTreeSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_sha256: Option<String>,
 }
 
 /// Versioned envelope returned on agent stdout for validation bridge requests.
@@ -366,6 +379,15 @@ fn sanitize_response_free_text(response: &mut ValidationBridgeResponse) {
         .take()
         .map(|text| sanitize_bridge_text(&text));
     response.message = response.message.take().map(bound_error_message);
+    for snapshot in [
+        response.pre_snapshot.as_mut(),
+        response.post_snapshot.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        snapshot.incomplete_reason = snapshot.incomplete_reason.take().map(bound_error_message);
+    }
     if let Some(diagnostics) = response.diagnostics.as_mut() {
         diagnostics.reason = diagnostics.reason.take().map(bound_error_message);
         for diagnostic in &mut diagnostics.diagnostics {
@@ -547,6 +569,9 @@ mod tests {
             stderr_capped: false,
             stderr_summary: None,
             message: None,
+            pre_snapshot: None,
+            post_snapshot: None,
+            diff_sha256: None,
         }
     }
 
@@ -630,6 +655,8 @@ mod tests {
             cwd: None,
             targets: vec![],
             timeout_secs: 60,
+            capture_verification_snapshot: None,
+            ignored_policy: None,
         };
         assert!(validate_bridge_request(&req).is_ok());
         req.timeout_secs = 300;
